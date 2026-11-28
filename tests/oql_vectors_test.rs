@@ -1139,3 +1139,111 @@ fn an_index_s_lists_are_kept_across_a_reopen_and_only_as_a_hint() {
     same(&db);
     assert_eq!(vector_index_divisions() - before, 1, "the kept lists no longer suit the rows");
 }
+
+/// Not a test of right and wrong: the index on real vectors. `OWL_SIFT_DIR`
+/// names a directory holding the `siftsmall` set of the TEXMEX corpus:
+/// 10,000 image descriptors of 128 numbers, 100 queries, and for each
+/// query its true nearest hundred by straight-line distance. Without the
+/// variable it does nothing. Run with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn what_the_index_finds_among_real_vectors() {
+    use owl_db::executor::last_vector_index_search;
+    use std::time::Instant;
+    let Ok(directory) = std::env::var("OWL_SIFT_DIR") else {
+        println!("OWL_SIFT_DIR is not set; nothing to measure");
+        return;
+    };
+    // A file of vectors: for each, how many numbers as four bytes, then
+    // the numbers, four bytes each.
+    let read = |name: &str| -> Vec<Vec<[u8; 4]>> {
+        let bytes = std::fs::read(std::path::Path::new(&directory).join(name)).unwrap();
+        let mut vectors = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let length = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            at += 4;
+            vectors.push(bytes[at..at + length * 4].chunks_exact(4).map(|four| four.try_into().unwrap()).collect());
+            at += length * 4;
+        }
+        vectors
+    };
+    let floats = |vectors: Vec<Vec<[u8; 4]>>| -> Vec<Vec<f32>> {
+        vectors.into_iter().map(|vector| vector.into_iter().map(f32::from_le_bytes).collect()).collect()
+    };
+    let base = floats(read("siftsmall_base.fvecs"));
+    let queries = floats(read("siftsmall_query.fvecs"));
+    let truth: Vec<Vec<usize>> = read("siftsmall_groundtruth.ivecs")
+        .into_iter()
+        .map(|nearest| nearest.into_iter().map(|id| u32::from_le_bytes(id) as usize).collect())
+        .collect();
+    assert_eq!((base.len(), queries.len(), truth.len(), base[0].len()), (10_000, 100, 100, 128));
+
+    let db = Db::open(TempDir::new().unwrap());
+    let schema = r#"schema images { id: String, descriptor: Vector(128), index(.descriptor, metric: "l2") }"#;
+    let report = execute_oql_file(&parse_oql_file(schema).unwrap(), &db.executor).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    for chunk in base.chunks(1000).enumerate() {
+        let rows: Vec<owl_db::Fields> = chunk
+            .1
+            .iter()
+            .enumerate()
+            .map(|(at, vector)| {
+                let mut fields = owl_db::Fields::default();
+                // The id is the vector's place in the file, as the truth names it.
+                fields.insert("id".to_string(), Value::String(format!("{:05}", chunk.0 * 1000 + at)));
+                fields.insert(
+                    "descriptor".to_string(),
+                    Value::List(vector.iter().map(|number| Value::Float(f64::from(*number))).collect()),
+                );
+                fields
+            })
+            .collect();
+        db.executor.insert_documents("images", rows).unwrap();
+    }
+
+    // The ten nearest each query, asked one way, and how long it took,
+    // how much of the truth was found, and how many vectors were compared.
+    let ask = |options: &str| -> (f64, f64, f64, usize) {
+        let text = format!(
+            r#"images.nearest {{ field: .descriptor, query: $query, metric: "l2", k: 10{options} }}.select {{ id }}"#
+        );
+        let parsed = parse_oql(&text).unwrap();
+        let (mut right, mut compared, mut lists) = (0usize, 0usize, 0usize);
+        let mut times = Vec::new();
+        for (query, nearest) in queries.iter().zip(&truth) {
+            let mut params = HashMap::new();
+            params.insert(
+                "query".to_string(),
+                Value::List(query.iter().map(|number| Value::Float(f64::from(*number))).collect()),
+            );
+            let bound = bind_parameters(&parsed, &params).unwrap();
+            let started = Instant::now();
+            let rows = db.executor.execute_query(&bound).unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            let did = last_vector_index_search().expect("answered from the index");
+            compared += did.compared;
+            lists = did.lists;
+            let found: Vec<usize> =
+                rows.iter().map(|row| row.get_field("id").unwrap().to_string_repr().parse().unwrap()).collect();
+            right += nearest[..10].iter().filter(|id| found.contains(id)).count();
+        }
+        times.sort_by(f64::total_cmp);
+        (right as f64 / 1000.0, compared as f64 / (100.0 * base.len() as f64), times[50], lists)
+    };
+    let started = Instant::now();
+    ask("");
+    println!("the first hundred searches, which build the index: {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    let show = |what: &str, options: &str| {
+        let (found, compared, ms, lists) = ask(options);
+        println!("{what}: found {found:.3} of the true nearest ten, compared {compared:.3} of the vectors in {lists} lists, {ms:.2} ms a search");
+        found
+    };
+    let exact = show("asked to be exact", ", exact: true");
+    show("left to itself", "");
+    for compare in [150, 300, 600, 1250, 2500, 5000] {
+        show(&format!("told to compare {compare}"), &format!(", num_candidates: {compare}"));
+    }
+    // Exact is the truth, give or take vectors at exactly the same distance.
+    assert!(exact >= 0.999, "exact found {exact}");
+}
