@@ -1,0 +1,278 @@
+-- Every question the notes app asks of Owl, by name.
+--
+-- All four backends read this one file, so the queries are the app's and
+-- not any one language's. A query begins at a line `-- name: <name>` and
+-- runs to the next such line. Every value comes in as a `$parameter`:
+-- nothing is ever pasted into a query.
+--
+-- The comment above each query says which part of Owl it is there to use.
+
+-- name: users
+-- A reverse relationship, counted: `.written` is every note whose author
+-- is this user.
+users.sort { .name }.select {
+  id, name, email, joined,
+  notes: .written.count(),
+  notebooks: .notebooks.count()
+}
+
+-- name: user_upsert
+-- Upsert: insert the row, or change the one that is there. Fields left
+-- out, such as `joined`, are kept.
+users.upsert on id { id: $id, name: $name, email: $email }.select { id, name, email, joined }
+
+-- name: notebooks
+-- A tree walked to any depth: `walk(.children)` is every notebook below
+-- this one, and the notes in all of them are counted through it.
+notebooks.sort { .name }.select {
+  id, name, parent, created,
+  owner: .owner.name,
+  notes: .notes.count(),
+  below: .walk(.children).count(),
+  all_notes: .notes.count() + .walk(.children).notes.count()
+}
+
+-- name: notebook_insert
+-- A default: `created` is not given, and is the time of the insert.
+notebooks.insert { id: $id, name: $name, owner: $owner, parent: $parent }.select { id, name, parent, created }
+
+-- name: notebook_delete
+-- A delete that the schema may refuse: a notebook that holds notes, or
+-- has notebooks under it, is referred to, and the reference restricts.
+notebooks.where { .id == $id }.delete().select { id }
+
+-- name: notes_list
+-- Filters that are each optional: a null parameter means "any". The
+-- notebook filter takes in every notebook below the one named, by walking
+-- up from each note's own notebook. Then a sort on two keys, and a page.
+notes.where {
+  ($notebook == null || .notebook == $notebook || .notebook.walk(.parent).id contains $notebook)
+    && ($tag == null || .tags contains $tag)
+    && ($author == null || .author == $author)
+    && ($pinned == null || .pinned == $pinned)
+}.sort { .pinned desc, .updated desc, .id }.offset($offset).limit($limit).select {
+  id, title, pinned, tags, words, created, updated,
+  notebook: .notebook.id,
+  notebook_name: .notebook.name,
+  author: .author.id,
+  author_name: .author.name,
+  preview: preview(.body),
+  stale: stale(.updated),
+  done: .checklist.where { .done }.count(),
+  todo: .checklist.count(),
+  links: .outgoing.count() + .incoming.count()
+}
+
+-- name: notes_count
+-- The same filters, counted, for the pager.
+notes.where {
+  ($notebook == null || .notebook == $notebook || .notebook.walk(.parent).id contains $notebook)
+    && ($tag == null || .tags contains $tag)
+    && ($author == null || .author == $author)
+    && ($pinned == null || .pinned == $pinned)
+}.count()
+
+-- name: note_get
+-- One row with everything around it, in one query: fields through
+-- references, the way up the notebook tree by a walk, both directions of
+-- a relationship, and a nested collection sorted and cut. `*, -embedding`
+-- is every field but one.
+notes.where { .id == $id }.select {
+  *, -embedding,
+  notebook_name: .notebook.name,
+  author_name: .author.name,
+  stale: stale(.updated),
+  has_vector: .embedding is not null,
+  path: .notebook.walk(.parent).select { id, name },
+  links: .outgoing.sort { .id }.select { id, kind, note: .target.id, title: .target.title },
+  backlinks: .incoming.sort { .id }.select { id, kind, note: .source.id, title: .source.title },
+  history: .history.sort { .at desc }.limit(8).select { what, at, who: .who.name }
+}
+
+-- name: note_similar
+-- Search with a row's own vector: the notes most like this one. The
+-- nested query names the outer row by its collection.
+notes.where { .id == $id }.select {
+  id,
+  similar: notes.where { .id != notes.id }
+    .nearest { field: .embedding, query: notes.embedding, metric: "cosine", k: $k }
+    .select { id, title, notebook: .notebook.name, score: round(._score, 3) }
+}
+
+-- name: note_graph
+-- A walk along links between notes, to a depth given as a parameter,
+-- with how far each note is.
+notes.where { .id == $id }.walk(.outgoing.target, $depth).select { id, title, depth: ._depth, notebook: .notebook.name }
+
+-- name: note_insert
+-- A list of text, a list of objects and a vector, all as parameters.
+-- `pinned`, `created` and `updated` take their defaults.
+notes.insert {
+  id: $id, title: $title, body: $body, notebook: $notebook, author: $author,
+  tags: $tags, words: $words, checklist: $checklist, embedding: $embedding
+}.select { id }
+
+-- name: note_update
+-- A partial update: a null parameter keeps what is there.
+notes.where { .id == $id }.update {
+  title: coalesce($title, .title),
+  body: coalesce($body, .body),
+  notebook: coalesce($notebook, .notebook),
+  words: coalesce($words, .words),
+  embedding: coalesce($embedding, .embedding),
+  updated: now()
+}.select { id }
+
+-- name: note_text
+-- What an update needs to work out the new embedding from.
+notes.where { .id == $id }.select { id, title, body, tags }
+
+-- name: note_embedding
+-- Written on its own after the tags change, since they are part of what
+-- a note is about.
+notes.where { .id == $id }.update { embedding: $embedding }.select { id }
+
+-- name: note_delete
+-- A delete that cascades to the note's links and clears it from the
+-- activity that names it, as the schema declares.
+notes.where { .id == $id }.delete().select { id, title }
+
+-- name: note_pin
+-- An update from the row's own value.
+notes.where { .id == $id }.update { pinned: !.pinned, updated: now() }.select { id, pinned }
+
+-- name: tag_add
+-- A list with a value taken out and put back: the tag is there once
+-- however many times it is added.
+notes.where { .id == $id }.update { tags: (.tags - $tag) + $tag, updated: now() }.select { id, tags }
+
+-- name: tag_remove
+notes.where { .id == $id }.update { tags: .tags - $tag, updated: now() }.select { id, tags }
+
+-- name: checklist_add
+-- An object appended to a list of objects.
+notes.where { .id == $id }.update { checklist: .checklist + [{ text: $text, done: false }], updated: now() }.select { id, checklist }
+
+-- name: checklist_toggle
+-- A list reshaped in place: `row_number()` is each item's place in it.
+notes.where { .id == $id }.update {
+  checklist: .checklist.select { text, done: if row_number() == $place then !.done else .done },
+  updated: now()
+}.select { id, checklist }
+
+-- name: link_insert
+links.insert { id: $id, source: $source, target: $target, kind: $kind }.select { id }
+
+-- name: link_delete
+links.where { .id == $id }.delete().select { id }
+
+-- name: activity_insert
+activity.insert { id: $id, note: $note, who: $who, what: $what }.select { id, at }
+
+-- name: activity_feed
+-- A sort served by nothing but the rows, a limit as a parameter, and a
+-- reference that may be absent: the note may since have been deleted.
+activity.sort { .at desc, .id desc }.limit($limit).select { id, what, at, who: .who.name, note: .note.id, title: .note.title }
+
+-- name: search_all
+-- The nearest by meaning, over the whole collection: answered from the
+-- vector index.
+notes.nearest { field: .embedding, query: $q, metric: "cosine", k: $k }.select {
+  id, title, notebook: .notebook.name, author: .author.name, preview: preview(.body), score: round(._score, 3)
+}
+
+-- name: search_in_notebook
+-- The nearest by meaning among the notes of one notebook and everything
+-- below it: a filter first, then the search ranks only what passed.
+notes.where { .notebook == $notebook || .notebook.walk(.parent).id contains $notebook }
+  .nearest { field: .embedding, query: $q, metric: "cosine", k: $k }
+  .select { id, title, notebook: .notebook.name, author: .author.name, preview: preview(.body), score: round(._score, 3) }
+
+-- name: search_words
+-- The same question by the words themselves, whatever their case.
+notes.where { .title ilike $pattern || .body ilike $pattern }.sort { .updated desc, .id }.limit($k).select {
+  id, title, notebook: .notebook.name, author: .author.name, preview: preview(.body)
+}
+
+-- name: tags
+-- A step into a list of text makes a row of each tag; `.` is the tag.
+notes.tags.group_by { tag: . }.select { tag, n: count() }.sort { .n desc, .tag }
+
+-- name: stats_notebooks
+-- Groups by a path through a reference, with a median beside the sums.
+notes.group_by { notebook: .notebook.name }.select {
+  notebook, notes: count(), words: sum(.words), median: median(.words)
+}.sort { .notes desc, .notebook }
+
+-- name: stats_months
+-- Groups by a date cut to its month, then a running total: `so_far()` is
+-- the rows up to this one.
+notes.group_by { month: format_date(.created, "%Y-%m") }.select { month, n: count() }.sort { .month }.select {
+  month, n, running: so_far().n.sum()
+}
+
+-- name: stats_authors
+-- A rank from a row's place after a sort.
+users.select { name, notes: .written.count(), words: .written.words.sum(), tags: .written.tags.distinct().count() }
+  .sort { .words desc, .name }
+  .select { name, notes, words, tags, rank: row_number() }
+
+-- name: stats_longest
+-- The first of each partition: each notebook's longest note.
+notes.sort { .notebook.id, .words desc, .id }.partition_by { .notebook }.select {
+  id, title, notebook: .notebook.name, words, place: row_number()
+}.where { .place == 1 }.sort { .words desc, .id }
+
+-- name: stats_shared_tags
+-- Captures: every pair of notes, and each tag of the first, kept where
+-- the second has the tag too. Two collections joined on a list.
+notes {
+  other in notes
+  tag in .tags
+  where { other.id > .id && other.tags contains tag }
+  select { tag, a: title, b: other.title }
+}.sort { .tag, .a, .b }
+
+-- name: stats_themes
+-- A vector worked out from others: the middle of a notebook's notes,
+-- used to find the nearest note outside it.
+notebooks.where { .notes.exists() }.sort { .name }.select {
+  name,
+  nearest_elsewhere: notes.where { .notebook != notebooks.id }
+    .nearest { field: .embedding, query: centroid(notebooks.notes.embedding), metric: "cosine", k: 1 }
+    .first().title
+}
+
+-- name: stats_todos
+-- A capture over a list inside each row: one row for every open item.
+notes {
+  item in .checklist
+  where { !item.done }
+  select { note: id, title, todo: item.text, author: .author.name }
+}.sort { .title, .todo }
+
+-- name: stats_progress
+notes.checklist.group_by { done: .done }.select { done, n: count() }.sort { .done }
+
+-- name: stats_attention
+-- Two queries as one set: what is pinned, with what a stored function
+-- says has gone stale.
+notes.where { .pinned }.union(notes.where { stale(.updated) }).sort { .updated, .id }.select {
+  id, title, pinned, stale: stale(.updated), updated
+}
+
+-- name: stats_sizes
+-- A group key worked out by cases.
+notes.group_by { size: case { .words > 28 -> "long", .words > 22 -> "medium", _ -> "short" } }.select {
+  size, n: count()
+}.sort { .n desc, .size }
+
+-- name: stats_owners
+-- An optional capture: a user with no notebook still has a row.
+users {
+  nb? in .notebooks
+  select { name, notebook: nb.name }
+}.sort { .name, .notebook }
+
+-- name: seeded
+users.count()

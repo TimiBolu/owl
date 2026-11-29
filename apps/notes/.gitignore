@@ -1,0 +1,3 @@
+.data/
+backends/go/notes-go
+backends/rust/target/

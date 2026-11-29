@@ -419,6 +419,17 @@ impl Failure {
         let known = assist::catalogue(executor).unwrap_or_default();
         let problem = Problem::of_error(&error, &known);
         let mut failure = Self::from(error);
+        // A name the database does not have is the caller's mistake however
+        // the engine came to report it, and is refused as one.
+        let mistaken = matches!(
+            problem.code,
+            "unknown_function" | "unknown_name" | "unknown_collection" | "type_mismatch"
+        );
+        if failure.status == StatusCode::INTERNAL_SERVER_ERROR && mistaken {
+            failure.status = StatusCode::UNPROCESSABLE_ENTITY;
+            failure.code = "rejected";
+            failure.message = problem.message.clone();
+        }
         failure.problem = Some(problem);
         failure
     }

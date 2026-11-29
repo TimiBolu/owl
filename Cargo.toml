@@ -8,7 +8,7 @@ autoexamples = false
 autobenches = false
 
 [workspace]
-members = [".", "apps/loggr", "apps/storefront", "apps/owl-server", "apps/gauntlet", "apps/owl-wasm"]
+members = [".", "apps/loggr", "apps/storefront", "apps/owl-server", "apps/gauntlet", "apps/owl-wasm", "apps/notes/backends/rust"]
 resolver = "2"
 
 [features]

@@ -1048,6 +1048,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "notes-rust"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
