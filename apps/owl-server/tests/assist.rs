@@ -132,6 +132,14 @@ async fn a_check_answers_without_running_and_a_failed_query_carries_the_same_pro
     assert_eq!(failed["error"]["code"], "rejected");
     assert_eq!(failed["error"]["problem"], refused["problem"]);
 
+    // A function the database does not have is the caller's mistake too,
+    // and not a fault of the server.
+    let (status, failed) = service.post("/v1/query", json!({ "query": "people.select { n: nosuch(.level) }" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{failed}");
+    assert_eq!(failed["error"]["code"], "rejected");
+    assert_eq!(failed["error"]["message"], "Unknown function: nosuch");
+    assert_eq!(failed["error"]["problem"]["code"], "unknown_function");
+
     let (status, failed) = service.post("/v1/query", json!({ "query": "people.where { .level > }" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(failed["error"]["code"], "parse_error");

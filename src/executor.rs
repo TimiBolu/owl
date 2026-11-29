@@ -8439,9 +8439,18 @@ impl<S: DocumentStore> QueryExecutor<S> {
         scope_document: &Document,
         collection_scope: &str,
     ) -> OQLResult<Value> {
+        // A walk reaches any number of rows, whatever it started from: a
+        // row has one manager, and its managers all the way up are many.
+        // So what came before a walk no longer says the answer is one row.
+        let walked = operations
+            .iter()
+            .rposition(|operation| matches!(operation, Operation::Walk { .. }));
+        if walked.is_some() {
+            single = false;
+        }
         // `first()` narrows a collection to one row; whatever shapes that
         // row afterwards still yields one value, not a list of one.
-        single |= operations
+        single |= operations[walked.map_or(0, |at| at + 1)..]
             .iter()
             .any(|operation| matches!(operation, Operation::First));
 

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notes on Owl</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="#" id="home">Notes <span>on Owl</span></a>
+    <form id="search"><input name="q" type="search" placeholder="Search by meaning and by the words" aria-label="Search notes"></form>
+    <label>Backend <select id="backend" aria-label="Backend"></select></label>
+    <label>As <select id="user" aria-label="User"></select></label>
+  </header>
+  <div class="frame">
+    <nav id="side" aria-label="Notebooks and views"></nav>
+    <main id="main"></main>
+  </div>
+  <footer>
+    <span id="status">Starting</span>
+    <details id="asked"><summary>What this page asked of Owl</summary><div id="asked-list"></div></details>
+  </footer>
+  <div id="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

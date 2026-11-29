@@ -1,0 +1,62 @@
+// Notes: the schema one Owl server holds for all four backends.
+//
+// Every kind of field Owl has is here on purpose: plain values, a
+// timestamp with a default, a reference with the name it is followed back
+// by, a list of text, a list of objects, a vector, and the rules a row
+// must keep.
+
+schema users {
+  id: String,
+  name: String,
+  email: String unique,
+  joined: DateTime = now()
+}
+
+// Notebooks nest: a notebook may have a parent, and `.children` is the
+// way back down.
+schema notebooks {
+  id: String,
+  name: String,
+  owner: Ref(users) as notebooks,
+  parent: Optional(Ref(notebooks)) as children,
+  created: DateTime = now()
+}
+
+schema notes {
+  id: String,
+  title: String,
+  body: String,
+  notebook: Ref(notebooks),
+  author: Ref(users) as written,
+  tags: List(String),
+  pinned: Boolean = false,
+  words: Integer,
+  checklist: List({ text: String, done: Boolean }),
+  created: DateTime = now(),
+  updated: DateTime = now(),
+  embedding: Optional(Vector(64)),
+  check(.words >= 0),
+  index(.updated),
+  index(.embedding, metric: "cosine")
+}
+
+// A link from one note to another. Deleting a note takes its links with it.
+schema links {
+  id: String,
+  source: Ref(notes) as outgoing on delete cascade,
+  target: Ref(notes) as incoming on delete cascade,
+  kind: String
+}
+
+// What happened, and to which note. The note may since have gone.
+schema activity {
+  id: String,
+  note: Optional(Ref(notes)) as history on delete nullify,
+  who: Ref(users) as did,
+  what: String,
+  at: DateTime = now()
+}
+
+// Kept in the database, so every backend means the same thing by them.
+fn stale(updated) { days_since(now(), updated) > 30 }
+fn preview(body) { truncate(body, 90) }

@@ -356,6 +356,34 @@ fn a_walk_follows_a_relationship_to_any_depth() {
 }
 
 #[test]
+fn a_walk_from_one_row_gives_every_row_it_reaches() {
+    let db = company();
+    // `.boss` is one row. The bosses above it are many, and were given as
+    // one: the last of them, alone, with the rest dropped.
+    let rows = db.try_rows("staff.where { .id == \"e\" }.select { id, above: .boss.walk(.boss).select { id }, n: .boss.walk(.boss).count() }").unwrap();
+    let ids = |value: Option<&Value>| match value {
+        Some(Value::List(rows)) => rows
+            .iter()
+            .map(|row| match row {
+                Value::Object(fields) => fields["id"].to_string_repr(),
+                other => other.to_string_repr(),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("not a list: {other:?}"),
+    };
+    assert_eq!(ids(rows[0].get_field("above")), ["b", "a"]);
+    assert_eq!(rows[0].get_field("n"), Some(&Value::Integer(2)));
+    // A plain path of them, and one that reaches nothing.
+    let rows = db.try_rows("staff.where { .id == \"e\" || .id == \"b\" }.sort { .id }.select { id, above: .boss.walk(.boss).id }").unwrap();
+    assert_eq!(ids(rows[0].get_field("above")), Vec::<String>::new());
+    assert_eq!(ids(rows[1].get_field("above")), ["b", "a"]);
+    // `first()` after the walk is one row again; before it, it is not.
+    let rows = db.try_rows("staff.where { .id == \"e\" }.select { nearest: .boss.walk(.boss).first().id, far: .boss.walk(.boss).select { id }.first() }").unwrap();
+    assert_eq!(rows[0].get_field("nearest"), Some(&Value::String("b".to_string())));
+    assert!(matches!(rows[0].get_field("far"), Some(Value::Object(_))));
+}
+
+#[test]
 fn a_walk_keeps_the_row_it_started_from() {
     let db = company();
     let pairs = |query: &str| db.table(query, &["from", "id"]);
