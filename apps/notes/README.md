@@ -111,6 +111,24 @@ It checks 73 answers on each, including six writers changing one note at
 once, and then compares the backends answer by answer. It expects the notes
 as they were seeded and leaves them so; run it before changing notes by hand.
 
+## What each language costs
+
+```bash
+python3 apps/notes/benchmark.py
+```
+
+times seven kinds of request through each backend, and the same named
+queries sent straight to Owl; the difference is what a backend's framework
+and driver added. It starts its own Owl server and its own copy of each
+backend, so build them first: the Owl server, `go build -o notes-go .` in
+the Go backend, `cargo build --release -p notes-rust`, the Node backend's
+`pnpm build`, and the Python virtual environment. The results are written
+to `web/public/benchmarks.json`; build the page again and they are under
+Benchmarks, with a table for each backend and how they were measured.
+
+One client asks one request at a time, so the numbers are the time of one
+request and say nothing of how many a backend serves at once.
+
 ## What of Owl each part uses
 
 The app was shaped so that each screen leans on a different part of Owl. The

@@ -21,5 +21,8 @@ export function queriesBehind(state: AppState): string[] {
       return ["activity_feed"];
     case "console":
       return [];
+    case "benchmarks":
+      // Measured beforehand and read from a file: nothing is asked now.
+      return [];
   }
 }

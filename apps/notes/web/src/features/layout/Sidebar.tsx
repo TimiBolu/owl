@@ -14,6 +14,7 @@ const SHOWN: readonly { view: View; label: string }[] = [
   { view: "insights", label: "Insights" },
   { view: "activity", label: "Activity" },
   { view: "console", label: "Console" },
+  { view: "benchmarks", label: "Benchmarks" },
 ];
 
 const PICK = "flex w-full min-w-0 items-baseline justify-between gap-2 rounded-md px-1.5 py-0.5 text-left hover:bg-accent-soft";

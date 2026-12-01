@@ -1,6 +1,7 @@
 import { ApiProvider } from "./api/ApiProvider";
 import { Toaster } from "./components/Toaster";
 import { ActivityView } from "./features/activity/ActivityView";
+import { BenchmarksView } from "./features/benchmarks/BenchmarksView";
 import { ConsoleView } from "./features/console/ConsoleView";
 import { InsightsView } from "./features/insights/InsightsView";
 import { Footer } from "./features/layout/Footer";
@@ -23,6 +24,8 @@ function Main({ view }: { view: View }) {
       return <ActivityView />;
     case "console":
       return <ConsoleView />;
+    case "benchmarks":
+      return <BenchmarksView />;
   }
 }
 

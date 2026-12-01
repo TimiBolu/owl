@@ -1,0 +1,287 @@
+{
+  "measured_at": "2026-12-01T06:00:25+00:00",
+  "machine": {
+    "system": "Darwin 23.0.0",
+    "processor": "arm64",
+    "cores": 8,
+    "load_before": 3.71,
+    "load_after": 3.02
+  },
+  "method": {
+    "rounds": 300,
+    "warmup": 30,
+    "notes": 15,
+    "client": "one Python client, one request at a time, a kept connection to each target"
+  },
+  "owl": {
+    "version": "0.1.0",
+    "build": "release"
+  },
+  "operations": [
+    {
+      "id": "no_owl",
+      "name": "Answer without Owl",
+      "what": "The list of the app's queries, from memory. The framework alone.",
+      "owl_calls": 0
+    },
+    {
+      "id": "one_query",
+      "name": "One query",
+      "what": "The tags and how many notes carry each.",
+      "owl_calls": 1
+    },
+    {
+      "id": "list",
+      "name": "List notes",
+      "what": "A page of six notes, and the count of all that match.",
+      "owl_calls": 2
+    },
+    {
+      "id": "open",
+      "name": "Open a note",
+      "what": "A note with everything around it, and the notes most like it.",
+      "owl_calls": 2
+    },
+    {
+      "id": "search",
+      "name": "Search",
+      "what": "By meaning and by the words. The backend also makes the vector.",
+      "owl_calls": 2
+    },
+    {
+      "id": "insights",
+      "name": "Insights",
+      "what": "Eleven queries. The Node backend asks them all at once; the others, and Owl directly, one after another.",
+      "owl_calls": 11
+    },
+    {
+      "id": "write",
+      "name": "Pin a note",
+      "what": "A transaction: begin, the change, its activity row, commit.",
+      "owl_calls": 4
+    }
+  ],
+  "targets": [
+    {
+      "name": "owl",
+      "label": "Owl directly",
+      "stack": "the same queries, sent straight to Owl",
+      "build": "release build"
+    },
+    {
+      "name": "python",
+      "label": "python",
+      "stack": "FastAPI on the Python driver",
+      "build": "CPython, as installed",
+      "language": "Python 3.13.12"
+    },
+    {
+      "name": "node",
+      "label": "node",
+      "stack": "Fastify on the TypeScript driver",
+      "build": "Node.js, compiled with tsc",
+      "language": "Node.js v25.9.0"
+    },
+    {
+      "name": "go",
+      "label": "go",
+      "stack": "Gin on the Go driver",
+      "build": "go build",
+      "language": "Go 1.25.1"
+    },
+    {
+      "name": "rust",
+      "label": "rust",
+      "stack": "axum on the Rust driver",
+      "build": "cargo build --release",
+      "language": "Rust"
+    }
+  ],
+  "results": {
+    "owl": {
+      "no_owl": {
+        "median_ms": 0.001,
+        "p95_ms": 0.001,
+        "mean_ms": 0.001
+      },
+      "one_query": {
+        "median_ms": 0.418,
+        "p95_ms": 0.465,
+        "mean_ms": 0.43
+      },
+      "list": {
+        "median_ms": 1.554,
+        "p95_ms": 1.825,
+        "mean_ms": 1.616
+      },
+      "open": {
+        "median_ms": 1.476,
+        "p95_ms": 1.532,
+        "mean_ms": 1.486
+      },
+      "search": {
+        "median_ms": 1.367,
+        "p95_ms": 1.554,
+        "mean_ms": 1.396
+      },
+      "insights": {
+        "median_ms": 8.325,
+        "p95_ms": 10.546,
+        "mean_ms": 8.834
+      },
+      "write": {
+        "median_ms": 6.797,
+        "p95_ms": 7.034,
+        "mean_ms": 6.576
+      }
+    },
+    "python": {
+      "no_owl": {
+        "median_ms": 0.806,
+        "p95_ms": 1.057,
+        "mean_ms": 0.835
+      },
+      "one_query": {
+        "median_ms": 1.346,
+        "p95_ms": 1.724,
+        "mean_ms": 1.431
+      },
+      "list": {
+        "median_ms": 2.632,
+        "p95_ms": 3.169,
+        "mean_ms": 2.694
+      },
+      "open": {
+        "median_ms": 2.473,
+        "p95_ms": 2.674,
+        "mean_ms": 2.5
+      },
+      "search": {
+        "median_ms": 2.467,
+        "p95_ms": 3.101,
+        "mean_ms": 2.54
+      },
+      "insights": {
+        "median_ms": 9.694,
+        "p95_ms": 13.593,
+        "mean_ms": 10.215
+      },
+      "write": {
+        "median_ms": 8.471,
+        "p95_ms": 9.611,
+        "mean_ms": 8.341
+      }
+    },
+    "node": {
+      "no_owl": {
+        "median_ms": 0.338,
+        "p95_ms": 0.526,
+        "mean_ms": 0.36
+      },
+      "one_query": {
+        "median_ms": 0.963,
+        "p95_ms": 1.566,
+        "mean_ms": 1.08
+      },
+      "list": {
+        "median_ms": 2.178,
+        "p95_ms": 2.858,
+        "mean_ms": 2.269
+      },
+      "open": {
+        "median_ms": 2.157,
+        "p95_ms": 2.423,
+        "mean_ms": 2.204
+      },
+      "search": {
+        "median_ms": 2.049,
+        "p95_ms": 2.831,
+        "mean_ms": 2.172
+      },
+      "insights": {
+        "median_ms": 4.017,
+        "p95_ms": 7.305,
+        "mean_ms": 5.007
+      },
+      "write": {
+        "median_ms": 7.817,
+        "p95_ms": 10.532,
+        "mean_ms": 8.284
+      }
+    },
+    "go": {
+      "no_owl": {
+        "median_ms": 0.285,
+        "p95_ms": 0.357,
+        "mean_ms": 0.295
+      },
+      "one_query": {
+        "median_ms": 0.615,
+        "p95_ms": 0.783,
+        "mean_ms": 0.662
+      },
+      "list": {
+        "median_ms": 1.748,
+        "p95_ms": 2.086,
+        "mean_ms": 1.8
+      },
+      "open": {
+        "median_ms": 1.649,
+        "p95_ms": 1.742,
+        "mean_ms": 1.669
+      },
+      "search": {
+        "median_ms": 1.507,
+        "p95_ms": 1.812,
+        "mean_ms": 1.544
+      },
+      "insights": {
+        "median_ms": 7.987,
+        "p95_ms": 10.865,
+        "mean_ms": 8.536
+      },
+      "write": {
+        "median_ms": 6.689,
+        "p95_ms": 7.573,
+        "mean_ms": 6.559
+      }
+    },
+    "rust": {
+      "no_owl": {
+        "median_ms": 0.305,
+        "p95_ms": 0.358,
+        "mean_ms": 0.31
+      },
+      "one_query": {
+        "median_ms": 0.617,
+        "p95_ms": 0.732,
+        "mean_ms": 0.64
+      },
+      "list": {
+        "median_ms": 1.768,
+        "p95_ms": 2.059,
+        "mean_ms": 1.812
+      },
+      "open": {
+        "median_ms": 1.666,
+        "p95_ms": 1.755,
+        "mean_ms": 1.681
+      },
+      "search": {
+        "median_ms": 1.536,
+        "p95_ms": 1.785,
+        "mean_ms": 1.552
+      },
+      "insights": {
+        "median_ms": 8.125,
+        "p95_ms": 10.181,
+        "mean_ms": 8.655
+      },
+      "write": {
+        "median_ms": 6.773,
+        "p95_ms": 7.542,
+        "mean_ms": 6.517
+      }
+    }
+  }
+}

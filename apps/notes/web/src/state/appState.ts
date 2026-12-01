@@ -6,7 +6,7 @@ export const DEFAULT_USER = "ada";
 export const DEFAULT_DEPTH = 3;
 export const MAX_DEPTH = 5;
 
-export const VIEWS = ["notes", "search", "insights", "activity", "console"] as const;
+export const VIEWS = ["notes", "search", "insights", "activity", "console", "benchmarks"] as const;
 export type View = (typeof VIEWS)[number];
 
 /** What the note pane is doing: showing a note, a new one, or an edit. */
