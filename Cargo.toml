@@ -153,6 +153,11 @@ name = "navigation_bench"
 path = "benches/navigation_bench.rs"
 harness = false
 
+[[bench]]
+name = "concurrency_bench"
+path = "benches/concurrency_bench.rs"
+harness = false
+
 # In a browser, randomness comes from the browser.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

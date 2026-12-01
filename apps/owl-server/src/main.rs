@@ -3,7 +3,7 @@ use clap::Parser;
 use owl_db::storage::RustStore;
 use owl_db::storage_engine::S3Config;
 use owl_server::{
-    checkpoint_if_written, open_in_objects, router, ObjectOptions, Objects, Options, Reader, Role,
+    checkpoint_if_written, router, ObjectOptions, Objects, Options, Reader, Role,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -110,6 +110,11 @@ struct Arguments {
     /// shows what was published when it started.
     #[arg(long, env = "OWL_REFRESH_SECONDS", requires = "read_only")]
     refresh_seconds: Option<u64>,
+    /// With an object store: replicate committed WAL frames off-node before
+    /// acknowledging durability, and let --read-only replicas catch up live
+    /// from WAL chunks between checkpoints.
+    #[arg(long, env = "OWL_REPLICATE_WAL")]
+    replicate_wal: bool,
 }
 
 impl Arguments {
@@ -184,10 +189,19 @@ async fn main() -> Result<()> {
                 Role::Reader => {
                     let (opened, store) =
                         Reader::open(&arguments.data, max_size, objects).map_err(|error| anyhow!(error))?;
+                    if arguments.replicate_wal {
+                        let _ = opened.catch_up(&store);
+                    }
                     reader = Some(opened);
                     store
                 }
-                _ => open_in_objects(&arguments.data, max_size, objects).map_err(|error| anyhow!(error))?,
+                _ => owl_server::open_in_objects_with_wal_replication(
+                    &arguments.data,
+                    max_size,
+                    objects,
+                    arguments.replicate_wal,
+                )
+                .map_err(|error| anyhow!(error))?,
             };
             println!(
                 "{} {} at commit {}, with its parts in an object store",
@@ -254,13 +268,20 @@ async fn main() -> Result<()> {
     }
     if let (Some(seconds), Some(mut reader)) = (arguments.refresh_seconds, reader) {
         let decoded = arguments.decoded_documents;
+        let slot_for_refresh = slot.clone();
+        let live_wal = arguments.replicate_wal;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(seconds.max(1)));
             tick.tick().await;
             loop {
                 tick.tick().await;
+                let current = slot_for_refresh.get();
                 let refreshed = tokio::task::spawn_blocking(move || {
-                    let outcome = reader.refresh();
+                    let outcome = if live_wal {
+                        reader.refresh_live(&current)
+                    } else {
+                        reader.refresh()
+                    };
                     (reader, outcome)
                 })
                 .await;
@@ -272,7 +293,7 @@ async fn main() -> Result<()> {
                             let _ = store.set_decoded_budget(Some(budget));
                         }
                         println!("now serving publication {}", reader.published());
-                        slot.replace(store);
+                        slot_for_refresh.replace(store);
                     }
                     Ok(None) => {}
                     // The publication being served is still served.

@@ -259,6 +259,7 @@ database for reading, with nothing but the bucket.
 | `--object-cache-mib` | | Most the local cache of parts may hold; 256 by default |
 | `--checkpoint-seconds` | `OWL_CHECKPOINT_SECONDS` | Checkpoint this often when something has been written |
 | `--refresh-seconds` | `OWL_REFRESH_SECONDS` | With `--read-only`: look this often for a newer publication |
+| `--replicate-wal` | `OWL_REPLICATE_WAL` | Ship the log to the object store before a commit is acknowledged; see below |
 
 The access key and secret are read from `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`.
@@ -295,6 +296,29 @@ after its last checkpoint is not carried over. If the old writer is still
 running it keeps answering from its own disk, but it can no longer publish
 and cannot be started again as the writer.
 
+**Shipping the log.** With `--replicate-wal` the writer also puts each
+commit's part of the log in the object store, and acknowledges the commit
+only once it is there. Two things follow.
+
+- A writer that takes over begins from the last publication and then
+  applies the shipped log, so every commit the old writer acknowledged is
+  carried over, published or not. This holds whether or not the new writer
+  is itself started with the flag.
+- A reader started with the flag applies the shipped log each time it
+  looks, so it follows the writer commit by commit between publications.
+
+The price is that every commit waits for a put to the object store. A
+writer that has been replaced may still put a piece of its log before it
+finds out; the new writer records in the pointer where it began, and
+nothing a replaced writer put after that is ever applied. Shipped log that
+a publication has covered is deleted when it is published.
+
+`/v1/query` takes `"min_lsn": n`. A server that has not reached commit `n`
+answers `503` with the code `stale_replica`. No answer yet tells a client
+the number of the commit its write made, so this is of use only to a
+program that learns the number some other way, such as from a backup's
+`committed_lsn`.
+
 ```bash
 owl-server --data /var/owl/shop.owl --s3-bucket my-bucket --s3-prefix shop/ --checkpoint-seconds 10
 ```
@@ -319,4 +343,5 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 409 | `backups_disabled` | The server was started without `--backup-dir` |
 | 422 | `key_reused` | The `Idempotency-Key` was used before, for a different request |
 | 422 | `rejected` | Owl refused the statement: a type, a constraint, an unknown field |
+| 503 | `stale_replica` | The server has not reached the `min_lsn` asked for |
 | 500 | `internal` | The storage engine failed |

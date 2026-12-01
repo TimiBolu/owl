@@ -746,6 +746,10 @@ struct Fence {
     holder: String,
     /// The pointer's mark as this writer last wrote it.
     pointer: Mutex<String>,
+    /// Where the writers that took the database over begin in the shipped
+    /// log, as the pointer had it when this writer claimed. Every
+    /// publication carries it on.
+    log_starts: Vec<LogStart>,
     /// Set once the object store has shown that another writer has taken
     /// the database. Nothing more is written.
     lost: AtomicBool,
@@ -784,6 +788,146 @@ struct Retired {
 }
 
 type RetiredObjects = Arc<Mutex<Vec<Retired>>>;
+
+/// The prefix of WAL chunks kept for `database`.
+fn wal_chunk_prefix(database: &str) -> String {
+    format!("{database}.walchunk.")
+}
+
+/// The object a WAL chunk covering `first_lsn..=last_lsn` from `writer` is kept as.
+fn wal_chunk_key(database: &str, writer: u64, first_lsn: u64, last_lsn: u64) -> String {
+    format!("{database}.walchunk.{writer:016x}.{first_lsn:016x}-{last_lsn:016x}")
+}
+
+/// Parse `(writer, first_lsn, last_lsn)` from a WAL chunk key for `database`.
+fn parse_wal_chunk_key(database: &str, key: &str) -> Option<(u64, u64, u64)> {
+    let rest = key.strip_prefix(&wal_chunk_prefix(database))?;
+    let (writer, range) = rest.split_once('.')?;
+    let (first, last) = range.split_once('-')?;
+    let writer = u64::from_str_radix(writer, 16).ok()?;
+    let first = u64::from_str_radix(first, 16).ok()?;
+    let last = u64::from_str_radix(last, 16).ok()?;
+    Some((writer, first, last))
+}
+
+fn read_whole_object(objects: &dyn ObjectStore, key: &str) -> io::Result<Vec<u8>> {
+    let Some(len) = objects.len(key)? else {
+        return Err(not_found(key));
+    };
+    let mut buf = vec![0u8; len as usize];
+    let mut at = 0usize;
+    while at < buf.len() {
+        let count = objects.read_at(key, at as u64, &mut buf[at..])?;
+        if count == 0 {
+            break;
+        }
+        at += count;
+    }
+    buf.truncate(at);
+    Ok(buf)
+}
+
+/// The frames of the shipped log after commit `after` that count, by
+/// commit number: each frame's bytes, from the chunks in `objects`.
+///
+/// A frame counts when its chunk's writer had not been replaced by the
+/// time of that commit (see [`LogStart`]). Where two writers shipped the
+/// same commit and both count, they are the same commit, one shipped
+/// again by the writer that took it over, and the later writer's is kept.
+fn shipped_frames(
+    objects: &dyn ObjectStore,
+    database: &str,
+    starts: &[LogStart],
+    after: u64,
+) -> io::Result<BTreeMap<u64, (u64, Vec<u8>)>> {
+    let mut frames: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
+    for key in objects.list(&wal_chunk_prefix(database))? {
+        let Some((writer, _, last_lsn)) = parse_wal_chunk_key(database, &key) else {
+            continue;
+        };
+        if last_lsn <= after {
+            continue;
+        }
+        let bound = log_bound(starts, writer);
+        let bytes = match read_whole_object(objects, &key) {
+            Ok(bytes) => bytes,
+            // Deleted since it was listed: a publication has covered it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let scanned = super::store::scan_wal_frames_in_bytes(&bytes, Path::new(&key))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        for (lsn, start, end) in scanned {
+            if lsn <= after || bound.is_some_and(|bound| lsn > bound) {
+                continue;
+            }
+            if frames.get(&lsn).is_none_or(|(by, _)| *by < writer) {
+                frames.insert(lsn, (writer, bytes[start..end].to_vec()));
+            }
+        }
+    }
+    Ok(frames)
+}
+
+/// Bring the log in `directory` up to the last commit shipped to
+/// `objects`, and give that commit's number.
+///
+/// The log there is the one fetched with the publication. The shipped
+/// frames that follow it are appended, in order and without a gap. Doing
+/// it again, after a crash part way, carries on from what is there.
+fn replay_wal_chunks(
+    local: &dyn FileSystem,
+    objects: &dyn ObjectStore,
+    directory: &Path,
+    database: &str,
+    committed_lsn: u64,
+    starts: &[LogStart],
+) -> io::Result<u64> {
+    let wal_path = directory.join(database);
+    // The log fetched with the publication is kept: it holds the commits
+    // made since the publication's checkpoint. To this file system
+    // `create` means a new, empty file, so it is asked for only when
+    // there is no log.
+    let mut wal = local.open_with_options(
+        &wal_path,
+        &FileOptions {
+            read: true,
+            write: true,
+            create: !local.exists(&wal_path),
+            append: false,
+            truncate: false,
+        },
+    )?;
+    let existing = super::store::scan_wal_frames_in_file(wal.as_mut(), &wal_path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let mut local_last_lsn = existing
+        .last()
+        .map(|(lsn, _, _)| *lsn)
+        .unwrap_or(0)
+        .max(committed_lsn);
+    let local_end = existing.last().map(|(_, _, end)| *end).unwrap_or(0);
+    wal.set_len(local_end)?;
+    wal.seek(SeekFrom::Start(local_end))?;
+
+    let frames = shipped_frames(objects, database, starts, local_last_lsn)?;
+    while let Some((_, bytes)) = frames.get(&(local_last_lsn + 1)) {
+        let mut written = 0;
+        while written < bytes.len() {
+            let count = wal.write(&bytes[written..])?;
+            if count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "replayed WAL chunk could not be written",
+                ));
+            }
+            written += count;
+        }
+        local_last_lsn += 1;
+    }
+    wal.flush()?;
+    wal.sync()?;
+    Ok(local_last_lsn)
+}
 
 /// The object a part put by writer `writer` is kept as.
 fn part_object(name: &str, writer: u64) -> String {
@@ -1095,7 +1239,7 @@ impl ObjectFileSystem {
         local.create_dir_all(&directory)?;
         let pointer = Published::pointer(database);
         let mut attempts = 0;
-        let (writer, first, claimed, mark, name) = loop {
+        let (writer, first, mut claimed, mut mark, name) = loop {
             let current = Published::with_mark(objects.as_ref(), database)?;
             let last = current.as_ref().map_or(0, |(published, _)| published.writer);
             let holder = current.as_ref().map(|(published, _)| published.holder.clone()).unwrap_or_default();
@@ -1159,6 +1303,15 @@ impl ObjectFileSystem {
             // right: it has claimed nothing.
             write_record(local.as_ref(), &directory, database, &name, first)?;
             let mut claimed = current.as_ref().map(|(published, _)| published.clone()).unwrap_or_default();
+            // A take-over that never said where it begins shipped no log.
+            // If it was another directory's, it is forgotten. If it was
+            // this directory's, opened again after it stopped part way,
+            // it is finished now, under this writer's number.
+            let unfinished = claimed.log_starts.iter().any(|start| start.after.is_none());
+            claimed.log_starts.retain(|start| start.after.is_some());
+            if take_over || unfinished {
+                claimed.log_starts.push(LogStart { writer, after: None });
+            }
             claimed.writer = writer;
             claimed.holder = name.clone();
             let encoded = serde_json::to_vec(&claimed).map_err(io::Error::other)?;
@@ -1173,6 +1326,37 @@ impl ObjectFileSystem {
             }
         };
         local.sync_all()?;
+        if claimed.log_starts.last().is_some_and(|start| start.after.is_none()) {
+            // The claim has stopped the writer before: a chunk it puts
+            // from here on it does not acknowledge. So every commit it
+            // did acknowledge is in a chunk that is there now.
+            let starts: Vec<LogStart> =
+                claimed.log_starts.iter().filter(|start| start.after.is_some()).cloned().collect();
+            let last = replay_wal_chunks(
+                local.as_ref(),
+                objects.as_ref(),
+                &directory,
+                database,
+                claimed.committed_lsn,
+                &starts,
+            )?;
+            local.sync_all()?;
+            // And only now where this writer begins, once what came
+            // before it is on its own disk. Dying before this leaves the
+            // take-over unfinished, to be done again from the start.
+            if let Some(start) = claimed.log_starts.last_mut() {
+                start.after = Some(last);
+            }
+            let encoded = serde_json::to_vec(&claimed).map_err(io::Error::other)?;
+            mark = objects
+                .put_if(&pointer, &mut &encoded[..], encoded.len() as u64, Some(mark.as_str()))?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("'{database}' was taken over by another writer while this one was taking it over"),
+                    )
+                })?;
+        }
 
         // The parts that are this line's: those the publication lists,
         // and those put by this line's writers, the newest of each name.
@@ -1216,6 +1400,7 @@ impl ObjectFileSystem {
             claimed_at: claimed.number,
             holder: name,
             pointer: Mutex::new(mark),
+            log_starts: claimed.log_starts.clone(),
             lost: AtomicBool::new(false),
         }));
         Ok(Arc::new(filesystem))
@@ -1276,6 +1461,50 @@ impl ObjectFileSystem {
             published.parts.iter().map(|(name, object)| (name.clone(), (object.clone(), None))).collect(),
         ));
         Ok((Arc::new(filesystem), published))
+    }
+
+    /// Bring a read-only copy up to the last commit shipped to `objects`,
+    /// without opening it again from a publication, and give the commit
+    /// it is then at.
+    ///
+    /// Only frames that count are applied: see [`LogStart`]. While a
+    /// writer is taking the database over, and has not yet said where it
+    /// begins, nothing is applied, since which of the chunks there count
+    /// is not yet settled. The same when the pointer moved while the
+    /// chunks were being read. The next call tries again.
+    pub fn catch_up_reader(
+        objects: &dyn ObjectStore,
+        database: &str,
+        store: &super::store::RustStore,
+    ) -> OQLResult<u64> {
+        let failed = |what: &str, error: io::Error| OQLError::storage_error(&format!("{what}: {error}"), None);
+        let current_lsn = store.committed_lsn();
+        let Some((pointer, mark)) =
+            Published::with_mark(objects, database).map_err(|error| failed("read the pointer", error))?
+        else {
+            return Ok(current_lsn);
+        };
+        if pointer.log_starts.iter().any(|start| start.after.is_none()) {
+            return Ok(current_lsn);
+        }
+        let frames = shipped_frames(objects, database, &pointer.log_starts, current_lsn)
+            .map_err(|error| failed("read WAL chunks", error))?;
+        let unmoved = objects
+            .version(&Published::pointer(database))
+            .map_err(|error| failed("read the pointer", error))?;
+        if unmoved.as_deref() != Some(mark.as_str()) {
+            return Ok(current_lsn);
+        }
+        let mut next = current_lsn + 1;
+        let mut bytes = Vec::new();
+        while let Some((_, frame)) = frames.get(&next) {
+            bytes.extend_from_slice(frame);
+            next += 1;
+        }
+        if bytes.is_empty() {
+            return Ok(current_lsn);
+        }
+        store.apply_wal_chunk(&bytes)
     }
 
     /// Remove the local copy of every part that is in the object store,
@@ -1528,6 +1757,50 @@ fn belongs_to(database: &str, name: &str) -> bool {
     name == database || name.strip_prefix(database).is_some_and(|rest| rest.starts_with('.'))
 }
 
+impl super::store::WalSink for ObjectFileSystem {
+    fn ship_wal(&self, first_lsn: u64, last_lsn: u64, bytes: &[u8]) -> OQLResult<()> {
+        if self.reads_only {
+            return Err(OQLError::storage_error(
+                "wal replication: a reader does not write",
+                None,
+            ));
+        }
+        if bytes.is_empty() || last_lsn < first_lsn {
+            return Ok(());
+        }
+        let fence = self.fence.as_deref().ok_or_else(|| {
+            OQLError::storage_error("wal replication requires a fenced writer", None)
+        })?;
+        fence
+            .held()
+            .map_err(|error| OQLError::storage_error(&error.to_string(), None))?;
+        let pointer_key = Published::pointer(&fence.database);
+        let expected_mark = fence.pointer.lock().unwrap().clone();
+        let key = wal_chunk_key(&fence.database, fence.writer, first_lsn, last_lsn);
+        self.objects
+            .put(&key, &mut &bytes[..], bytes.len() as u64)
+            .map_err(|error| {
+                OQLError::storage_error(&format!("wal replication put failed: {error}"), None)
+            })?;
+        let current_mark = self.objects.version(&pointer_key).map_err(|error| {
+            OQLError::storage_error(&format!("wal replication fence check failed: {error}"), None)
+        })?;
+        if current_mark.as_deref() != Some(expected_mark.as_str()) {
+            let newest = Published::with_mark(self.objects.as_ref(), &fence.database)
+                .map_err(|error| {
+                    OQLError::storage_error(
+                        &format!("wal replication fence check failed: {error}"),
+                        None,
+                    )
+                })?;
+            if newest.is_some_and(|(published, _)| published.writer != fence.writer) {
+                return Err(OQLError::storage_error(&fence.taken().to_string(), None));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One file of a publication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedFile {
@@ -1567,6 +1840,40 @@ pub struct Published {
     /// A part not named here is kept under its own name.
     #[serde(default)]
     pub parts: BTreeMap<String, String>,
+    /// Where each writer that took the database over begins in the log
+    /// shipped to the object store: see [`LogStart`].
+    #[serde(default)]
+    pub log_starts: Vec<LogStart>,
+}
+
+/// Where a writer that took the database over begins in the shipped log.
+///
+/// A writer that has been replaced may still put a chunk of its log in
+/// the object store: it finds out that it was replaced only afterwards,
+/// and acknowledges nothing in that chunk. The chunk is there all the
+/// same, and carries commit numbers the new writer goes on to use for
+/// commits of its own. So the new writer says, in the pointer, the last
+/// commit it took from the writers before it. Of their chunks, only
+/// commits up to that one count from then on, for the next writer to take
+/// over and for a reader catching up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogStart {
+    /// The writer that took over.
+    pub writer: u64,
+    /// The last commit it took from the writers before it. `None` while
+    /// it is still taking over: it has claimed the database, and has not
+    /// yet said where it begins. It ships no log until it has.
+    pub after: Option<u64>,
+}
+
+/// The last commit of `writer`'s chunks that counts, or `None` when all
+/// of them do: the start of the first writer after it that took over.
+fn log_bound(starts: &[LogStart], writer: u64) -> Option<u64> {
+    starts
+        .iter()
+        .filter(|start| start.writer > writer)
+        .filter_map(|start| start.after)
+        .min()
 }
 
 impl Published {
@@ -1761,6 +2068,7 @@ impl super::store::StoreCore {
                 holder: fence.map(|fence| fence.holder.clone()).unwrap_or_default(),
                 by,
                 parts,
+                log_starts: fence.map(|fence| fence.log_starts.clone()).unwrap_or_default(),
             };
             // The pointer goes last. Until it moves, readers see the
             // publication before, whole.
@@ -1796,6 +2104,10 @@ impl super::store::StoreCore {
         if let Ok(keys) = objects.list(&name) {
             for key in keys {
                 if Published::number_of(&name, &key).is_some_and(|number| number < keep_from) {
+                    let _ = objects.delete(&key);
+                } else if parse_wal_chunk_key(&name, &key)
+                    .is_some_and(|(_, _, last_lsn)| last_lsn <= published.committed_lsn)
+                {
                     let _ = objects.delete(&key);
                 }
             }
@@ -2476,5 +2788,198 @@ mod tests {
         );
         // The first copy is untouched by the second.
         assert_eq!(codes(&first), (0..=300).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn wal_replication_preserves_unpublished_commits_across_total_disk_loss_and_take_over() {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let old_machine = Arc::new(SimulatedFileSystem::new(870));
+        let (old, old_filesystem) = write(&old_machine, &objects);
+        old.replicate_wal(old_filesystem.clone()).unwrap();
+        for number in 0..50 {
+            old.put_document(&event(number)).unwrap();
+        }
+        old.checkpoint().unwrap();
+        old.publish(&old_filesystem).unwrap();
+
+        // Commit more rows after the last publication, then lose the old
+        // machine completely without publishing again.
+        for number in 50..100 {
+            old.put_document(&event(number)).unwrap();
+        }
+        let chunk_count_before = objects
+            .list(&wal_chunk_prefix("shop.owl"))
+            .unwrap()
+            .len();
+        assert!(chunk_count_before > 0, "committed frames must be shipped to object store");
+        drop(old);
+        drop(old_filesystem);
+        drop(old_machine);
+
+        let new_machine = Arc::new(SimulatedFileSystem::new(871));
+        let new_filesystem =
+            ObjectFileSystem::take_over(new_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
+        let new = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, new_filesystem.clone()).unwrap();
+        assert_eq!(codes(&new), (0..100).collect::<Vec<_>>());
+
+        // Publishing from the new writer cleans up WAL chunks already covered
+        // by the published checkpoint.
+        new.checkpoint().unwrap();
+        new.publish(&new_filesystem).unwrap();
+        let chunks_after_publish = objects.list(&wal_chunk_prefix("shop.owl")).unwrap();
+        assert!(
+            chunks_after_publish.is_empty(),
+            "covered WAL chunks should be deleted after publish: {chunks_after_publish:?}"
+        );
+    }
+
+    #[test]
+    fn fenced_writer_cannot_ack_replicated_wal_commits_after_take_over() {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let old_machine = Arc::new(SimulatedFileSystem::new(872));
+        let (old, old_filesystem) = write(&old_machine, &objects);
+        old.replicate_wal(old_filesystem.clone()).unwrap();
+        for number in 0..20 {
+            old.put_document(&event(number)).unwrap();
+        }
+        old.checkpoint().unwrap();
+        old.publish(&old_filesystem).unwrap();
+
+        for number in 20..30 {
+            old.put_document(&event(number)).unwrap();
+        }
+
+        let new_machine = Arc::new(SimulatedFileSystem::new(873));
+        let new_filesystem =
+            ObjectFileSystem::take_over(new_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
+        let new = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, new_filesystem).unwrap();
+        assert_eq!(codes(&new), (0..30).collect::<Vec<_>>());
+
+        // The fenced old writer must fail to acknowledge any new commit.
+        let refused = old.put_document(&event(30)).err().expect("fenced writer must not ack commits");
+        assert!(refused.to_string().contains("taken over") || refused.to_string().contains("durable"), "{refused}");
+        assert_eq!(codes(&new), (0..30).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_chunk_put_by_a_replaced_writer_is_not_taken_for_the_new_writers() {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let old_machine = Arc::new(SimulatedFileSystem::new(877));
+        let (old, old_filesystem) = write(&old_machine, &objects);
+        old.replicate_wal(old_filesystem.clone()).unwrap();
+        for number in 0..20 {
+            old.put_document(&event(number)).unwrap();
+        }
+        old.checkpoint().unwrap();
+        old.publish(&old_filesystem).unwrap();
+        for number in 20..30 {
+            old.put_document(&event(number)).unwrap();
+        }
+
+        let second_machine = Arc::new(SimulatedFileSystem::new(878));
+        let second_filesystem =
+            ObjectFileSystem::take_over(second_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
+        let second = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, second_filesystem.clone()).unwrap();
+        second.replicate_wal(second_filesystem.clone()).unwrap();
+
+        // The old writer, not yet knowing, puts the chunk of a commit and
+        // is then refused. The chunk stays, under the number of the commit
+        // the new writer makes next.
+        assert!(old.put_document(&event(900)).is_err());
+        second.put_document(&event(30)).unwrap();
+        drop(second);
+        drop(second_filesystem);
+
+        // A third writer takes what the second acknowledged, and nothing
+        // of what the first put after it was replaced.
+        let third_machine = Arc::new(SimulatedFileSystem::new(879));
+        let third_filesystem =
+            ObjectFileSystem::take_over(third_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
+        let third = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, third_filesystem).unwrap();
+        assert_eq!(codes(&third), (0..31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn wal_replication_survives_simulated_s3_faults_and_take_over() {
+        use super::super::s3::{S3Config, S3Faults, S3ObjectStore, SimulatedS3};
+
+        let s3 = Arc::new(SimulatedS3::new("owl-test", false, 874));
+        s3.set_faults(S3Faults {
+            lost_request: 0.15,
+            lost_answer: 0.15,
+            ..S3Faults::default()
+        });
+        let config = S3Config::aws("owl-test", "us-east-1", "key", "secret");
+        let objects: Arc<dyn ObjectStore> = Arc::new(S3ObjectStore::new(
+            config.clone(),
+            s3.clone(),
+            Arc::new(|| 1_700_000_000),
+            874,
+        ));
+
+        let old_machine = Arc::new(SimulatedFileSystem::new(875));
+        let old_filesystem =
+            ObjectFileSystem::writer(old_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
+        let old = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, old_filesystem.clone()).unwrap();
+        old.replicate_wal(old_filesystem.clone()).unwrap();
+        for number in 0..30 {
+            old.put_document(&event(number)).unwrap();
+        }
+        old.checkpoint().unwrap();
+        old.publish(&old_filesystem).unwrap();
+        for number in 30..60 {
+            old.put_document(&event(number)).unwrap();
+        }
+        drop(old);
+        drop(old_filesystem);
+
+        let objects2: Arc<dyn ObjectStore> = Arc::new(S3ObjectStore::new(
+            config,
+            s3,
+            Arc::new(|| 1_700_000_000),
+            875,
+        ));
+        let new_machine = Arc::new(SimulatedFileSystem::new(876));
+        let new_filesystem =
+            ObjectFileSystem::take_over(new_machine, objects2, "", "shop.owl", 8 << 20).unwrap();
+        let new = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, new_filesystem).unwrap();
+        assert_eq!(codes(&new), (0..60).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_read_only_replica_catches_up_live_from_replicated_wal_chunks() {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let writer_machine = Arc::new(SimulatedFileSystem::new(880));
+        let (writer, writer_fs) = write(&writer_machine, &objects);
+        writer.replicate_wal(writer_fs.clone()).unwrap();
+
+        for number in 0..25 {
+            writer.put_document(&event(number)).unwrap();
+        }
+        writer.checkpoint().unwrap();
+        writer.publish(&writer_fs).unwrap();
+
+        let (reader, _reader_fs) = read(881, &objects);
+        reader.set_read_only(true);
+        assert_eq!(codes(&reader), (0..25).collect::<Vec<_>>());
+
+        // Writer commits more rows without checkpointing or publishing.
+        for number in 25..60 {
+            writer.put_document(&event(number)).unwrap();
+        }
+        assert_eq!(codes(&reader), (0..25).collect::<Vec<_>>());
+
+        // Reader catches up directly from WAL chunks in the object store
+        // without reopening.
+        let caught_up_lsn =
+            ObjectFileSystem::catch_up_reader(objects.as_ref(), "shop.owl", &reader).unwrap();
+        assert!(caught_up_lsn >= 60);
+        assert_eq!(codes(&reader), (0..60).collect::<Vec<_>>());
+
+        // A second catch-up with nothing new is a no-op.
+        let same_lsn =
+            ObjectFileSystem::catch_up_reader(objects.as_ref(), "shop.owl", &reader).unwrap();
+        assert_eq!(same_lsn, caught_up_lsn);
+        assert_eq!(codes(&reader), (0..60).collect::<Vec<_>>());
     }
 }
