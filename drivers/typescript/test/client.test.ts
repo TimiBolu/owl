@@ -3,7 +3,7 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { Client, OwlError, OwlUnreachableError, isConflict } from "../dist/index.js";
-import { TOKEN, serverBinary, startServer, type Running } from "./server.ts";
+import { TOKEN, serverBinary, startProxy, startServer, type Proxy, type Running, type Seen } from "./server.ts";
 
 interface Order {
   id: string;
@@ -320,5 +320,230 @@ describe("transactions", { skip }, () => {
     const failure = await failureOf(tx.commit());
     assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
     assert.deepEqual(await db.query(`orders.count()`), [{ count: 2 }]);
+  });
+});
+
+describe("writes sent again", { skip }, () => {
+  const running = shop();
+  let proxy: Proxy | undefined;
+  before(async () => {
+    if (binary) proxy = await startProxy(running().url);
+  });
+  after(async () => {
+    await proxy?.stop();
+  });
+
+  /** The proxy with nothing seen and losing nothing, and a client that goes through it. */
+  function through(options: { writeRetries?: number; transactionAttempts?: number } = {}): { lossy: Proxy; far: Client } {
+    assert.ok(proxy, "the proxy is not running");
+    proxy.seen.length = 0;
+    proxy.loseRequest = () => false;
+    proxy.loseAnswer = () => false;
+    return { lossy: proxy, far: new Client(proxy.url, { token: TOKEN, ...options }) };
+  }
+
+  /** True for the first request `which` picks, and for no other. */
+  function once(which: (request: Seen) => boolean): (request: Seen) => boolean {
+    let done = false;
+    return (request) => {
+      if (done || !which(request)) return false;
+      done = true;
+      return true;
+    };
+  }
+
+  /** Roll a transaction back behind the client's back. */
+  async function forget(rollback: string): Promise<void> {
+    const answer = await fetch(running().url + rollback, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(answer.status, 200);
+  }
+
+  const stock = async (): Promise<unknown> => (await running().db.query(`orders.where { .id == "o1" }.select { stock }`))[0]?.["stock"];
+
+  test("a write whose answer is lost is applied once", async () => {
+    const { db } = running();
+    const { lossy, far } = through();
+    const before = Number(await stock());
+
+    lossy.loseAnswer = once((request) => request.path === "/v1/query");
+    const rows = await far.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`);
+    assert.equal(rows.length, 1);
+    assert.equal(await stock(), before - 1);
+    assert.equal(lossy.seen.length, 2);
+    assert.match(lossy.seen[0]?.key ?? "", /^[\x21-\x7e]{1,128}$/);
+    assert.equal(lossy.seen[1]?.key, lossy.seen[0]?.key);
+    assert.equal(lossy.seen[1]?.body, lossy.seen[0]?.body);
+
+    // Twice lost is still once applied, and an insert is no different.
+    let lost = 0;
+    lossy.seen.length = 0;
+    lossy.loseAnswer = (request) => request.path === "/v1/insert" && lost++ < 2;
+    assert.deepEqual(await far.insert("customers", [{ id: "c5", name: "Eve", email: "eve@x.org" }]), ["c5"]);
+    assert.deepEqual(await db.query(`customers.where { .id == "c5" }.count()`), [{ count: 1 }]);
+    assert.equal(lossy.seen.length, 3);
+    assert.equal(new Set(lossy.seen.map((request) => request.key)).size, 1);
+
+    // Each call has a key of its own.
+    lossy.seen.length = 0;
+    await far.query(`orders.count()`);
+    await far.query(`orders.count()`);
+    assert.equal(new Set(lossy.seen.map((request) => request.key)).size, 2);
+  });
+
+  test("with retries turned off the failure is thrown", async () => {
+    const { lossy, far } = through({ writeRetries: 0 });
+    const before = Number(await stock());
+    lossy.loseAnswer = once((request) => request.path === "/v1/query");
+    await assert.rejects(far.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`), OwlUnreachableError);
+    assert.equal(lossy.seen.length, 1);
+    assert.notEqual(lossy.seen[0]?.key, undefined);
+    // It was applied, which the caller cannot know.
+    assert.equal(await stock(), before - 1);
+  });
+
+  test("when every try is lost the failure is thrown", async () => {
+    const { lossy, far } = through();
+    lossy.loseRequest = (request) => request.path === "/v1/insert";
+    await assert.rejects(far.insert("customers", [{ id: "c6", name: "Fay", email: "fay@x.org" }]), OwlUnreachableError);
+    assert.equal(lossy.seen.length, 3);
+    assert.deepEqual(await running().db.query(`customers.where { .id == "c6" }.count()`), [{ count: 0 }]);
+  });
+
+  test("an answer from the server is not sent again", async () => {
+    const { lossy, far } = through();
+    const refused = await failureOf(far.insert("customers", [{ id: "c1", name: "Dup", email: "d@x.org" }]));
+    assert.deepEqual([refused.status, refused.code], [422, "rejected"]);
+    const broken = await failureOf(far.query(`orders.where {`));
+    assert.deepEqual([broken.status, broken.code], [400, "parse_error"]);
+    assert.deepEqual(lossy.seen.map((request) => request.path), ["/v1/insert", "/v1/query"]);
+  });
+
+  test("a commit whose answer is lost is made once", async () => {
+    const { lossy, far } = through();
+    const before = Number(await stock());
+    lossy.loseAnswer = once((request) => request.path.endsWith("/commit"));
+    let runs = 0;
+    await far.transaction(async (tx) => {
+      runs++;
+      await tx.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`);
+    });
+    assert.equal(runs, 1);
+    assert.equal(await stock(), before - 1);
+    const commits = lossy.seen.filter((request) => request.path.endsWith("/commit"));
+    assert.equal(commits.length, 2);
+    assert.notEqual(commits[0]?.key, undefined);
+    assert.equal(commits[1]?.key, commits[0]?.key);
+  });
+
+  test("a commit found not to have been made has its work run again", async () => {
+    // The first commit never arrives, and by the time it is sent again the
+    // server has let the transaction go.
+    const loseCommit = (): ((request: Seen) => Promise<boolean>) => {
+      const first = once((request) => request.path.endsWith("/commit"));
+      return async (request) => {
+        if (!first(request)) return false;
+        await forget(request.path.replace(/commit$/, "rollback"));
+        return true;
+      };
+    };
+
+    const { lossy, far } = through();
+    const before = Number(await stock());
+    lossy.loseRequest = loseCommit();
+    let runs = 0;
+    await far.transaction(async (tx) => {
+      runs++;
+      await tx.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`);
+    });
+    assert.equal(runs, 2);
+    assert.equal(await stock(), before - 1);
+    const commits = lossy.seen.filter((request) => request.path.endsWith("/commit"));
+    assert.equal(commits.length, 3);
+    assert.equal(commits[1]?.key, commits[0]?.key);
+    assert.notEqual(commits[2]?.key, commits[0]?.key);
+
+    // It counts as an attempt.
+    const single = through({ transactionAttempts: 1 });
+    single.lossy.loseRequest = loseCommit();
+    runs = 0;
+    const failure = await failureOf(
+      single.far.transaction(async (tx) => {
+        runs++;
+        await tx.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`);
+      }),
+    );
+    assert.equal(runs, 1);
+    assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
+    assert.equal(await stock(), before - 1);
+
+    // By hand, the server's error is thrown as it is.
+    const hand = through();
+    hand.lossy.loseRequest = loseCommit();
+    const tx = await hand.far.begin();
+    await tx.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`);
+    const thrown = await failureOf(tx.commit());
+    assert.deepEqual([thrown.status, thrown.code], [404, "no_such_transaction"]);
+    assert.ok(!isConflict(thrown) && !(thrown instanceof OwlUnreachableError));
+    assert.equal(await stock(), before - 1);
+  });
+
+  test("a transaction that is gone at the first try is not run again", async () => {
+    const { far } = through();
+    let runs = 0;
+    const failure = await failureOf(
+      far.transaction(async (tx) => {
+        runs++;
+        await forget(`/v1/transactions/${tx.id}/rollback`);
+      }),
+    );
+    assert.equal(runs, 1);
+    assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
+  });
+
+  test("only a write outside a transaction, and a commit, carry a key", async () => {
+    const { lossy, far } = through();
+    await far.health();
+    await far.script(`schema extras { id: String }`);
+    await far.check(`orders.count()`);
+    await far.catalogue();
+    const kept = await far.begin();
+    await kept.query(`orders.where { .id == "o2" }.update { stock: 3 }`);
+    await kept.insert("extras", [{ id: "e1" }]);
+    await kept.commit();
+    const dropped = await far.begin();
+    await dropped.query(`orders.count()`);
+    await dropped.rollback();
+    await far.query(`orders.count()`);
+    await far.insert("extras", [{ id: "e2" }]);
+
+    const keyed = lossy.seen.map((request) => [request.path.replace(/\/\d+\//, "/N/"), request.key !== undefined]);
+    assert.deepEqual(keyed, [
+      ["/v1/health", false],
+      ["/v1/script", false],
+      ["/v1/check", false],
+      ["/v1/catalogue", false],
+      ["/v1/transactions", false],
+      ["/v1/query", false],
+      ["/v1/insert", false],
+      ["/v1/transactions/N/commit", true],
+      ["/v1/transactions", false],
+      ["/v1/query", false],
+      ["/v1/transactions/N/rollback", false],
+      ["/v1/query", true],
+      ["/v1/insert", true],
+    ]);
+
+    // A statement inside a transaction is sent once, answered or not.
+    lossy.seen.length = 0;
+    lossy.loseAnswer = (request) => request.path === "/v1/query";
+    const tx = await far.begin();
+    await assert.rejects(tx.query(`orders.count()`), OwlUnreachableError);
+    assert.equal(lossy.seen.filter((request) => request.path === "/v1/query").length, 1);
+    lossy.loseAnswer = () => false;
+    await tx.rollback();
   });
 });

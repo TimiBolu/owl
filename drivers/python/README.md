@@ -100,8 +100,30 @@ status 0. Catch it before `OwlError` to treat it differently.
 
 A connection the server has closed is noticed before it is used again. If
 one fails all the same in the middle of a request, a read sent with GET is
-asked once more; a query or a write is not, because it may have been
-carried out, and the failure is raised as `OwlUnreachable`.
+asked once more.
+
+## Writes are sent again safely
+
+When a connection fails or times out after a write was sent, the client
+cannot tell whether the write was carried out. So `query` and `insert`
+outside a transaction, and every commit, carry an `Idempotency-Key` header
+with a new random key for each call. If no answer comes back, the same
+request is sent again with the same key, after 50 ms and then 200 ms, and
+the server carries the write out once however many times it arrives. If
+there is still no answer, the failure is raised as `OwlUnreachable`.
+
+An answer from the server is never sent for again, whatever its status.
+Statements inside a transaction, `begin`, `rollback`, `script` and the
+rest are sent once, as before.
+
+`Client(url, token, write_retries=2)` sets how many more times a write is
+sent. `write_retries=0` turns it off.
+
+If a commit had to be sent again and the server answers
+`no_such_transaction`, the commit was not made and nothing was applied.
+`transaction` runs its function again, as it does on a conflict, and
+counts it as an attempt. A `commit()` you call yourself raises that error,
+and the remedy is to run the work again in a new transaction.
 
 ## Named queries
 

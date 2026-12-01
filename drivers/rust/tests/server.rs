@@ -8,12 +8,14 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owl_client::{Client, Error, QueryOptions, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const TOKEN: &str = "test-token";
 
@@ -477,4 +479,270 @@ async fn an_abandoned_transaction_is_rolled_back_by_the_server() {
     let error = tx.commit().await.unwrap_err();
     assert_eq!((error.status(), error.code()), (Some(404), "no_such_transaction"));
     assert_eq!(count(&db, "orders").await, 2);
+}
+
+/// What the proxy does with one request.
+#[derive(Clone, Copy)]
+enum Lose {
+    /// Pass it on, then close the connection without the answer.
+    Answer,
+    /// Roll the transaction back in place of the commit asked for, then
+    /// close the connection without the answer.
+    Commit,
+}
+
+/// One request as the proxy saw it.
+#[derive(Clone, Debug)]
+struct Seen {
+    path: String,
+    key: Option<String>,
+}
+
+/// Stands between a client and the server, notes each request, and can be
+/// told to lose one.
+struct Proxy {
+    address: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    lose: Arc<Mutex<Option<(&'static str, Lose)>>>,
+}
+
+impl Proxy {
+    async fn start(server: &Server) -> Proxy {
+        let upstream = server.address.trim_start_matches("http://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let address = format!("http://{}", listener.local_addr().expect("its address"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let lose = Arc::new(Mutex::new(None));
+        let (noted, plan) = (seen.clone(), lose.clone());
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(serve(client, upstream.clone(), noted.clone(), plan.clone()));
+            }
+        });
+        Proxy { address, seen, lose }
+    }
+
+    fn client(&self) -> Client {
+        Client::builder(&self.address).token(TOKEN).build()
+    }
+
+    /// Lose the next request whose path ends with `ending`.
+    fn lose_next(&self, ending: &'static str, how: Lose) {
+        *self.lose.lock().unwrap() = Some((ending, how));
+    }
+
+    /// The requests seen since the last time of asking.
+    fn seen(&self) -> Vec<Seen> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+/// One connection from a client: each request goes to the server on a
+/// connection of its own, and the answer comes back unless it is to be lost.
+async fn serve(
+    mut client: TcpStream,
+    upstream: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    lose: Arc<Mutex<Option<(&'static str, Lose)>>>,
+) {
+    while let Some(request) = read_request(&mut client).await {
+        let text = String::from_utf8_lossy(&request).into_owned();
+        let (line, rest) = text.split_once("\r\n").expect("a request line");
+        let path = line.split(' ').nth(1).expect("a path").to_string();
+        let key = rest.lines().take_while(|header| !header.is_empty()).find_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.eq_ignore_ascii_case("idempotency-key").then(|| value.trim().to_string())
+        });
+        seen.lock().unwrap().push(Seen { path: path.clone(), key });
+        let how = {
+            let mut plan = lose.lock().unwrap();
+            match *plan {
+                Some((ending, how)) if path.ends_with(ending) => {
+                    *plan = None;
+                    Some(how)
+                }
+                _ => None,
+            }
+        };
+        let line = match how {
+            Some(Lose::Commit) => line.replace("/commit", "/rollback"),
+            _ => line.to_string(),
+        };
+        let mut server = TcpStream::connect(&upstream).await.expect("the server is there");
+        server.write_all(format!("{line}\r\nConnection: close\r\n{rest}").as_bytes()).await.expect("the request goes on");
+        let mut answer = Vec::new();
+        server.read_to_end(&mut answer).await.expect("the server answers");
+        if how.is_some() {
+            return;
+        }
+        if client.write_all(&answer).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One whole request, or nothing when the client has closed.
+async fn read_request(client: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|header| header.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().expect("a length"));
+            if request.len() >= end + 4 + length {
+                return Some(request);
+            }
+        }
+        match client.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+async fn stock(db: &Client) -> i64 {
+    let rows: Vec<Row> = db.query("orders.where { .id == \"o1\" }.select { stock }", ()).await.expect("the stock");
+    rows[0]["stock"].as_i64().expect("a whole number")
+}
+
+#[tokio::test]
+async fn a_write_whose_answer_is_lost_is_applied_once() {
+    let (server, direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+
+    proxy.lose_next("/v1/insert", Lose::Answer);
+    let ids = db.insert("customers", json!([{ "id": "c3", "name": "Cy", "email": "cy@x.org" }])).await.unwrap();
+    assert_eq!(ids, ["c3"], "the answer is that of the first time");
+    assert_eq!(count(&direct, "customers").await, 3);
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let key = seen[0].key.clone().expect("a write carries a key");
+    assert!((1..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic()), "{key}");
+    assert_eq!(seen[1].key.as_ref(), Some(&key), "the second try carries the same key");
+
+    // A statement that would take two off if it ran twice.
+    proxy.lose_next("/v1/query", Lose::Answer);
+    let rows: Vec<Row> = db.query("orders.where { .id == \"o1\" }.update { stock: .stock - 1 }", ()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(stock(&direct).await, 9);
+    let again = proxy.seen();
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert_eq!(again[0].key, again[1].key);
+    assert_ne!(again[0].key.as_ref(), Some(&key), "each call has a key of its own");
+}
+
+#[tokio::test]
+async fn with_retries_off_a_lost_answer_is_an_error() {
+    let (server, direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = Client::builder(&proxy.address).token(TOKEN).write_retries(0).build();
+
+    proxy.lose_next("/v1/query", Lose::Answer);
+    let error = db.query::<Row>("orders.where { .id == \"o1\" }.update { stock: .stock - 1 }", ()).await.unwrap_err();
+    assert!(error.is_unreachable(), "{error:?}");
+    assert_eq!(proxy.seen().len(), 1);
+    assert_eq!(stock(&direct).await, 9, "it was applied all the same");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_a_failure_is_not_sent_for_again() {
+    let (server, _direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+
+    let parse = db.query::<Row>("orders.where {", ()).await.unwrap_err();
+    assert_eq!((parse.status(), parse.code()), (Some(400), "parse_error"));
+    let duplicate = db.insert("customers", json!([{ "id": "c1", "name": "Dup", "email": "d@x.org" }])).await.unwrap_err();
+    assert_eq!(duplicate.code(), "rejected");
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_commit_whose_answer_is_lost() {
+    let (server, direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+    let take_one = "orders.where { .id == \"o1\" }.update { stock: .stock - 1 }";
+
+    // The commit was made: sent again, it is answered as it was.
+    let tx = db.begin().await.unwrap();
+    tx.query::<Row>(take_one, ()).await.unwrap();
+    proxy.lose_next("/commit", Lose::Answer);
+    tx.commit().await.unwrap();
+    assert_eq!(stock(&direct).await, 9);
+    let commits: Vec<Seen> = proxy.seen().into_iter().filter(|seen| seen.path.ends_with("/commit")).collect();
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    assert!(commits[0].key.is_some());
+    assert_eq!(commits[0].key, commits[1].key);
+
+    // The commit was not made: by hand, the server's error as it is.
+    let tx = db.begin().await.unwrap();
+    tx.query::<Row>(take_one, ()).await.unwrap();
+    proxy.lose_next("/commit", Lose::Commit);
+    let error = tx.commit().await.unwrap_err();
+    assert_eq!((error.status(), error.code()), (Some(404), "no_such_transaction"));
+    assert_eq!(stock(&direct).await, 9);
+
+    // And in the helper, the work is run again.
+    proxy.lose_next("/commit", Lose::Commit);
+    let runs = AtomicUsize::new(0);
+    let runs_ref = &runs;
+    db.transaction(|tx| async move {
+        runs_ref.fetch_add(1, Ordering::SeqCst);
+        tx.query::<Row>(take_one, ()).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(stock(&direct).await, 8);
+
+    // Running it again counts as an attempt.
+    let once = Client::builder(&proxy.address).token(TOKEN).transaction_attempts(1).build();
+    proxy.lose_next("/commit", Lose::Commit);
+    let error = once
+        .transaction(|tx| async move {
+            tx.query::<Row>(take_one, ()).await?;
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "no_such_transaction");
+    assert_eq!(stock(&direct).await, 8);
+}
+
+#[tokio::test]
+async fn a_key_goes_only_where_the_server_takes_one() {
+    let (server, _direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+
+    db.script("schema notes { id: String }").await.unwrap();
+    db.transaction(|tx| async move {
+        tx.insert("notes", json!([{ "id": "n1" }])).await?;
+        tx.query::<Row>("notes.count()", ()).await?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    db.begin().await.unwrap().rollback().await.unwrap();
+    db.check("notes.count()").await.unwrap();
+    let seen = proxy.seen();
+    let paths: Vec<&str> = seen.iter().map(|seen| seen.path.rsplit('/').next().unwrap()).collect();
+    assert_eq!(paths, ["script", "transactions", "insert", "query", "commit", "transactions", "rollback", "check"]);
+    for one in &seen {
+        assert_eq!(one.key.is_some(), one.path.ends_with("/commit"), "{one:?}");
+    }
+
+    // Outside a transaction a query and an insert carry one each.
+    db.insert("notes", json!([{ "id": "n2" }])).await.unwrap();
+    assert_eq!(count(&db, "notes").await, 2);
+    let seen = proxy.seen();
+    assert!(seen.iter().all(|seen| seen.key.is_some()), "{seen:?}");
+    assert_ne!(seen[0].key, seen[1].key);
 }

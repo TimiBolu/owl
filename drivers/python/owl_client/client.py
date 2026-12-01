@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -25,6 +27,10 @@ timestamp as RFC 3339 text."""
 
 T = TypeVar("T")
 
+# How long to wait before sending a write again: 50 ms, 200 ms, then four
+# times longer each time, up to two seconds.
+_FIRST_PAUSE, _LONGEST_PAUSE = 0.05, 2.0
+
 
 class Client:
     """Talks to one owl-server.
@@ -40,13 +46,16 @@ class Client:
         token: str | None = None,
         *,
         transaction_attempts: int = 3,
+        write_retries: int = 2,
         timeout: float = 30.0,
         max_idle_connections: int = 16,
     ) -> None:
         """`url` is the server's address, such as "http://127.0.0.1:7878".
         `token` is sent as the bearer token on every request.
         `transaction_attempts` is how many times `transaction` runs its
-        function before giving up on a conflict. `timeout` is how many
+        function before giving up on a conflict. `write_retries` is how many
+        more times a write is sent when no answer to it came back; 0 turns
+        that off. `timeout` is how many
         seconds to wait on the server, for a connection or for an answer.
         `max_idle_connections` is how many open connections are kept
         between requests; more are opened when more threads ask at once."""
@@ -55,8 +64,11 @@ class Client:
             raise ValueError(f"not an http or https address: {url!r}")
         if transaction_attempts < 1:
             raise ValueError("transaction_attempts must be at least 1")
+        if write_retries < 0:
+            raise ValueError("write_retries must be 0 or more")
         self.url = url.rstrip("/")
         self.transaction_attempts = transaction_attempts
+        self.write_retries = write_retries
         self._prefix = parts.path.rstrip("/")
         self._headers = {"Accept": "application/json"}
         if token:
@@ -92,12 +104,18 @@ class Client:
         """Run one OQL statement and return its rows.
 
         `read_only` refuses a statement that would write. `max_ms` and
-        `max_rows` stop one that takes longer or reads more."""
+        `max_rows` stop one that takes longer or reads more.
+
+        If no answer comes back, the statement is sent again, up to
+        `write_retries` more times. The server carries it out once however
+        many times it arrives."""
         return self._query(None, text, params, read_only, max_ms, max_rows)
 
     def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
         """Add documents to a collection in one commit: all of them or, if
-        any is refused, none. Returns the ids of the documents inserted."""
+        any is refused, none. Returns the ids of the documents inserted.
+        Like `query`, it is sent again if no answer comes back, and the
+        documents are inserted once."""
         return self._insert(None, collection, documents)
 
     def script(self, source: str) -> dict[str, Any]:
@@ -141,7 +159,9 @@ class Client:
         changed a document this one wrote, `work` is run again in a new
         transaction, so it must read what it needs afresh each time and
         must not do anything outside the database that cannot be repeated.
-        After `transaction_attempts` attempts the conflict is raised."""
+        The same is done when the commit had to be sent again and the
+        server answers that it was never made. After `transaction_attempts`
+        attempts the failure is raised."""
         attempt = 1
         while True:
             tx = self.begin()
@@ -157,7 +177,8 @@ class Client:
                 tx.commit()
                 return result
             except OwlError as error:
-                if not error.is_conflict or attempt >= self.transaction_attempts:
+                not_made = error.is_conflict or (error.resent and error.code == "no_such_transaction")
+                if not not_made or attempt >= self.transaction_attempts:
                     raise
             attempt += 1
 
@@ -183,26 +204,37 @@ class Client:
             body["max_ms"] = max_ms
         if max_rows is not None:
             body["max_rows"] = max_rows
-        return self._call("POST", "/v1/query", body)["rows"]
+        return self._call("POST", "/v1/query", body, keyed=transaction is None)["rows"]
 
     def _insert(self, transaction: int | None, collection: str, documents: Sequence[Document]) -> list[str]:
         body: dict[str, Any] = {"collection": collection, "documents": list(documents)}
         if transaction is not None:
             body["transaction"] = transaction
-        return self._call("POST", "/v1/insert", body)["ids"]
+        return self._call("POST", "/v1/insert", body, keyed=transaction is None)["ids"]
 
-    def _call(self, method: str, path: str, body: Any = None) -> Any:
+    def _call(self, method: str, path: str, body: Any = None, *, keyed: bool = False) -> Any:
         """One request. Returns the JSON the server answered with, or
-        raises its failure."""
+        raises its failure.
+
+        A `keyed` request carries a new idempotency key, which makes it
+        safe to send again: the server carries out a write once for a key
+        and gives the same answer each time. The server refuses a key on a
+        statement inside a transaction and on a script."""
         headers = dict(self._headers)
+        retries = 0
+        if keyed:
+            headers["Idempotency-Key"] = uuid.uuid4().hex
+            retries = self.write_retries
         payload = None
         if body is not None:
             # NaN and infinity are not JSON, and the server would refuse them.
             payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        status, content = self._exchange(method, self._prefix + path, payload, headers)
+        status, content, resent = self._exchange(method, self._prefix + path, payload, headers, retries)
         if status >= 300:
-            raise _failure(status, content)
+            failure = _failure(status, content)
+            failure.resent = resent
+            raise failure
         try:
             # A dict keeps the order of the text, so a row's fields stay in
             # the order the server wrote them.
@@ -210,8 +242,17 @@ class Client:
         except ValueError as error:
             raise OwlError(status, "internal", f"the server's answer is not JSON: {error}") from None
 
-    def _exchange(self, method: str, path: str, payload: bytes | None, headers: dict[str, str]) -> tuple[int, bytes]:
+    def _exchange(
+        self, method: str, path: str, payload: bytes | None, headers: dict[str, str], retries: int = 0,
+    ) -> tuple[int, bytes, bool]:
+        """Send a request and return the status and body of the answer, and
+        whether the request had to be sent more than once.
+
+        Only a failure to get an answer is tried again, and only `retries`
+        times, which is above 0 only for a request with an idempotency
+        key. An answer is returned whatever its status."""
         retried = False
+        failures = 0
         while True:
             connection, reused = self._pool.take()
             try:
@@ -221,11 +262,17 @@ class Client:
             except (OSError, http.client.HTTPException) as error:
                 connection.close()
                 # The server may close a kept connection just as it is used
-                # again. A read is safe to ask a second time. A write is
-                # not: it may have been carried out before the connection
-                # went, so that failure goes to the caller.
+                # again. A read is safe to ask a second time, at once.
                 if reused and method == "GET" and not retried:
                     retried = True
+                    continue
+                # A write may have been carried out before the connection
+                # went. With a key it is safe to send again after a pause,
+                # and the server runs it once. Without one the failure
+                # goes to the caller.
+                if failures < retries:
+                    time.sleep(min(_FIRST_PAUSE * 4 ** failures, _LONGEST_PAUSE))
+                    failures += 1
                     continue
                 raise OwlUnreachable(self.url, error) from error
             except BaseException:
@@ -235,7 +282,7 @@ class Client:
                 connection.close()
             else:
                 self._pool.give(connection)
-            return response.status, content
+            return response.status, content, retried or failures > 0
 
 
 class Transaction:
@@ -266,11 +313,17 @@ class Transaction:
     def commit(self) -> None:
         """Apply everything the transaction wrote, or nothing. Either way
         the transaction is over. If the error raised has `is_conflict`, run
-        the work again in a new transaction."""
+        the work again in a new transaction.
+
+        If no answer comes back, the commit is sent again, up to the
+        client's `write_retries` more times, and is made once. If the
+        answer to one sent again is the error `no_such_transaction`, the
+        commit was not made and nothing was applied: run the work again in
+        a new transaction."""
         if self._done:
             raise RuntimeError("the transaction is already over")
         self._done = True
-        self._client._call("POST", f"/v1/transactions/{self.id}/commit", {})
+        self._client._call("POST", f"/v1/transactions/{self.id}/commit", {}, keyed=True)
 
     def rollback(self) -> None:
         """Abandon the transaction. Calling it after `commit` or a second

@@ -21,17 +21,25 @@
 // `update { stock: .stock - 1 }` from two callers takes two off. To make
 // several statements one step, use Transaction, which runs a function and
 // commits what it did, running it again if another commit got there first.
+//
+// A statement or insert outside a transaction, and a commit, is sent with
+// a key that names it, and the server makes a write with a key once
+// however many times it arrives. So when such a request gets no answer the
+// client sends it again: see WithWriteRetries.
 package owl
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Params are the values of a query's $name parameters.
@@ -83,7 +91,9 @@ func IsConflict(err error) bool {
 
 // IsUnreachable reports whether err is the server not answering: nothing
 // listening at the address, a connection dropped, a timeout. Whether the
-// request was applied is then not known.
+// request was applied is then not known. A statement or insert outside a
+// transaction, and a commit, has by then been sent again as
+// WithWriteRetries allows.
 func IsUnreachable(err error) bool {
 	var failure *Error
 	return errors.As(err, &failure) && failure.Code == Unreachable
@@ -95,6 +105,7 @@ type Client struct {
 	token    string
 	http     *http.Client
 	attempts int
+	retries  int
 }
 
 // Option adjusts a Client.
@@ -121,6 +132,21 @@ func WithTransactionAttempts(attempts int) Option {
 	}
 }
 
+// WithWriteRetries sets how many more times a request that got no answer
+// is sent: one whose connection was refused, reset or closed early, or
+// that ran into the HTTP client's timeout. The default is 2, after pauses
+// of about 50 and 200 milliseconds, and 0 turns it off.
+//
+// It covers a statement or insert outside a transaction, and a commit.
+// Each is sent with an Idempotency-Key header that is new for the call and
+// the same on every try, and the server makes a write with a key once and
+// gives the first answer again, so a write whose answer was lost is not
+// made twice. An answer from the server, whatever its status, is never
+// sent again, and neither is anything once the caller's context is done.
+func WithWriteRetries(retries int) Option {
+	return func(c *Client) { c.retries = max(retries, 0) }
+}
+
 // New returns a client for the server at address, such as
 // "http://127.0.0.1:7878".
 func New(address string, options ...Option) *Client {
@@ -128,6 +154,7 @@ func New(address string, options ...Option) *Client {
 		base:     strings.TrimRight(address, "/"),
 		http:     http.DefaultClient,
 		attempts: 16,
+		retries:  2,
 	}
 	for _, option := range options {
 		option(client)
@@ -275,6 +302,8 @@ type Tx struct {
 	client *Client
 	id     uint64
 	done   bool
+	// resent is whether the commit got no answer and was sent again.
+	resent bool
 }
 
 // Begin opens a transaction. Prefer Transaction, which commits, rolls back
@@ -315,12 +344,30 @@ func (t *Tx) Insert(ctx context.Context, collection string, documents any) ([]st
 // Commit applies everything the transaction wrote, or nothing. Either way
 // the transaction is over. If IsConflict holds for the error, run the work
 // again in a new transaction.
+//
+// A commit that got no answer is sent again, as WithWriteRetries allows,
+// and the server then says whether it was made. If it was, Commit returns
+// nil. If it was not, Commit returns the server's error, with the code
+// "no_such_transaction": nothing was applied, and the remedy is again to
+// run the work in a new transaction.
 func (t *Tx) Commit(ctx context.Context) error {
 	if t.done {
 		return errors.New("owl: the transaction is already over")
 	}
 	t.done = true
-	return t.client.call(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, nil)
+	key, err := newKey()
+	if err != nil {
+		return err
+	}
+	t.resent, err = t.client.send(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, nil, key)
+	return err
+}
+
+// notMade reports whether err is the server saying, of a commit sent again
+// after it got no answer, that the commit was never made.
+func (t *Tx) notMade(err error) bool {
+	var failure *Error
+	return t.resent && errors.As(err, &failure) && failure.Code == "no_such_transaction"
 }
 
 // Rollback abandons the transaction. Calling it after Commit or a second
@@ -339,8 +386,10 @@ func (t *Tx) Rollback(ctx context.Context) error {
 // returned. If the commit is refused because another commit changed a
 // document this one wrote, work is run again in a new transaction, so it
 // must read what it needs afresh each time and must not do anything
-// outside the database that cannot be repeated. After the configured
-// number of attempts the conflict is returned.
+// outside the database that cannot be repeated. The same is done when a
+// commit got no answer, was sent again, and the server says it was never
+// made. After the configured number of attempts the last such error is
+// returned.
 func (c *Client) Transaction(ctx context.Context, work func(tx *Tx) error) error {
 	var conflict error
 	for attempt := 0; attempt < c.attempts; attempt++ {
@@ -357,7 +406,7 @@ func (c *Client) Transaction(ctx context.Context, work func(tx *Tx) error) error
 		if err == nil {
 			return nil
 		}
-		if !IsConflict(err) {
+		if !IsConflict(err) && !tx.notMade(err) {
 			return err
 		}
 		conflict = err
@@ -427,7 +476,7 @@ func (c *Client) runQuery(ctx context.Context, transaction uint64, query string,
 	for _, option := range options {
 		option(fields)
 	}
-	return c.call(ctx, http.MethodPost, "/v1/query", c.request(transaction, fields), answer)
+	return c.write(ctx, "/v1/query", transaction, fields, answer)
 }
 
 func (c *Client) insert(ctx context.Context, transaction uint64, collection string, documents any) ([]string, error) {
@@ -435,10 +484,34 @@ func (c *Client) insert(ctx context.Context, transaction uint64, collection stri
 		IDs []string `json:"ids"`
 	}
 	fields := map[string]any{"collection": collection, "documents": documents}
-	if err := c.call(ctx, http.MethodPost, "/v1/insert", c.request(transaction, fields), &answer); err != nil {
+	if err := c.write(ctx, "/v1/insert", transaction, fields, &answer); err != nil {
 		return nil, err
 	}
 	return answer.IDs, nil
+}
+
+// write sends a statement or an insert. Outside a transaction it goes with
+// a key, so that it can be sent again if it gets no answer. Inside one it
+// goes without: the server takes the key with the commit.
+func (c *Client) write(ctx context.Context, path string, transaction uint64, fields map[string]any, answer any) error {
+	if transaction != 0 {
+		return c.call(ctx, http.MethodPost, path, c.request(transaction, fields), answer)
+	}
+	key, err := newKey()
+	if err != nil {
+		return err
+	}
+	_, err = c.send(ctx, http.MethodPost, path, fields, answer, key)
+	return err
+}
+
+// newKey makes the Idempotency-Key of one call: 128 random bits as hex.
+func newKey() (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", fmt.Errorf("owl: make an idempotency key: %w", err)
+	}
+	return hex.EncodeToString(random[:]), nil
 }
 
 // plain turns decoded numbers into int64 where they are whole and fit, and
@@ -466,34 +539,74 @@ func plain(value any) any {
 	}
 }
 
+// call sends a request once.
 func (c *Client) call(ctx context.Context, method, path string, body, answer any) error {
-	var payload io.Reader
+	_, err := c.send(ctx, method, path, body, answer, "")
+	return err
+}
+
+// send sends a request. With a key, a request that got no answer is sent
+// again with the same key, up to the client's number of retries, and
+// resent says whether that happened.
+func (c *Client) send(ctx context.Context, method, path string, body, answer any, key string) (resent bool, err error) {
+	var encoded []byte
 	if body != nil {
-		encoded, err := json.Marshal(body)
+		encoded, err = json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("owl: encode request: %w", err)
+			return false, fmt.Errorf("owl: encode request: %w", err)
 		}
+	}
+	pause := 50 * time.Millisecond
+	for try := 0; ; try++ {
+		var answered bool
+		answered, err = c.once(ctx, method, path, encoded, answer, key)
+		if answered || key == "" || try >= c.retries || ctx.Err() != nil {
+			return try > 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return try > 0, err
+		case <-time.After(pause):
+		}
+		pause = min(pause*4, 2*time.Second)
+	}
+}
+
+// once sends a request one time. answered is whether the server's answer
+// arrived whole, whatever it said.
+func (c *Client) once(ctx context.Context, method, path string, encoded []byte, answer any, key string) (answered bool, err error) {
+	var payload io.Reader
+	if encoded != nil {
 		payload = bytes.NewReader(encoded)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, c.base+path, payload)
 	if err != nil {
-		return fmt.Errorf("owl: %w", err)
+		return true, fmt.Errorf("owl: %w", err)
 	}
-	if body != nil {
+	if encoded != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if c.token != "" {
 		request.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	if key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return c.unanswered(ctx, err)
+		return false, c.unanswered(ctx, err)
 	}
 	defer response.Body.Close()
 	content, err := io.ReadAll(response.Body)
 	if err != nil {
-		return c.unanswered(ctx, err)
+		return false, c.unanswered(ctx, err)
 	}
+	return true, c.read(response, content, answer)
+}
+
+// read turns an answer from the server into the caller's answer or an
+// Error.
+func (c *Client) read(response *http.Response, content []byte, answer any) error {
 	if response.StatusCode >= 300 {
 		var failure struct {
 			Error struct {

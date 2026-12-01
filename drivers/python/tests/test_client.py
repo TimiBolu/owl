@@ -4,7 +4,7 @@ import unittest
 
 from owl_client import Client, OwlError, OwlUnreachable
 
-from .server import TOKEN, ServerCase, free_address
+from .server import TOKEN, LossyProxy, ServerCase, free_address
 
 SHOP = """
     schema customers { id: String, name: String, email: String unique }
@@ -306,6 +306,149 @@ class Transactions(Shop):
             tx.commit()
         self.assertEqual(raised.exception.code, "no_such_transaction")
         self.assertEqual(self.count("orders"), 2)
+
+
+class SafeRetries(Shop):
+    """Writes sent through a proxy that loses answers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.proxy = LossyProxy(self.url)
+        self.addCleanup(self.proxy.close)
+        self.lossy = self.client(self.proxy.url)
+
+    def sent(self, ending: str) -> list[str | None]:
+        """The keys of the requests sent to paths with this ending, in order."""
+        return [key for _, path, key in self.proxy.requests if path.endswith(ending)]
+
+    def test_a_write_whose_answer_is_lost_is_applied_once(self):
+        self.proxy.lose("/v1/query")
+        rows = self.lossy.query('orders.where { .id == "o1" }.update { stock: .stock - 1 }')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.db.query('orders.where { .id == "o1" }.select { stock }'), [{"stock": 9}])
+        first, second = self.sent("/v1/query")
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+
+        self.proxy.lose("/v1/insert", times=2)
+        ids = self.lossy.insert("customers", [{"id": "c3", "name": "Cy", "email": "cy@x.org"}])
+        self.assertEqual(ids, ["c3"])
+        self.assertEqual(self.count(), 3)
+        keys = self.sent("/v1/insert")
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(set(keys)), 1)
+        self.assertNotEqual(keys[0], first)
+
+    def test_a_commit_whose_answer_is_lost_is_made_once(self):
+        self.proxy.lose("/commit")
+        self.lossy.transaction(lambda tx: tx.query('orders.where { .id == "o1" }.update { total: .total + 1 }'))
+        self.assertEqual(self.total("o1"), 13.5)
+        first, second = self.sent("/commit")
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+
+    def test_the_failure_is_raised_when_retries_run_out_or_are_off(self):
+        for retries in (0, 2):
+            with self.subTest(retries=retries):
+                self.proxy.requests.clear()
+                self.proxy.lose("/v1/query", times=5)
+                client = self.client(self.proxy.url, write_retries=retries)
+                before = self.total("o2")
+                with self.assertRaises(OwlUnreachable):
+                    client.query('orders.where { .id == "o2" }.update { total: .total + 1 }')
+                self.assertEqual(len(self.sent("/v1/query")), retries + 1)
+                self.assertEqual(self.total("o2"), before + 1)
+        self.assertEqual(self.db.write_retries, 2)
+        with self.assertRaises(ValueError):
+            Client(self.url, TOKEN, write_retries=-1)
+
+    def test_an_answer_is_never_sent_for_again(self):
+        with self.assertRaises(OwlError) as raised:
+            self.lossy.insert("customers", [{"id": "c1", "name": "Dup", "email": "d@x.org"}])
+        self.assertEqual((raised.exception.status, raised.exception.code), (422, "rejected"))
+        self.assertFalse(raised.exception.resent)
+        self.assertEqual(len(self.sent("/v1/insert")), 1)
+
+    def test_a_commit_sent_again_and_not_made_is_run_again(self):
+        # The proxy rolls the transaction back where the commit should have
+        # been, and loses the answer.
+        self.proxy.lose("/commit", instead="/rollback")
+        runs = []
+
+        def work(tx):
+            runs.append(1)
+            tx.query('orders.where { .id == "o1" }.update { total: .total + 1 }')
+
+        self.lossy.transaction(work)
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(self.total("o1"), 13.5)
+        self.assertEqual(len(self.sent("/commit")), 3)
+
+        # It counts as an attempt.
+        del runs[:]
+        self.proxy.lose("/commit", instead="/rollback")
+        with self.assertRaises(OwlError) as raised:
+            self.client(self.proxy.url, transaction_attempts=1).transaction(work)
+        self.assertEqual((raised.exception.status, raised.exception.code), (404, "no_such_transaction"))
+        self.assertEqual(len(runs), 1)
+
+        # A commit by hand raises the server's answer.
+        self.proxy.lose("/commit", instead="/rollback")
+        tx = self.lossy.begin()
+        tx.query('orders.where { .id == "o1" }.update { total: .total + 1 }')
+        with self.assertRaises(OwlError) as raised:
+            tx.commit()
+        self.assertEqual(raised.exception.code, "no_such_transaction")
+        self.assertTrue(raised.exception.resent)
+        self.assertNotIsInstance(raised.exception, OwlUnreachable)
+        self.assertEqual(self.total("o1"), 13.5)
+
+    def test_a_transaction_that_was_never_there_is_not_run_again(self):
+        runs = []
+
+        def work(tx):
+            runs.append(1)
+            time.sleep(1.8)  # The server rolls it back after one idle second.
+
+        with self.assertRaises(OwlError) as raised:
+            self.lossy.transaction(work)
+        self.assertEqual(raised.exception.code, "no_such_transaction")
+        self.assertEqual(len(runs), 1)
+
+    def test_only_what_is_safe_to_send_again_has_a_key(self):
+        def work(tx):
+            tx.query('orders.where { .id == "o1" }.update { total: 1.0 }')
+            tx.insert("customers", [{"id": "c3", "name": "Cy", "email": "cy@x.org"}])
+
+        self.lossy.transaction(work)
+        tx = self.lossy.begin()
+        tx.rollback()
+        self.lossy.script("schema notes { id: String }")
+        self.lossy.check("orders")
+        self.lossy.health()
+        self.assertEqual(len(self.proxy.requests), 9)
+        for _, path, key in self.proxy.requests:
+            self.assertEqual(key is not None, path.endswith("/commit"), path)
+
+        self.lossy.query("orders.count()")
+        self.lossy.insert("customers", [{"id": "c4", "name": "Di", "email": "di@x.org"}])
+        keys = [key for _, _, key in self.proxy.requests if key]
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(set(keys)), 3)
+        for key in keys:
+            self.assertRegex(key, r"^[0-9a-f]{32}$")
+
+    def test_a_statement_in_a_transaction_is_not_sent_again(self):
+        self.proxy.lose("/v1/query")
+        tx = self.lossy.begin()
+        with self.assertRaises(OwlUnreachable):
+            tx.query('orders.where { .id == "o1" }.update { total: 1.0 }')
+        tx.rollback()
+        self.assertEqual(len(self.sent("/v1/query")), 1)
+        self.proxy.lose("/v1/script")
+        with self.assertRaises(OwlUnreachable):
+            self.lossy.script("schema notes { id: String }")
+        self.assertEqual(len(self.sent("/v1/script")), 1)
 
 
 if __name__ == "__main__":

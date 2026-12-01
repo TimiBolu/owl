@@ -14,6 +14,7 @@ cargo run --release -p owl-server -- --data shop.owl --listen 127.0.0.1:7878 --t
 | `--token` | `OWL_TOKEN` | none | Bearer token every request but the health check must carry |
 | `--max-gib` | | 64 | The most the database may grow to |
 | `--transaction-idle-seconds` | | 60 | Roll back a transaction left untouched this long |
+| `--idempotency-hours` | | 24 | Keep the answer to a write sent with an `Idempotency-Key` this long |
 | `--query-ms`, `--query-rows` | | none | Stop any statement that runs longer or holds more rows at once |
 | `--assistant-ms`, `--assistant-rows` | | 5000, 100000 | The same for statements sent through `/mcp` |
 | `--decoded-documents` | `OWL_DECODED_DOCUMENTS` | none | Hold at most this many documents decoded in memory. The rest are decoded when read, from records read back from the checkpoint files, and a writer waits for overdue checkpoints so that memory stays bounded while loading |
@@ -53,6 +54,9 @@ you do not trust.
   its target.
 - **`/v1/script`** runs schema declarations, functions and statements in
   order. It is how a schema is created or changed.
+- **A write can be sent again.** With an `Idempotency-Key` header it is
+  made once however many times it arrives; see
+  [Sending a write again](#sending-a-write-again).
 
 ## For a program that writes queries
 
@@ -172,6 +176,53 @@ commit changed a document this transaction wrote after it began. The
 transaction is over, and the client runs it again from the start. Only
 documents a transaction wrote are checked, not ones it only read.
 
+## Sending a write again
+
+A client that sent a write and heard no answer, because the connection
+dropped or its own timeout ran out, cannot tell whether the write was made.
+Sent with an `Idempotency-Key` header, the write can simply be sent again:
+it is made once however many times it arrives.
+
+```
+POST /v1/query
+Idempotency-Key: 7c1e0d1c5b0a4f6e9d2a8f4b3c6e1a90
+
+{"query": "orders.where { .id == $id }.update { stock: .stock - 1 }", "params": {"id": "o1"}}
+```
+
+The key is the client's to choose: 1 to 128 visible ASCII characters, new
+for each write. A random one is enough.
+
+- **Where it is taken.** `/v1/query` and `/v1/insert` sent without a
+  transaction, and `/v1/transactions/{id}/commit`. A statement inside a
+  transaction and `/v1/script` take no key and answer `400` to one: inside
+  a transaction nothing is applied until the commit, so the commit is what
+  carries the key.
+- **What the server keeps.** The answer, in the same commit as the write.
+  Either both are in the database or neither is, also when the server stops
+  between the two, and the answer is there after a restart and in a
+  backup. The same key again is given that answer, with the header
+  `Idempotent-Replayed: true`, and the write is not made again. A second
+  request that arrives while the first is being made waits for it.
+- **What it does not keep.** A failure: a write that failed changed
+  nothing, so it is made again and fails again or succeeds. And a read:
+  with a key or without, it is run each time, so a client can send a key
+  with every statement without knowing which of them write.
+- **A commit sent again** is answered `{"committed": true}` if that commit
+  was made, and `404 no_such_transaction` if it was not. Then nothing of
+  the transaction was applied, and it is run again from the start.
+- **One key, one request.** The same key with a different request is
+  `422 key_reused`.
+- **For how long.** A day, or `--idempotency-hours`. After that the key is
+  forgotten, and sending it again would make the write again.
+
+Each keyed write stores one small document more, in a collection of the
+server's own that the catalogue does not list, until it is forgotten.
+
+The Go, Python, TypeScript and Rust drivers send a key with every write
+made outside a transaction and with every commit, and send it again
+themselves when the connection fails.
+
 ## Backup and restore
 
 Start the server with `--backup-dir` and `POST /v1/backups` copies the
@@ -266,5 +317,6 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 404 | `no_such_transaction` | The transaction is not open: finished, expired or never begun |
 | 409 | `conflict` | The commit lost to another; run the transaction again |
 | 409 | `backups_disabled` | The server was started without `--backup-dir` |
+| 422 | `key_reused` | The `Idempotency-Key` was used before, for a different request |
 | 422 | `rejected` | Owl refused the statement: a type, a constraint, an unknown field |
 | 500 | `internal` | The storage engine failed |

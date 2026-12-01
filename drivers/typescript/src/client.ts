@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+
 import { OwlError, OwlUnreachableError, isConflict, type Problem } from "./errors.js";
 
 /** The values of a query's `$name` parameters. */
@@ -15,6 +18,11 @@ export interface ClientOptions {
   token?: string;
   /** How many times `transaction` runs its work before giving up on a conflict. The default is 3. */
   transactionAttempts?: number;
+  /**
+   * How many more times a write is sent when the server gave no answer.
+   * The default is 2; 0 sends it once. See `Client.query`.
+   */
+  writeRetries?: number;
   /** Give up on a request after this long. The default is to wait. */
   timeoutMs?: number;
   /** Used in place of the built-in `fetch`, for a proxy, a connection pool or a test. */
@@ -53,39 +61,75 @@ export interface Backup {
   bytes: number;
 }
 
+/**
+ * The failures the server answered with when a request was sent again
+ * after a try that got no answer.
+ */
+const answeredOnRetry = new WeakSet<OwlError>();
+
+/**
+ * Whether `error` says a commit was not made: the commit got no answer,
+ * and when it was sent again the server did not have the transaction.
+ */
+function commitNotMade(error: unknown): boolean {
+  return error instanceof OwlError && error.code === "no_such_transaction" && answeredOnRetry.has(error);
+}
+
 /** One HTTP request to the server, and its answer or its failure. */
 class Transport {
   readonly base: string;
   readonly #token: string | undefined;
   readonly #timeoutMs: number | undefined;
   readonly #fetch: typeof globalThis.fetch;
+  readonly #retries: number;
 
   constructor(url: string, options: ClientOptions) {
     this.base = url.replace(/\/+$/, "");
     this.#token = options.token || undefined;
     this.#timeoutMs = options.timeoutMs;
     this.#fetch = options.fetch ?? globalThis.fetch;
+    const retries = options.writeRetries ?? 2;
+    this.#retries = Number.isInteger(retries) && retries >= 0 ? retries : 2;
   }
 
-  async call<Answer>(method: "GET" | "POST", path: string, body?: unknown): Promise<Answer> {
+  /**
+   * With `safeToRepeat`, the request carries a new idempotency key, and is
+   * sent again with the same key when the server gives no answer: the
+   * server runs a write once however many times it arrives. Only a query
+   * or insert outside a transaction, and a commit, may carry a key. An
+   * answer from the server, whatever its status, is never sent again.
+   */
+  async call<Answer>(method: "GET" | "POST", path: string, body?: unknown, safeToRepeat = false): Promise<Answer> {
     const headers: Record<string, string> = {};
     if (this.#token) headers["Authorization"] = `Bearer ${this.#token}`;
+    if (safeToRepeat) headers["Idempotency-Key"] = randomUUID();
     const request: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       request.body = JSON.stringify(body);
     }
-    if (this.#timeoutMs !== undefined) request.signal = AbortSignal.timeout(this.#timeoutMs);
+    const retries = safeToRepeat ? this.#retries : 0;
 
     let response: Response;
     let text: string;
-    try {
-      response = await this.#fetch(this.base + path, request);
-      text = await response.text();
-    } catch (cause) {
-      throw new OwlUnreachableError(this.base, cause);
+    let sent = 0;
+    for (; ; sent++) {
+      if (this.#timeoutMs !== undefined) request.signal = AbortSignal.timeout(this.#timeoutMs);
+      try {
+        response = await this.#fetch(this.base + path, request);
+        text = await response.text();
+        break;
+      } catch (cause) {
+        if (sent >= retries) throw new OwlUnreachableError(this.base, cause);
+        // 50 ms, then 200 ms, and no longer than two seconds.
+        await sleep(Math.min(50 * 4 ** sent, 2000));
+      }
     }
-    if (!response.ok) throw failureOf(response, text);
+    if (!response.ok) {
+      const failure = failureOf(response, text);
+      if (sent > 0) answeredOnRetry.add(failure);
+      throw failure;
+    }
     try {
       return JSON.parse(text) as Answer;
     } catch (cause) {
@@ -100,13 +144,13 @@ class Transport {
     if (options?.readOnly !== undefined) body["read_only"] = options.readOnly;
     if (options?.maxMs !== undefined) body["max_ms"] = options.maxMs;
     if (options?.maxRows !== undefined) body["max_rows"] = options.maxRows;
-    return this.call<{ rows: R[] }>("POST", "/v1/query", body).then((answer) => answer.rows);
+    return this.call<{ rows: R[] }>("POST", "/v1/query", body, transaction === undefined).then((answer) => answer.rows);
   }
 
   insert(transaction: number | undefined, collection: string, documents: readonly object[]): Promise<string[]> {
     const body: Record<string, unknown> = { collection, documents };
     if (transaction !== undefined) body["transaction"] = transaction;
-    return this.call<{ ids: string[] }>("POST", "/v1/insert", body).then((answer) => answer.ids);
+    return this.call<{ ids: string[] }>("POST", "/v1/insert", body, transaction === undefined).then((answer) => answer.ids);
   }
 }
 
@@ -158,11 +202,15 @@ export class Transaction {
    * Apply everything the transaction wrote, or nothing. Either way the
    * transaction is over. If `isConflict` holds for the error, run the work
    * again in a new transaction.
+   *
+   * A commit the server gave no answer to is sent again, and is made once.
+   * If that is answered with `no_such_transaction`, the commit was not
+   * made and nothing was applied: run the work again in a new transaction.
    */
   async commit(): Promise<void> {
     if (this.#over) throw new Error("the transaction is already over");
     this.#over = true;
-    await this.#transport.call("POST", `/v1/transactions/${this.id}/commit`, {});
+    await this.#transport.call("POST", `/v1/transactions/${this.id}/commit`, {}, true);
   }
 
   /** Abandon the transaction. After `commit`, or a second time, it does nothing. */
@@ -205,6 +253,12 @@ export class Client {
    * Run one OQL statement and give its rows. Name the shape of a row to
    * have it typed: `query<{ id: string; total: number }>(...)`. The shape
    * is taken on trust, not checked.
+   *
+   * If the server gives no answer, the statement is sent again, up to
+   * `writeRetries` more times. The server runs a write once however many
+   * times it arrives, and gives the first answer again. The same holds for
+   * `insert` and for a commit, but not for a statement inside a
+   * transaction.
    */
   query<R = Row>(text: string, params?: Params, options?: QueryOptions): Promise<R[]> {
     return this.#transport.query<R>(undefined, text, params, options);
@@ -246,7 +300,8 @@ export class Client {
    * this one wrote, `work` is run again in a new transaction, so it must
    * read what it needs afresh each time and must not do anything outside
    * the database that cannot be repeated. After the configured number of
-   * attempts the conflict is thrown.
+   * attempts the conflict is thrown. A commit that got no answer and is
+   * then found not to have been made is treated the same way.
    */
   async transaction<Result>(work: (tx: Transaction) => Result | Promise<Result>): Promise<Result> {
     let conflict: unknown;
@@ -264,7 +319,7 @@ export class Client {
         await tx.commit();
         return result;
       } catch (error) {
-        if (!isConflict(error)) throw error;
+        if (!isConflict(error) && !commitNotMade(error)) throw error;
         conflict = error;
       }
     }

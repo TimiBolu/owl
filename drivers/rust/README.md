@@ -106,6 +106,27 @@ The closure's error may be your own type, so long as it implements
 `begin`, `commit` and `rollback` are there for when you need to hold the
 transaction yourself.
 
+## Writes sent again
+
+A query or insert outside a transaction, and a commit, are sent with an
+`Idempotency-Key` that the driver makes for each call. The server applies
+a write once however many times it arrives with the same key. So when no
+answer comes, because the connection broke or the request ran out of time,
+the driver waits a moment and sends the same request again, twice at most,
+and gives the answer of the one time it ran. An answer from the server,
+whatever its status, is never sent for again.
+
+```rust
+// Send a write once only; nought turns the retry off.
+let db = Client::builder(url).write_retries(0).build();
+```
+
+A commit sent again may be answered `no_such_transaction`. The commit was
+then not made and nothing was applied; `transaction` runs the closure
+again, as it does after a conflict, and a `commit` of your own returns the
+error. Statements inside a transaction, `begin`, `rollback` and `script`
+are sent once, as before.
+
 ## Named queries
 
 Queries can be kept in a file and asked for by name, so that a program
@@ -139,7 +160,7 @@ Every call gives `Result<_, owl_client::Error>`:
 | Variant | When |
 | --- | --- |
 | `Server { status, code, message, problem }` | The server answered with a failure. The fields are the server's, unchanged. `code` is one of `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `unauthorized`, `not_found`, `internal`. `problem` is the failure as data, when it is one of a statement; `error.problem()` reads it. |
-| `Unreachable { url, reason }` | No answer came. `code()` is `owl_unreachable`. |
+| `Unreachable { url, reason }` | No answer came, also after a write was sent again. `code()` is `owl_unreachable`. |
 | `Encode`, `Decode` | The request could not be written as JSON, or the answer could not be read into the type asked for. |
 | `TransactionOver` | A commit on a transaction that is already over. |
 | `UnknownQuery`, `ReadQueries` | From named queries. |

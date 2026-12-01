@@ -86,6 +86,26 @@ back what the function returned.
 `begin()`, `tx.commit()` and `tx.rollback()` are there for when you need to
 hold the transaction yourself.
 
+## Writes are sent again safely
+
+If the connection drops after a write was sent, the client cannot tell
+whether it ran. So `query` and `insert` outside a transaction, and every
+commit, carry an `Idempotency-Key` header that the driver makes afresh for
+each call. When the server gives no answer (it cannot be reached, the
+connection closes early, or `timeoutMs` passes), the same request is sent
+again with the same key, after 50 ms and then after 200 ms. The server runs
+the write once however many times it arrives, and gives the first answer
+again. An answer from the server, whatever its status, is never sent again.
+
+It is sent up to two more times; `new Client(url, { writeRetries: n })`
+changes that, and `writeRetries: 0` turns it off. Statements inside a
+transaction, `begin`, `rollback` and `script` are sent once.
+
+If a commit gets no answer and, sent again, is answered with
+`no_such_transaction`, the commit was not made and nothing was applied.
+`transaction` then runs the function again, as it does for a conflict, and
+`tx.commit()` throws the server's error for you to do the same.
+
 ## Failures
 
 A failure reported by the server is thrown as an `OwlError`, unchanged: the
@@ -100,7 +120,8 @@ other failure.
 
 When the server cannot be reached, or `timeoutMs` passes without an answer,
 the error is an `OwlUnreachableError`: an `OwlError` with the code
-`owl_unreachable` and the status 0. Whether a write that was on its way was
+`owl_unreachable` and the status 0. For a write this comes only after the
+write was sent again as often as `writeRetries` allows; whether it was
 applied is then not known.
 
 ## Queries kept in a file
