@@ -16,6 +16,20 @@
 //! | `POST /v1/check` | Says whether a statement would be accepted, without running it. |
 //! | `POST /mcp` | The same four things as tools for a language model: see [`mcp`]. |
 //!
+//! What each answers with, on success. These shapes are kept: a field may
+//! be added to one, and none is renamed or removed.
+//!
+//! | Request | Answer |
+//! |---|---|
+//! | `health` | `{"status": "ok", "version": ".."}` |
+//! | `query` | `{"rows": [..]}` |
+//! | `insert` | `{"inserted": n, "ids": [..]}` |
+//! | `script` | `{"rows": [..], "statements": n, "schemas": n, "queries": n, "functions": n}`: the last statement's rows, and how many of each kind ran |
+//! | `transactions` | `{"transaction": id}`; commit answers `{"committed": true}` and rollback `{"rolled_back": true}` |
+//! | `backups` | `{"name": "..", "bytes": n, "files": n, "committed_lsn": n}` |
+//! | `check` | `{"ok": true, "collection": "..", "writes": bool, "parameters": [..]}`, or `{"ok": false, "problem": {..}}` |
+//! | `catalogue` | `{"collections": [..], "functions": [{"name", "signature"}], "builtin": [..], "text": ".."}`, where a collection is `{"name", "rows", "fields": [{"name", "type", "refers_to"?}], "relationships": [{"name", "from", "by"}], "indexes": [{"fields", "kind"}]}` |
+//!
 //! `query` and `insert` take an optional `"transaction": id` and are then
 //! part of that transaction. A statement outside a transaction is its own
 //! commit and is atomic by itself. A commit answered with 409 and the code
@@ -42,7 +56,7 @@ use axum::Router;
 use owl_db::error::OQLError;
 use owl_db::storage::RustStore;
 use owl_db::assist::{self, Problem};
-use owl_db::{bind_parameters, execute_oql_file, parse_oql, parse_oql_file, Budget, QueryExecutor, Value};
+use owl_db::{bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_file, Budget, QueryExecutor, Value};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
 use std::collections::HashMap;
@@ -432,8 +446,8 @@ impl Failure {
         if failure.status == StatusCode::INTERNAL_SERVER_ERROR && mistaken {
             failure.status = StatusCode::UNPROCESSABLE_ENTITY;
             failure.code = "rejected";
-            failure.message = problem.message.clone();
         }
+        failure.message = problem.message.clone();
         failure.problem = Some(problem);
         failure
     }
@@ -469,7 +483,9 @@ impl From<OQLError> for Failure {
             _ if error.to_string().contains("read-only copy") => (StatusCode::FORBIDDEN, "read_only"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         };
-        Self::new(status, code, error.to_string())
+        // The sentence alone: the kind of failure is the code, and is not
+        // also written in front of the message.
+        Self::new(status, code, Problem::plain_message(&error))
     }
 }
 
@@ -733,7 +749,7 @@ async fn script(State(server): State<Server>, axum::Json(request): axum::Json<Sc
     blocking(move || {
         let file = parse_oql_file(&request.source)
             .map_err(|error| Failure::new(StatusCode::BAD_REQUEST, "parse_error", error.to_string()))?;
-        let report = execute_oql_file(&file, &server.executor()).map_err(|error| {
+        let report = execute_oql_file_quietly(&file, &server.executor()).map_err(|error| {
             Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "rejected", error.to_string())
         })?;
         if let Some(first) = report.errors.first() {

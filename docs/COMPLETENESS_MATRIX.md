@@ -42,11 +42,11 @@ of items, each of which refers to a product.
 | Documents and lists | 19 | 0 | 0 |
 | Writing | 17 | 0 | 1 |
 | Schema | 12 | 2 | 5 |
-| Indexes | 5 | 0 | 4 |
+| Indexes | 6 | 0 | 3 |
 | Transactions | 7 | 0 | 3 |
 | Search and specialised data | 2 | 0 | 4 |
 | Operations | 3 | 0 | 3 |
-| **All** | **150** | **3** | **21** |
+| **All** | **151** | **3** | **20** |
 
 ## Filtering
 
@@ -242,7 +242,7 @@ of items, each of which refers to a product.
 |---|---|---|---|---|
 | Index on a field | `CREATE INDEX ON jobs (state)` | `createIndex({ state: 1 })` | yes | `schema jobs { id: String, state: String, index(.state) }`<br>`jobs.insert [ { id: "j1", state: "open" }, { id: "j2", state: "done" } ]`<br>`jobs.where { .state == "open" }.explain()` |
 | Index on several fields | `CREATE INDEX ON jobs (state, n)` | `createIndex({ state: 1, n: 1 })` | yes | `schema jobs { id: String, state: String, n: Integer, index(.state, .n) }`<br>`jobs.insert [ { id: "j1", state: "open", n: 1 }, { id: "j2", state: "open", n: 2 } ]`<br>`jobs.where { .state == "open" && .n == 2 }.explain()` |
-| Index on a field inside an object | `CREATE INDEX ON places ((address->>'zip'))` | `createIndex({ "address.zip": 1 })` | no | `schema places { id: String, address: { zip: String }, index(.address.zip) }`<br>`places.insert { id: "a", address: { zip: "1" } }`<br>`places.where { .address.zip == "1" }.explain()`<br>The declaration is accepted, but a filter on the field still reads every row. |
+| Index on a field inside an object | `CREATE INDEX ON places ((address->>'zip'))` | `createIndex({ "address.zip": 1 })` | yes | `schema places { id: String, address: { zip: String }, index(.address.zip) }`<br>`places.insert { id: "a", address: { zip: "1" } }`<br>`places.where { .address.zip == "1" }.explain()` |
 | Index that keeps values unique | `CREATE UNIQUE INDEX` | `createIndex(..., { unique: true })` | yes | `schema logins { id: String, email: String unique }`<br>`logins.insert { id: "l1", email: "a@x.io" }`<br>`logins.where { .email == "a@x.io" }.explain()` |
 | Index for following references backwards | `CREATE INDEX ON orders (customer)` | `createIndex({ customer: 1 })` | yes | `customers.where { .id == "c1" }.select { n: .orders.count() }`<br>Kept for every reference without being declared. |
 | How a query will run | `EXPLAIN` | `explain()` | yes | `orders.where { .status == "paid" }.explain()` |

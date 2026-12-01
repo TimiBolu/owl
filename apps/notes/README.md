@@ -241,18 +241,18 @@ A note's text is its title, body and tags, joined by spaces.
 | 1 | A walk from a single referenced row (`.notebook.walk(.parent)`) gave one object instead of a list. | Bug in the engine. Fixed here, with a test. |
 | 2 | A query naming a function that does not exist came back from the server as `500 internal` with "Generic error:" in front. It is the caller's mistake. | Fixed here: `422 rejected`, with a test. |
 | 3 | Rows came back with their fields in alphabetical order, not the order of the `select`, so the console's table could not show columns as they were asked for. | Fixed after the app was built: a row is written in the order asked for, with a test. A whole row, where no order is asked for, is its id and then the rest by name. |
-| 4 | Two `now()` defaults in one insert differ by microseconds, so a new note's `created` and `updated` are not equal. | Open. |
-| 5 | `nearest` with a null query vector is a type error, not an empty answer. The backends carry a `has_vector` check to avoid asking. | Open; arguably right, but every caller must know. |
+| 4 | Two `now()` defaults in one insert differed by microseconds, so a new note's `created` and `updated` were not equal. | Fixed: a statement reads the clock once, so every `now()` in it is the same moment. |
+| 5 | `nearest` with a null query vector was a type error, and a search on a field that does not exist silently found nothing. | Fixed: no vector finds no rows, as a comparison with null does; a missing field is reported, with the nearest name. |
 | 6 | Owl makes no embeddings, so four backends had to agree on one to the last bit. | By design. This is the largest cost in the app, and the conformance run is what holds it together. |
-| 7 | `.explain()` on a query with a walk says only "scan notebooks and apply 1 operation(s) in order". | Open; thin, not wrong. |
-| 8 | There is no way to say "load this schema unless it is there". `load_schema.py` is run once by hand on a new database. Running it twice was not tried. | Not tested. |
-| 9 | A failure's `message` carries an engine prefix ("Reference error: ", "Schema validation error: ") while `problem.message` is the clean sentence. A client that shows `message` to a person shows the prefix. | Open. |
-| 10 | A type error names neither the field nor the parameter: "Expected Reference, got Integer". A refused delete's `problem` only repeats the message, with nothing a program can act on. | Open. |
-| 11 | A write has no idempotency key. If the connection drops after a statement was sent, a client cannot tell whether it ran, so no driver retries a write. | Open. |
+| 7 | `.explain()` on a query with a walk said only "scan notebooks and apply 1 operation(s) in order". | Fixed: it names each step and says when one walks a relationship or runs a query for every row. |
+| 8 | It was not known whether a schema can be loaded twice. | It can: sending `schema.oql` again is accepted and changes nothing. |
+| 9 | A failure's `message` carried an engine prefix ("Reference error: ", "Schema validation error: ") in front of the sentence. | Fixed: the message is the sentence alone, the same as `problem.message`. |
+| 10 | A type error named neither the field nor the parameter, and a refused write's `problem` only repeated the message. | Fixed: "Expected Reference for 'notebook' of 'notes', got Integer", and the problem's code says which refusal it was: `still_referenced`, `missing_reference`, `not_unique`, `check_failed`, `type_mismatch`. |
+| 11 | A write has no idempotency key. If the connection drops after a statement was sent, a client cannot tell whether it ran, so no driver retries a write. | Open: to be designed as its own piece. |
 | 12 | A transaction whose client goes away stays open until the server's idle expiry, 60 seconds by default. | Open; by design, but worth knowing. |
 | 13 | Through a JavaScript backend a whole float loses its `.0` and an integer past 2^53 would lose digits, because JSON numbers become one JavaScript type. | A limit of JSON in JavaScript, not of Owl. |
-| 14 | `check`, `catalogue`, `backup`, `health` and the report `script` gives back have no written, stable shape, so the drivers return most of them as plain JSON. | Open. |
-| 15 | The server prints a summary with emoji on every `/v1/script`, which fills a test run's output. | Open; cosmetic. |
+| 14 | `check`, `catalogue`, `backup`, `health` and the report `script` gives back had no written shape. | Fixed: the server's reference now gives each answer's shape, and says fields are added but never renamed or removed. |
+| 15 | The server printed a summary with emoji on every `/v1/script`. | Fixed: the server runs scripts without printing; the report is in the answer. |
 
 Findings 9 to 15 came from writing the four drivers. None of them stopped
 the work: every driver's tests and every backend's conformance run passed

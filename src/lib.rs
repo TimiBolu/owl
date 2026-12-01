@@ -70,7 +70,7 @@ pub use monitoring::{
     QueryStats as MonitoringQueryStats, SystemMetrics, TraceSpan,
 };
 pub use parser::{
-    bind_parameters, execute_oql_file, parse_oql, parse_oql_file, parse_oql_statement,
+    bind_parameters, execute_oql_file, execute_oql_file_quietly, parse_oql, parse_oql_file, parse_oql_statement,
     query_parameters,
     parse_oql_statement_with_schema, parse_oql_with_schema, resolve_query_with_bindings,
     resolve_query_with_value_bindings, resolve_value_with_bindings, ComparisonOperator, Condition,

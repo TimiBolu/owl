@@ -1334,6 +1334,37 @@ fn math_random(args: &[Value]) -> OQLResult<Value> {
 
 // ========== DATE/TIME FUNCTIONS ==========
 
+thread_local! {
+    /// The time the statement now running first asked for. `None` outside a
+    /// statement, and inside one until it asks.
+    static STATEMENT_TIME: std::cell::Cell<Option<Option<DateTime<Utc>>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Told by the executor that a statement is starting on this thread.
+pub fn statement_time_begins() {
+    STATEMENT_TIME.with(|time| time.set(Some(None)));
+}
+
+/// Told by the executor that the statement is over.
+pub fn statement_time_ends() {
+    STATEMENT_TIME.with(|time| time.set(None));
+}
+
+/// The time, as one statement sees it: the same however many times it asks.
+/// Two fields that default to `now()` in one insert are equal, and every
+/// row of an update is stamped alike. Outside a statement it is the clock.
+pub fn statement_time() -> DateTime<Utc> {
+    STATEMENT_TIME.with(|time| match time.get() {
+        Some(Some(fixed)) => fixed,
+        Some(None) => {
+            let now = Utc::now();
+            time.set(Some(Some(now)));
+            now
+        }
+        None => Utc::now(),
+    })
+}
+
 /// Get current date and time
 fn datetime_now(args: &[Value]) -> OQLResult<Value> {
     if !args.is_empty() {
@@ -1342,7 +1373,7 @@ fn datetime_now(args: &[Value]) -> OQLResult<Value> {
         });
     }
 
-    Ok(Value::DateTime(Utc::now()))
+    Ok(Value::DateTime(statement_time()))
 }
 
 /// Get current date (midnight)
@@ -1353,7 +1384,7 @@ fn datetime_today(args: &[Value]) -> OQLResult<Value> {
         });
     }
 
-    let now = Utc::now();
+    let now = statement_time();
     let today = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
     Ok(Value::DateTime(Utc.from_utc_datetime(&today)))
 }
@@ -1376,7 +1407,7 @@ fn datetime_days_ago(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    let now = Utc::now();
+    let now = statement_time();
     let past = now - Duration::days(days);
     Ok(Value::DateTime(past))
 }
@@ -1399,7 +1430,7 @@ fn datetime_hours_ago(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    let now = Utc::now();
+    let now = statement_time();
     let past = now - Duration::hours(hours);
     Ok(Value::DateTime(past))
 }
@@ -1422,7 +1453,7 @@ fn datetime_minutes_ago(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    let now = Utc::now();
+    let now = statement_time();
     let past = now - Duration::minutes(minutes);
     Ok(Value::DateTime(past))
 }
@@ -1984,7 +2015,7 @@ fn datetime_days_since(args: &[Value]) -> OQLResult<Value> {
     // `days_since(.joined)`: whole days from then until now.
     if let [earlier] = args {
         return Ok(match timestamps_from_text(std::slice::from_ref(earlier)).as_slice() {
-            [Value::DateTime(earlier)] => Value::Integer((Utc::now() - *earlier).num_days()),
+            [Value::DateTime(earlier)] => Value::Integer((statement_time() - *earlier).num_days()),
             [Value::Null] => Value::Null,
             [other] => {
                 return Err(OQLError::TypeError {

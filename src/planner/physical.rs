@@ -388,7 +388,7 @@ impl PhysicalPlanner {
                     left: Expression::FieldAccess(field),
                     operator,
                     right: Expression::Literal(_),
-                } if field.path.len() == 1 && field.path[0] == field_name => {
+                } if !field.path.is_empty() && field.path.join(".") == field_name => {
                     output.push(operator);
                 }
                 FilterCondition::And(left, right) => {
@@ -1191,7 +1191,7 @@ impl PhysicalPlanner {
                     left: Expression::FieldAccess(field),
                     operator: ComparisonOperator::Equal,
                     right: Expression::Literal(_),
-                } => field.path.len() == 1 && field.path[0] == field_name,
+                } => !field.path.is_empty() && field.path.join(".") == field_name,
                 FilterCondition::And(left, right) => {
                     has_equality(left, field_name) || has_equality(right, field_name)
                 }

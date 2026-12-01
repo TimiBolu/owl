@@ -32,9 +32,13 @@ pub struct Problem {
     /// | `unknown_collection` | names a collection that is not there |
     /// | `unknown_name` | reads a field or relationship that is not there |
     /// | `unknown_function` | calls a function that is not defined |
-    /// | `type_mismatch` | compares kinds that could never be equal |
+    /// | `type_mismatch` | compares kinds that could never be equal, or gives a field a value of the wrong kind |
     /// | `read_only` | would write, where only reads are taken |
     /// | `over_budget` | was stopped at its budget of time or rows |
+    /// | `still_referenced` | would delete a row that others refer to |
+    /// | `missing_reference` | refers to a row that is not there |
+    /// | `not_unique` | repeats a value that must be unique |
+    /// | `check_failed` | breaks a `check` rule of the schema |
     /// | `rejected` | was refused for another reason; see the message |
     pub code: &'static str,
     /// What a person would be told.
@@ -78,17 +82,26 @@ impl Problem {
 
     /// The problem an error of the engine's is, with what `catalogue`
     /// knows about the names in it.
-    pub fn of_error(error: &OQLError, catalogue: &Catalogue) -> Self {
-        let message = match error {
-            // The kind of error is the code; the text is the message.
+    /// What an error says, without the name of its kind in front: the
+    /// sentence a person would be shown. The kind is the code.
+    pub fn plain_message(error: &OQLError) -> String {
+        match error {
             OQLError::SchemaValidation { message }
             | OQLError::QueryExecution { message }
             | OQLError::Generic { message }
             | OQLError::BudgetExceeded { message }
             | OQLError::FunctionError { message }
-            | OQLError::ParseError { message } => message.clone(),
+            | OQLError::ParseError { message }
+            | OQLError::ReferenceError { message }
+            | OQLError::TransactionConflict { message }
+            | OQLError::TransactionError { message } => message.clone(),
+            OQLError::TypeError { expected, actual } => format!("Expected {expected}, got {actual}"),
             other => other.to_string(),
-        };
+        }
+    }
+
+    pub fn of_error(error: &OQLError, catalogue: &Catalogue) -> Self {
+        let message = Self::plain_message(error);
         let code = match error {
             OQLError::BudgetExceeded { .. } => "over_budget",
             _ if message.contains("is not defined: no collection") => "unknown_collection",
@@ -97,7 +110,14 @@ impl Problem {
             }
             _ if message.contains("' has no ") || message.contains("has no field") => "unknown_name",
             _ if message.contains("could never hold") => "type_mismatch",
+            OQLError::TypeError { .. } => "type_mismatch",
             _ if message.contains("read-only") => "read_only",
+            // What a write was refused for, so that a program need not read
+            // the sentence to know.
+            OQLError::ReferenceError { .. } if message.starts_with("cannot delete") => "still_referenced",
+            OQLError::ReferenceError { .. } => "missing_reference",
+            _ if message.contains("which must be unique") => "not_unique",
+            _ if message.contains(" fails check(") => "check_failed",
             _ => "rejected",
         };
         let mut problem = Self::new(code, message);
