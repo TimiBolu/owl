@@ -222,6 +222,11 @@ for each write. A random one is enough.
 
 Each keyed write stores one small document more, in a collection of the
 server's own that the catalogue does not list, until it is forgotten.
+Forgetting looks at every answer kept, a chunk at a time, twenty-four
+times in the time one is kept: hourly, by default. It holds only the ids
+of the old ones and deletes them a few thousand to a commit. Thirty
+thousand old answers took two seconds to forget on a laptop, in a debug
+build.
 
 The Go, Python, TypeScript and Rust drivers send a key with every write
 made outside a transaction and with every commit, and send it again
@@ -311,7 +316,13 @@ only once it is there. Two things follow.
 - A reader started with the flag applies the shipped log each time it
   looks, so it follows the writer commit by commit between publications.
 
-The price is that every commit waits for a put to the object store. A
+The price is that every commit waits for a put to the object store, and
+for a look at the pointer after it, which is how a writer that has been
+replaced finds out before it acknowledges. With a directory as the object
+store, on a laptop, one update at a time took about 15 ms with the flag
+and 5 ms without: the put there is two more syncs to disk. Against S3 it
+is two requests to the bucket for each commit, or for each group of
+commits made at once, and has not been measured. A
 writer that has been replaced may still put a piece of its log before it
 finds out; the new writer records in the pointer where it began, and
 nothing a replaced writer put after that is ever applied. Shipped log that

@@ -289,3 +289,33 @@ async fn an_answer_outside_a_transaction_carries_the_commit_number() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(refused["error"]["code"], "stale_replica");
 }
+
+#[tokio::test]
+async fn many_old_answers_are_forgotten_and_the_new_ones_kept() {
+    use owl_db::{Document, DocumentStore, Fields, Value as Owl};
+    let service = Service::start().await;
+    let store = service.janitor.store().get();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let record = |key: String, at: i64| {
+        let mut fields = Fields::default();
+        fields.insert("asked".to_string(), Owl::String("0".repeat(64)));
+        fields.insert("answer".to_string(), Owl::String(r#"{"rows":[]}"#.to_string()));
+        fields.insert("at".to_string(), Owl::Integer(at));
+        let mut record = Document::new("_owl_requests".to_string(), fields);
+        record.id = key;
+        record
+    };
+    // Kept two days ago, and kept a minute ago.
+    let old: Vec<Document> = (0..30_000).map(|n| record(format!("old-{n}"), now - 2 * 24 * 60 * 60)).collect();
+    let new: Vec<Document> = (0..100).map(|n| record(format!("new-{n}"), now - 60)).collect();
+    for chunk in old.chunks(5_000) {
+        store.put_documents(chunk).unwrap();
+    }
+    store.put_documents(&new).unwrap();
+
+    let began = std::time::Instant::now();
+    assert_eq!(service.janitor.forget_old_requests(), 30_000);
+    println!("forgot 30,000 old answers in {:?}", began.elapsed());
+    assert_eq!(store.scan_documents("_owl_requests").unwrap().len(), 100);
+    assert_eq!(service.janitor.forget_old_requests(), 0);
+}

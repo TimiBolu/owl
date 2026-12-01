@@ -450,29 +450,51 @@ impl Janitor {
     }
 
     /// Forget the answers to keyed writes kept for longer than the
-    /// configured time, and return how many there were. It reads every
-    /// answer kept, so it is run now and then, not on every tick.
+    /// configured time, and return how many there were.
+    ///
+    /// It looks at every answer kept, so it is run now and then, not on
+    /// every tick. It holds none of them while it looks: the answers are
+    /// read a chunk at a time, and of each only when it was kept, so what
+    /// it takes in memory is the ids of the old ones. Those are then
+    /// deleted a few thousand to a commit, so that no one commit is large
+    /// and a write is not kept waiting behind all of them.
     pub fn forget_old_requests(&self) -> usize {
+        const TO_A_COMMIT: usize = 4096;
         let store = self.server.store.get();
         let oldest = now_seconds() - self.server.options.request_memory.as_secs() as i64;
-        let Ok(kept) = store.scan_documents(REQUESTS) else {
-            return 0;
+        let is_old = |record: &owl_db::Document| {
+            !matches!(record.fields.get("at"), Some(Value::Integer(at)) if *at > oldest)
         };
-        let old: Vec<_> = kept
-            .into_iter()
-            .filter(|record| !matches!(record.fields.get("at"), Some(Value::Integer(at)) if *at > oldest))
-            .map(|record| record.id)
-            .collect();
-        if old.is_empty() {
-            return 0;
-        }
-        let forgotten = store.in_transaction(1, || {
-            for id in &old {
-                store.delete_document(REQUESTS, id)?;
-            }
-            Ok(old.len())
+        let mut old: Vec<String> = Vec::new();
+        let fields = ["at".to_string()];
+        let shown = store.scan_documents_in_chunks(REQUESTS, Some(&fields), &mut |chunk| {
+            old.extend(chunk.iter().filter(|record| is_old(record)).map(|record| record.id.clone()));
+            Ok(true)
         });
-        forgotten.unwrap_or(0)
+        // Cut short by a write to the collection, the ones seen so far are
+        // old all the same, and the rest are found the next time. A store
+        // that showed none this way is read whole.
+        if !matches!(shown, Ok(Some(true))) && old.is_empty() {
+            let Ok(kept) = store.scan_documents(REQUESTS) else {
+                return 0;
+            };
+            old = kept.into_iter().filter(|record| is_old(record)).map(|record| record.id).collect();
+        }
+        let mut forgotten = 0;
+        for ids in old.chunks(TO_A_COMMIT) {
+            let deletes = ids
+                .iter()
+                .map(|id| owl_db::storage_engine::WriteOperation::DeleteDocument {
+                    schema: REQUESTS.to_string(),
+                    id: id.clone(),
+                })
+                .collect();
+            // One that fails is left for the next time.
+            if store.write_batch(deletes).is_ok() {
+                forgotten += ids.len();
+            }
+        }
+        forgotten
     }
 
     /// The slot the served database is kept in.
