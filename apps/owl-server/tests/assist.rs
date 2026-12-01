@@ -116,7 +116,10 @@ async fn the_catalogue_says_what_is_there_as_data_and_as_text() {
 async fn a_check_answers_without_running_and_a_failed_query_carries_the_same_problem() {
     let service = Service::start(Options::default()).await;
     let passed = service.ok("/v1/check", json!({ "query": "people.where { .level < $most }.delete()" })).await;
-    assert_eq!(passed, json!({ "ok": true, "collection": "people", "writes": true, "parameters": ["most"] }));
+    assert_eq!(
+        (&passed["ok"], &passed["collection"], &passed["writes"], &passed["parameters"]),
+        (&json!(true), &json!("people"), &json!(true), &json!(["most"]))
+    );
     assert_eq!(service.count("people").await, 3);
 
     let refused = service.ok("/v1/check", json!({ "query": "people.where { .levle > 1 }" })).await;
@@ -360,4 +363,90 @@ async fn a_refused_write_says_why_in_a_plain_sentence_and_a_code() {
 
     // Nothing was changed by any of it.
     assert_eq!(service.count("people").await, 3);
+}
+
+/// What `check` says a statement takes and gives.
+async fn shape(service: &Service, query: &str) -> Value {
+    let answer = service.ok("/v1/check", json!({ "query": query })).await;
+    assert_eq!(answer["ok"], true, "{query} => {answer}");
+    answer
+}
+
+fn names_and_types(fields: &Value) -> Vec<(String, String)> {
+    fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| (field["name"].as_str().unwrap().to_string(), field["type"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(name, declared)| (name.to_string(), declared.to_string())).collect()
+}
+
+#[tokio::test]
+async fn check_says_what_a_statement_takes_and_gives() {
+    let service = Service::start(Options::default()).await;
+
+    // A select: its names, typed from the schema, through a reference,
+    // and a count.
+    let answer = shape(
+        &service,
+        "people.where { .level >= $least }.select { id, name, boss: .manager.name, team: .reports.count() }",
+    )
+    .await;
+    assert_eq!(names_and_types(&answer["takes"]), pairs(&[("least", "Integer")]));
+    assert_eq!(
+        names_and_types(&answer["gives"]),
+        pairs(&[("id", "String"), ("name", "String"), ("boss", "Optional(String)"), ("team", "Integer")])
+    );
+    assert_eq!(answer["one"], false);
+
+    // No select: the whole row, `id` first.
+    let answer = shape(&service, "people.where { .id == $id }").await;
+    assert_eq!(
+        names_and_types(&answer["gives"]),
+        pairs(&[("id", "String"), ("level", "Integer"), ("manager", "Optional(Ref(people))"), ("name", "String")])
+    );
+    assert_eq!(answer["one"], true);
+
+    // `*` and one more field.
+    let answer = shape(&service, "projects.select { *, owner_name: .owner.name }").await;
+    assert_eq!(
+        names_and_types(&answer["gives"]),
+        pairs(&[("id", "String"), ("name", "String"), ("owner", "Ref(people)"), ("owner_name", "String")])
+    );
+
+    // What is stored says what a parameter is; a filter that may be left
+    // out, and the first choice of a coalesce, may be null.
+    let answer = shape(&service, "projects.insert { id: $id, name: $name, owner: $owner }.select { id }").await;
+    assert_eq!(
+        names_and_types(&answer["takes"]),
+        pairs(&[("id", "String"), ("name", "String"), ("owner", "Ref(people)")])
+    );
+    assert_eq!((&answer["one"], &answer["writes"]), (&json!(true), &json!(true)));
+    let answer = shape(
+        &service,
+        "people.where { ($level == null || .level == $level) && .name starts_with $start }.limit($n)",
+    )
+    .await;
+    assert_eq!(
+        names_and_types(&answer["takes"]),
+        pairs(&[("level", "Optional(Integer)"), ("n", "Integer"), ("start", "String")])
+    );
+    let answer = shape(&service, "people.where { .id == $id }.update { name: coalesce($name, .name) }").await;
+    assert_eq!(names_and_types(&answer["takes"]), pairs(&[("id", "String"), ("name", "Optional(String)")]));
+
+    // A count is not rows of a known shape, and a name it cannot type is Any.
+    let answer = shape(&service, "people.count()").await;
+    assert_eq!(names_and_types(&answer["gives"]), pairs(&[("count", "Integer")]));
+    assert_eq!(answer["one"], true);
+    let answer = shape(&service, "people.group_by { .level }.select { level, n: count() }").await;
+    assert_eq!(answer["gives"], Value::Null);
+    let answer = shape(&service, "people.select { name, twice: .level * 2, half: .level / 2 }").await;
+    assert_eq!(
+        names_and_types(&answer["gives"]),
+        pairs(&[("name", "String"), ("twice", "Integer"), ("half", "Any")])
+    );
 }

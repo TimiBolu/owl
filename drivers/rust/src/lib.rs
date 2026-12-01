@@ -43,13 +43,16 @@
 
 mod client;
 mod error;
+pub mod owlgen;
 mod queries;
 mod transaction;
+mod typed;
 
 pub use client::{Builder, Client, QueryOptions, ScriptReport};
 pub use error::Error;
 pub use queries::{load_queries, Queries};
 pub use transaction::Transaction;
+pub use typed::{many, one, verify, Checked, Querier, Typed};
 
 /// One result row as the server sent it: field names to values, in the
 /// order the statement asked for them.

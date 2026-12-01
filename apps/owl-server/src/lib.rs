@@ -882,7 +882,10 @@ impl Server {
             match store.commit_transaction(id) {
                 Ok(()) => return Ok((answer, false)),
                 Err(error) if error.is_transaction_conflict() => continue,
-                Err(error) => return Err(error.into()),
+                // What is refused only at the commit, such as a value
+                // that must be unique, is the statement's failure all
+                // the same, and is told as one.
+                Err(error) => return Err(Failure::of_statement(error, &self.executor())),
             }
         }
     }
@@ -1045,6 +1048,9 @@ async fn check(State(server): State<Server>, axum::Json(request): axum::Json<Che
                 "collection": checked.collection,
                 "writes": checked.writes,
                 "parameters": checked.parameters,
+                "takes": checked.takes,
+                "gives": checked.gives,
+                "one": checked.one,
             }),
             Err(problem) => json!({ "ok": false, "problem": problem }),
         })
@@ -1088,9 +1094,12 @@ async fn insert(
             .collect::<Result<Vec<_>, Failure>>()?;
         server.once(key, &what, || {
             server.within(request.transaction, || {
-                let inserted = server
-                    .executor()
-                    .insert_documents(&request.collection, documents.clone())?;
+                // Told as a statement's failure is, with its problem: an
+                // insert refused here is refused for the same reasons.
+                let executor = server.executor();
+                let inserted = executor
+                    .insert_documents(&request.collection, documents.clone())
+                    .map_err(|error| Failure::of_statement(error, &executor))?;
                 let ids: Vec<&str> = inserted.iter().map(|document| document.id.as_str()).collect();
                 Ok(json!({ "inserted": inserted.len(), "ids": ids }))
             })
@@ -1186,7 +1195,12 @@ async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: head
                 return Err(failure);
             }
         }
-        store.commit_transaction(id)?;
+        store.commit_transaction(id).map_err(|error| match error.is_transaction_conflict() {
+            true => Failure::from(error),
+            // Refused at the commit, as a value that must be unique is:
+            // told with its problem, as a statement's failure is.
+            false => Failure::of_statement(error, &server.executor()),
+        })?;
         Ok((answer, false))
         })();
         server.numbered(alone, answered)

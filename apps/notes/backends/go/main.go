@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/api"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/config"
+	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/notesdb"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/store"
 	"github.com/gin-gonic/gin"
 )
@@ -28,6 +30,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Ask Owl whether the queries still fit its schema, and say so now if
+	// they do not: a field renamed in the schema is then read in this
+	// log, and not found by whoever makes the first request that needs it.
+	// The backend starts all the same, and without Owl there is no one to
+	// ask.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := notesdb.Verify(ctx, owl.DB); err != nil {
+		log.Printf("notes (%s): the queries were not checked against Owl's schema: %v", api.Backend, err)
+	}
+	cancel()
 	// Gin's debug mode prints every route and request. Set GIN_MODE=debug
 	// to see them.
 	if os.Getenv(gin.EnvGinMode) == "" {

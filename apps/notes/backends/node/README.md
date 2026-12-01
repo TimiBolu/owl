@@ -37,6 +37,7 @@ python3 apps/notes/conformance.py http://127.0.0.1:8712
 | `src/app.ts` | The Fastify app: the body parser, CORS, the built page, and Fastify's own refusals put in the app's error shape. |
 | `src/config.ts` | The environment. |
 | `src/store.ts` | The Owl client and the named queries of `queries.oql`, both from the driver. |
+| `src/notesdb.ts` | The queries of `queries.oql` as typed functions, written by the driver's `owlgen` and not edited by hand. Its `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `pnpm generate`. |
 | `src/errors.ts` | The error shape, and how an Owl failure or a Fastify one becomes it. |
 | `src/schemas.ts` | The request bodies, in TypeBox. |
 | `src/embedding.ts`, `src/ids.ts`, `src/values.ts` | The embedding, the ids, and how text and numbers from a client are read. |

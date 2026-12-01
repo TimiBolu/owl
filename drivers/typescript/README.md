@@ -75,7 +75,9 @@ A server that has not reached that commit refuses with the code
 driver does not ask again by itself: wait a moment and retry, or ask the
 writer.
 
-`check(text)` says whether a statement would be accepted without running it,
+`check(text)` says whether a statement would be accepted without running
+it, and for one that would: whether it writes, the parameters it `takes`
+and the fields of each row it `gives`, with their types.
 `catalogue()` says what is in the database, `backup()` takes a backup into
 the server's backup directory, and `health()` says the server is up.
 
@@ -133,6 +135,11 @@ not keep the answer to a read, so sending one again after `timeoutMs`
 passed would only run it again. A query not so marked keeps the key and
 the resend, since the driver cannot tell whether it writes.
 
+`{ reads: true }` says so for a statement you know does not write: it is
+sent once, with no key, and unlike `readOnly` nothing is asked of the
+server. The functions `owlgen` writes use it for the queries the server
+said do not write.
+
 If a commit gets no answer and, sent again, is answered with
 `no_such_transaction`, the commit was not made and nothing was applied.
 `transaction` then runs the function again, as it does for a conflict, and
@@ -147,6 +154,20 @@ HTTP `status`, the server's `code` (`conflict`, `rejected`, `parse_error`,
 its `problem`: where the mistake is, the name that was probably meant, and
 the names that do exist.
 
+A refused write says what kind of refusal it is, so nothing has to read
+the message. Each is a function and a property of the error, as
+`isNotUnique(error)` and `error.isNotUnique`:
+
+| | The write was refused because |
+| --- | --- |
+| `isNotUnique` | a value that must be unique is already there |
+| `isMissingReference` | it refers to a row that is not there |
+| `isStillReferenced` | it would delete a row others refer to |
+| `isCheckFailed` | a schema's `check` does not hold |
+
+`problemCode(error)`, or `error.problemCode`, gives the code itself, for
+the ones not listed. It is `""` for a failure that has no `problem`.
+
 `isConflict(error)`, or `error.isConflict`, tells a lost commit from any
 other failure. `isStale(error)`, or `error.isStale`, tells a query refused
 by a server that is behind the `minLsn` asked for.
@@ -155,7 +176,8 @@ When the server cannot be reached, or `timeoutMs` passes without an answer,
 the error is an `OwlUnreachableError`: an `OwlError` with the code
 `owl_unreachable` and the status 0. For a write this comes only after the
 write was sent again as often as `writeRetries` allows; whether it was
-applied is then not known. A query marked `readOnly` is sent once.
+applied is then not known. A query marked `readOnly` or `reads` is sent
+once.
 
 ## Queries kept in a file
 
@@ -182,6 +204,86 @@ queries.names; // ["recent_orders", "orders_of"], in file order
 A query starts at its `-- name:` line and runs to the next one, trimmed.
 `get` throws an `UnknownQueryError` for a name the file does not have.
 `Queries.parse(text)` does the same from text already in hand.
+
+## Queries as functions
+
+`owlgen` reads that file and writes a TypeScript function for every query
+in it, with what the query takes and what it gives as types:
+
+```bash
+node node_modules/owl-client/dist/owlgen.js --queries queries.oql --out src/shopdb.ts
+```
+
+The package names it as its `bin`, so where your package manager links
+those it is `owlgen`. It asks an Owl server that holds the schema (`--url`
+and `--token`, or `OWL_URL` and `OWL_TOKEN`) what each query takes and
+gives. For the file above it writes:
+
+```ts
+export interface OrdersOfParams {
+  who: string;
+}
+
+export interface OrdersOfRow {
+  id: string;
+  customer: string;
+  items: { sku: string; qty: number }[];
+  note?: string | null;
+  placed: string;
+  stock: number;
+  total: number;
+}
+
+export function ordersOf(db: Querier, p: OrdersOfParams): Promise<OrdersOfRow[]>;
+
+export function recentOrders(db: Querier, p: RecentOrdersParams): Promise<RecentOrdersRow[]>;
+```
+
+```ts
+import { ordersOf } from "./shopdb.js";
+
+for (const order of await ordersOf(db, { who: "c1" })) {
+  console.log(order.id, order.total, new Date(order.placed).getFullYear());
+}
+```
+
+- **The queries stay in OQL**, in the one file every language reads.
+  Nothing here builds a query, and there are no models: the schema is the
+  database's.
+- **A mistake is found when the code is made.** A query the schema does
+  not accept stops `owlgen`, with the server's words: `orders_of: 'orders'
+  has no field or relationship 'totl'. Did you mean 'total'?`. It exits
+  with status 1 and writes nothing. A parameter left out or misspelt in
+  TypeScript does not compile.
+- **`db` is the client or a transaction.** Each function takes a
+  `Querier`, which a `Client` and a `Transaction` both are.
+- **One row or many.** A query that gives one row at most (it ends in
+  `first()` or `count()`, inserts or upserts one row, or asks by `id`)
+  gives the row, and throws an `OwlNoRowError` when there is none.
+- **A query that reads is sent as one.** The server says which queries
+  write. The others carry no idempotency key and are sent once.
+- **Types.** `String` is `string`, `Integer` and `Float` are `number`,
+  `Boolean` is `boolean`, `DateTime` is a `string` (RFC 3339 text, as the
+  driver gives it), a reference the `string` id it points at, `List(T)` an
+  array, a vector `number[]`, and an object type is written out in place.
+  An `Optional(T)` field is a property that may be absent or `null`: a
+  parameter left out is sent as null, and in a row the server gives an
+  optional field with no value as `null` when the query selects it, and
+  leaves it out of a whole row. A type the server cannot tell is
+  `unknown`, and a query whose rows it cannot tell gives them as `Row[]`.
+- **The types are taken on trust at run time.** Nothing checks a row
+  against its interface; `verify` is what says the two still agree.
+
+The file also has `verify(db)`. Call it when the program starts: it asks
+the server about every query again and throws an error that names the ones
+the schema no longer accepts, or that now take or give something else.
+Then the schema has moved on and the file is to be made again.
+
+`many<Row>(db, text, params)` and `one<Row>(db, text, params)` are what the
+functions are written with, and do the same for a statement you hold
+yourself. `signature(checked)` writes what `check` said a statement takes
+and gives on one line, the same line in every language's driver; `verify`
+compares it.
 
 ## What to know about numbers
 

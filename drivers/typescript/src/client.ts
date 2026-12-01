@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { OwlError, OwlUnreachableError, isConflict, type Problem } from "./errors.js";
+import type { Typed } from "./typed.js";
 
 /** The values of a query's `$name` parameters. */
 export type Params = Record<string, unknown>;
@@ -37,6 +38,13 @@ export interface QueryOptions {
    */
   readOnly?: boolean;
   /**
+   * The statement is known not to write, so it is sent once, with no
+   * idempotency key. Unlike `readOnly` it asks nothing of the server: say
+   * it only of a statement `check` said does not write. The functions
+   * owlgen writes use it.
+   */
+  reads?: boolean;
+  /**
    * Answer only from a server that has reached this commit number, such as
    * another client's `lastLsn`. A server that has not refuses with
    * `stale_replica` (see `isStale`), and the query is not sent again.
@@ -53,10 +61,31 @@ export interface Health {
   version: string;
 }
 
-/** What `check` says of a statement, without running it. */
+/**
+ * What `check` says of a statement, without running it. For one it
+ * accepts: whether it writes, whether it gives one row at most (`one`),
+ * the parameters it `takes` with their types, and the fields of each row
+ * it `gives`, in order, or null when the rows cannot be told beforehand.
+ */
 export type Check =
-  | { ok: true; collection: string; writes: boolean; parameters: string[] }
+  | {
+      ok: true;
+      collection: string;
+      writes: boolean;
+      one: boolean;
+      parameters: string[];
+      takes: Typed[];
+      gives: Typed[] | null;
+    }
   | { ok: false; problem: Problem };
+
+/**
+ * What runs a statement: a `Client`, or a `Transaction` to run it inside
+ * one. The functions owlgen writes take one, so each can be used either way.
+ */
+export interface Querier {
+  query<R = Row>(text: string, params?: Params, options?: QueryOptions): Promise<R[]>;
+}
 
 /** What is in the database. `text` is the same as a schema short enough to read. */
 export interface Catalogue {
@@ -163,7 +192,7 @@ class Transport {
     if (options?.maxRows !== undefined) body["max_rows"] = options.maxRows;
     if (options?.minLsn !== undefined) body["min_lsn"] = options.minLsn;
     // The server does not keep a read, so one sent again would only run again.
-    const safeToRepeat = transaction === undefined && options?.readOnly !== true;
+    const safeToRepeat = transaction === undefined && options?.readOnly !== true && options?.reads !== true;
     return this.call<{ rows: R[] }>("POST", "/v1/query", body, safeToRepeat).then((answer) => answer.rows);
   }
 
@@ -289,8 +318,8 @@ export class Client {
    * `writeRetries` more times. The server runs a write once however many
    * times it arrives, and gives the first answer again. The same holds for
    * `insert` and for a commit, but not for a statement inside a
-   * transaction, nor for one marked `readOnly`: the server does not keep
-   * a read, so that is sent once, with no key.
+   * transaction, nor for one marked `readOnly` or `reads`: the server does
+   * not keep a read, so that is sent once, with no key.
    */
   query<R = Row>(text: string, params?: Params, options?: QueryOptions): Promise<R[]> {
     return this.#transport.query<R>(undefined, text, params, options);

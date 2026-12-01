@@ -18,9 +18,14 @@ mod error;
 mod extract;
 mod ids;
 mod input;
+mod notesdb;
+#[cfg(test)]
+mod notesdb_tests;
 mod routes;
 mod state;
 mod static_files;
+
+use std::time::Duration;
 
 use config::Config;
 use state::AppState;
@@ -33,6 +38,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = format!("127.0.0.1:{}", config.port);
     let owl_url = config.owl_url.clone();
     let state = AppState::new(config)?;
+    // Ask Owl whether the queries still fit its schema, and say so now if
+    // they do not: a field renamed in the schema is then read in this log,
+    // and not found by whoever makes the first request that needs it. The
+    // backend starts all the same, and without Owl there is no one to ask.
+    let unchecked = match tokio::time::timeout(Duration::from_secs(10), notesdb::verify(state.notes().owl())).await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some("Owl did not answer in ten seconds".to_string()),
+    };
+    if let Some(why) = unchecked {
+        eprintln!("notes ({BACKEND}): the queries were not checked against Owl's schema: {why}");
+    }
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("notes ({BACKEND}) on http://{address}, asking Owl at {owl_url}");
     axum::serve(listener, routes::router(state)).with_graceful_shutdown(stop_asked_for()).await?;

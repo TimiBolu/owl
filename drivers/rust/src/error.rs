@@ -44,6 +44,17 @@ pub enum Error {
     #[error("owl: the transaction is already over")]
     TransactionOver,
 
+    /// A statement that gives one row at most gave none. From
+    /// [`crate::one`] and the functions owlgen writes.
+    #[error("owl: the statement gave no row")]
+    NoRow,
+
+    /// The queries a program was written for no longer fit the schema of
+    /// the server it has reached. Each line names a query and says what
+    /// changed. From [`crate::verify`].
+    #[error("owl: the queries no longer fit the schema; run owlgen again:\n  {}", .0.join("\n  "))]
+    QueriesChanged(Vec<String>),
+
     /// A named query that the queries file does not hold.
     #[error("owl: there is no query named {0}")]
     UnknownQuery(String),
@@ -88,8 +99,8 @@ impl Error {
 
     /// The server's code for the failure. A failure that did not come from
     /// the server has a code of the driver's own: `owl_unreachable`,
-    /// `encode_error`, `decode_error`, `transaction_over`, `unknown_query`
-    /// or `queries_unreadable`.
+    /// `encode_error`, `decode_error`, `transaction_over`, `no_row`,
+    /// `queries_changed`, `unknown_query` or `queries_unreadable`.
     pub fn code(&self) -> &str {
         match self {
             Error::Server { code, .. } => code,
@@ -97,6 +108,8 @@ impl Error {
             Error::Encode(_) => "encode_error",
             Error::Decode(_) => "decode_error",
             Error::TransactionOver => "transaction_over",
+            Error::NoRow => "no_row",
+            Error::QueriesChanged(_) => "queries_changed",
             Error::UnknownQuery(_) => "unknown_query",
             Error::ReadQueries { .. } => "queries_unreadable",
         }
@@ -108,5 +121,41 @@ impl Error {
             Error::Server { problem, .. } => problem.as_deref(),
             _ => None,
         }
+    }
+
+    /// The code of the server's problem for a statement it refused:
+    /// `not_unique`, `still_referenced`, `missing_reference`,
+    /// `check_failed`, `type_mismatch`, `unknown_name` and the rest. Empty
+    /// when the failure is not such a refusal.
+    pub fn problem_code(&self) -> &str {
+        self.problem().and_then(|problem| problem["code"].as_str()).unwrap_or("")
+    }
+
+    /// Whether this is a write refused because a value that must be unique
+    /// is already there.
+    pub fn is_not_unique(&self) -> bool {
+        self.problem_code() == "not_unique"
+    }
+
+    /// Whether this is a write refused because it refers to a row that is
+    /// not there.
+    pub fn is_missing_reference(&self) -> bool {
+        self.problem_code() == "missing_reference"
+    }
+
+    /// Whether this is a delete refused because other rows still refer to
+    /// the row.
+    pub fn is_still_referenced(&self) -> bool {
+        self.problem_code() == "still_referenced"
+    }
+
+    /// Whether this is a write refused by a schema's check.
+    pub fn is_check_failed(&self) -> bool {
+        self.problem_code() == "check_failed"
+    }
+
+    /// Whether a statement that gives one row at most gave none.
+    pub fn is_no_row(&self) -> bool {
+        matches!(self, Error::NoRow)
     }
 }

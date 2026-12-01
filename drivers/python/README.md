@@ -41,7 +41,7 @@ rows = db.query(typed_by_a_person, read_only=True, max_ms=2000, max_rows=5000)
 ```
 
 Also there: `check(text)` says whether a statement would be accepted
-without running it, `catalogue()` says what is in the database, `backup()`
+without running it, and what it takes and gives, `catalogue()` says what is in the database, `backup()`
 takes a backup into the server's backup directory, and `health()` says the
 server is up.
 
@@ -96,6 +96,21 @@ same failure as data, with where it is and which names do exist.
 `error.is_conflict` tells a lost commit from any other failure, and
 `error.is_stale` a server that has not yet reached the commit asked for.
 
+What Owl refused a statement for is told by kind, without reading the
+message:
+
+| | The write was refused because |
+| --- | --- |
+| `error.is_not_unique` | a value that must be unique is already there |
+| `error.is_missing_reference` | it refers to a row that is not there |
+| `error.is_still_referenced` | it would delete a row others refer to |
+| `error.is_check_failed` | a schema's `check` does not hold |
+
+`error.problem_code` gives the code itself, for the ones not listed
+(`type_mismatch`, `unknown_name` and the rest), and is `""` when the
+failure has no `problem`. What `insert` is refused for is told the same
+way as a statement run with `query`.
+
 When the server cannot be reached, or does not answer in time, the error is
 an `OwlUnreachable`: an `OwlError` with the code `owl_unreachable` and the
 status 0. Catch it before `OwlError` to treat it differently.
@@ -116,8 +131,10 @@ there is still no answer, the failure is raised as `OwlUnreachable`.
 
 A `query` marked `read_only=True` carries no key and is sent once. The
 server does not keep the answers to reads, so sending one again after the
-client's timeout would only run it again. A query not marked so keeps the
-key and is sent again, because the client cannot tell whether it writes.
+client's timeout would only run it again. So does one marked `reads=True`,
+which says the same to the client alone. A query marked neither way keeps
+the key and is sent again, because the client cannot tell whether it
+writes.
 
 An answer from the server is never sent for again, whatever its status.
 Statements inside a transaction, `begin`, `rollback`, `script` and the
@@ -183,6 +200,91 @@ A query starts at a line `-- name: <name>` and runs to the next such line.
 Other lines that start with `--` are dropped, and each query is trimmed. An
 unknown name raises `UnknownQuery`, which is a `KeyError`. A name given
 twice in the file is a `ValueError`.
+
+## Queries as functions
+
+`owl_client.gen` reads that file and writes a Python function for every
+query in it, with what the query takes and what it gives as types:
+
+```bash
+python -m owl_client.gen --queries queries.oql --out shopdb.py
+```
+
+It asks an Owl server that holds the schema (`--url` and `--token`, or
+`OWL_URL` and `OWL_TOKEN`) what each query takes and gives. For the file
+above it writes:
+
+```python
+class _OrdersOfRowRequired(TypedDict):
+    id: str
+    customer: str
+    items: list[dict[str, Any]]
+    placed: str
+    stock: int
+    total: float
+
+
+class OrdersOfRow(_OrdersOfRowRequired, total=False):
+    note: str | None
+
+
+def orders_of(db: Querier, *, who: str) -> list[OrdersOfRow]:
+    """Lines that start with two dashes are comments."""
+
+
+def order_count(db: Querier) -> OrderCountRow: ...
+```
+
+```python
+import shopdb
+
+for order in shopdb.orders_of(db, who="c1"):
+    print(order["id"], order["total"], order["placed"][:4])
+```
+
+- **The queries stay in OQL**, in the one file every language reads.
+  Nothing here builds a query, and there are no models: the schema is the
+  database's.
+- **A mistake is found when the code is made.** A query the schema does
+  not accept stops the generator with status 1 and the server's words:
+  `orders_of: 'orders' has no field or relationship 'totl'`. No file is
+  written. A parameter left out or misspelt in Python is a `TypeError`
+  when the call is made, and a type checker finds it before.
+- **Parameters are given by name**, the required ones first. An
+  `Optional` one may be left out and is then null.
+- **A row is the dict the server sent**, typed as a `TypedDict`. Nothing
+  is converted, so a row can be passed on as it is.
+- **`db` is the client or a transaction.** A `Querier` is either.
+- **One row or many.** A query that gives one row at most (it ends in
+  `first()` or `count()`, inserts or upserts one row, or asks by `id`)
+  returns the row, and raises `NoRow`, a `LookupError`, when there is
+  none.
+- **A query that reads is sent as one.** The server says which queries
+  write. The others are run with `reads=True`: they carry no idempotency
+  key and are sent once. `query(..., reads=True)` does the same for a
+  statement you know does not write. Unlike `read_only`, it asks nothing
+  of the server.
+- **Types.** `String` is `str`, `Integer` `int`, `Float` `float`,
+  `Boolean` `bool`, `DateTime` the RFC 3339 text the driver returns, a
+  reference the `str` id it points at, `List(T)` a `list[T]`, a vector
+  `list[float]`, `Optional(T)` `T | None`, and an object a
+  `dict[str, Any]`. A type the server cannot tell is `Any`, and a query
+  whose rows it cannot tell returns them as `list[Row]`.
+- **An optional field may be absent or null.** The server gives an
+  optional field with no value as null, or leaves its key out of the row,
+  so read one with `row.get("note")`. A row with such fields is written as
+  two classes, the required keys and then the row with the optional ones
+  added, which is how a `TypedDict` says so on Python 3.10. The file
+  written needs nothing newer.
+
+The file also has `verify(db)`. Call it when the program starts: it asks
+the server about every query again and raises `QueriesChanged`, naming the
+ones the schema no longer accepts, or that now take or give something
+else. Then the schema has moved on and the file is to be generated again.
+
+`many` and `one` are what the functions are written with, and do the same
+for a statement you hold yourself. `signature(db.check(text))` is the line
+`verify` compares: `takes(who:Ref(customers)) gives(id:String) one writes`.
 
 ## Testing
 

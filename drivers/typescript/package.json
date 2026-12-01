@@ -12,6 +12,9 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "owlgen": "./dist/owlgen.js"
+  },
   "files": [
     "dist"
   ],

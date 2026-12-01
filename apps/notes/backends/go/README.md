@@ -49,6 +49,7 @@ python3 apps/notes/conformance.py http://127.0.0.1:8713
 | `main.go` | Reads the settings, opens the store, starts Gin. |
 | `internal/config` | `PORT`, `OWL_URL`, `OWL_TOKEN`, `NOTES_APP`. |
 | `internal/store` | The driver's client and the named queries of `queries.oql`. A handler names a query; no query text is in this backend. |
+| `internal/notesdb` | Every query of `queries.oql` as a Go function with typed parameters and rows, written by `owlgen`. `main.go` calls its `Verify` when the backend starts, which says in the log if the queries no longer fit Owl's schema. To write it again, start Owl with the schema, set `OWL_URL` and `OWL_TOKEN`, and run `go generate ./internal/notesdb`. The handlers do not use it yet: they pass rows on as Owl wrote them, as below. |
 | `internal/embedding` | A note's text as a vector, the rule every backend shares. |
 | `internal/ids` | Ids for new rows. |
 | `internal/apierror` | The one shape of a refusal, and how Owl's failures map to it. |

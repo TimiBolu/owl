@@ -31,6 +31,7 @@ It reads `PORT` (8711), `OWL_URL` (`http://127.0.0.1:7979`), `OWL_TOKEN`
 | `notes_backend/app.py` | Puts the app together. |
 | `notes_backend/config.py` | The settings, from the environment. |
 | `notes_backend/database.py` | The driver's client and the named queries from `queries.oql`. |
+| `notes_backend/notesdb.py` | The queries as typed functions, written by the driver's generator; `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `.venv/bin/python -m owl_client.gen --queries ../../queries.oql --out notes_backend/notesdb.py`. |
 | `notes_backend/inputs.py` | The typed bodies and query parameters, and who is asking. |
 | `notes_backend/errors.py` | Every failure as `{"error": {code, message, problem?}}`. |
 | `notes_backend/embedding.py`, `ids.py` | The embedding and the ids, as the app's README specifies them. |

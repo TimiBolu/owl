@@ -9,6 +9,11 @@ description = "Owl driver for Rust: an async client for owl-server"
 name = "owl_client"
 path = "src/lib.rs"
 
+# Writes a function for every named query in a queries file: see the README.
+[[bin]]
+name = "owlgen"
+path = "src/bin/owlgen.rs"
+
 [features]
 default = []
 # For a server behind https. Off by default: a server on a private network
@@ -23,9 +28,9 @@ serde = { version = "1", features = ["derive"] }
 # Objects keep the order they were written in, as Owl's rows do.
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "1"
-# The pause before a write is sent again. reqwest already builds tokio with
-# its timer, so this adds nothing to the build.
-tokio = { version = "1", default-features = false, features = ["time"] }
+# The pause before a write is sent again, and the runtime owlgen runs on.
+# reqwest already builds tokio with both, so this adds nothing to the build.
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

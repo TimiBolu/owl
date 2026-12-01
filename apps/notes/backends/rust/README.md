@@ -19,9 +19,16 @@ folder). The built page is served from `web/dist` when it is there.
 | `src/error.rs` | The one error type, and how Owl's failures become it. |
 | `src/extract.rs` | Bodies, query values, ids and the user, refused in the app's error shape. |
 | `src/embedding.rs`, `src/ids.rs`, `src/input.rs` | The rules every backend shares. |
+| `src/notesdb.rs` | The named queries as typed functions, written by owlgen and not edited. `main.rs` checks them against Owl's schema at startup. |
 | `src/routes/` | The routes, by area. |
 | `src/static_files.rs` | The built page, and the 404 for everything else. |
 
 ```bash
 cargo test -p notes-rust
 ```
+
+To write `src/notesdb.rs` again after `queries.oql` or `schema.oql` has
+changed, start an Owl server that holds the schema, set `OWL_URL` and
+`OWL_TOKEN` to it, and from the repository's root run
+`cargo run -p owl-client --bin owlgen -- --queries apps/notes/queries.oql --out apps/notes/backends/rust/src/notesdb.rs`.
+A test fails while the file is not what owlgen writes now.
