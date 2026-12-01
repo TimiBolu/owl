@@ -803,6 +803,23 @@ impl Server {
         Ok(self.store.get().put_document(&record)?)
     }
 
+    /// Put the database's commit number on an answer given outside a
+    /// transaction, as `"lsn"`: the number of the last commit made when
+    /// the answer was given. A write's own commit is that one or an
+    /// earlier one, so a server that has reached this number holds the
+    /// write: it is what a client sends as `min_lsn` to read what it
+    /// wrote from another server. An answer kept from before carries the
+    /// number as it is now, which is no less than it was. Inside a
+    /// transaction nothing is committed yet, and the commit's answer
+    /// carries the number.
+    fn numbered(&self, alone: bool, answered: Kept) -> Kept {
+        let (mut body, kept) = answered?;
+        if alone {
+            body["lsn"] = json!(self.store.get().committed_lsn());
+        }
+        Ok((body, kept))
+    }
+
     /// Make a write once however many times it is asked for.
     ///
     /// Without a key, `work` is simply run. With one, `work` and the
@@ -926,6 +943,8 @@ async fn query(
     axum::Json(request): axum::Json<QueryRequest>,
 ) -> Response {
     blocking_keyed(move || {
+        let alone = request.transaction.is_none();
+        let answered: Kept = (|| {
         if let Some(min_lsn) = request.min_lsn {
             let current_lsn = server.store.get().committed_lsn();
             if current_lsn < min_lsn {
@@ -971,6 +990,8 @@ async fn query(
         }
         let what = json!({ "query": request.query, "params": request.params });
         server.once(key, &what, || server.within(request.transaction, run))
+        })();
+        server.numbered(alone, answered)
     })
     .await
 }
@@ -1024,6 +1045,8 @@ async fn insert(
     axum::Json(request): axum::Json<InsertRequest>,
 ) -> Response {
     blocking_keyed(move || {
+        let alone = request.transaction.is_none();
+        let answered: Kept = (|| {
         let key = key_of(&headers)?;
         if key.is_some() && request.transaction.is_some() {
             return Err(Failure::invalid(
@@ -1050,6 +1073,8 @@ async fn insert(
                 Ok(json!({ "inserted": inserted.len(), "ids": ids }))
             })
         })
+        })();
+        server.numbered(alone, answered)
     })
     .await
 }
@@ -1111,6 +1136,8 @@ async fn begin(State(server): State<Server>) -> Response {
 /// transaction was applied, and it is to be run again from the start.
 async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: header::HeaderMap) -> Response {
     blocking_keyed(move || {
+        let alone = true;
+        let answered: Kept = (|| {
         let key = key_of(&headers)?;
         let asked = asked(&json!({ "commit": id }));
         let _held = key.as_deref().map(|key| server.hold(key));
@@ -1139,6 +1166,8 @@ async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: head
         }
         store.commit_transaction(id)?;
         Ok((answer, false))
+        })();
+        server.numbered(alone, answered)
     })
     .await
 }

@@ -110,7 +110,7 @@ impl Service {
                 ] }),
             )
             .await;
-        assert_eq!(inserted, json!({ "inserted": 2, "ids": ["c1", "c2"] }));
+        assert_eq!((&inserted["inserted"], &inserted["ids"]), (&json!(2), &json!(["c1", "c2"])));
         self.ok(
             "/v1/insert",
             json!({ "collection": "orders", "documents": [

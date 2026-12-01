@@ -31,11 +31,11 @@ you do not trust.
 | Request | Body | Answer |
 |---|---|---|
 | `GET /v1/health` | | `{"status": "ok", "version": ..}` |
-| `POST /v1/query` | `{"query": "..", "params": {..}, "transaction": id}` | `{"rows": [..]}` |
-| `POST /v1/insert` | `{"collection": "..", "documents": [..], "transaction": id}` | `{"inserted": n, "ids": [..]}` |
+| `POST /v1/query` | `{"query": "..", "params": {..}, "transaction": id}` | `{"rows": [..], "lsn": n}` |
+| `POST /v1/insert` | `{"collection": "..", "documents": [..], "transaction": id}` | `{"inserted": n, "ids": [..], "lsn": n}` |
 | `POST /v1/script` | `{"source": ".."}` | counts of what ran |
 | `POST /v1/transactions` | `{}` | `{"transaction": id}` |
-| `POST /v1/transactions/{id}/commit` | `{}` | `{"committed": true}` |
+| `POST /v1/transactions/{id}/commit` | `{}` | `{"committed": true, "lsn": n}` |
 | `POST /v1/transactions/{id}/rollback` | `{}` | `{"rolled_back": true}` |
 | `POST /v1/backups` | `{}` | `{"name": .., "committed_lsn": n, "files": n, "bytes": n}` |
 | `GET /v1/catalogue` | | what is in the database; see below |
@@ -54,6 +54,10 @@ you do not trust.
   its target.
 - **`/v1/script`** runs schema declarations, functions and statements in
   order. It is how a schema is created or changed.
+- **`lsn`** is the number of the database's last commit when the answer
+  was given. A write's own commit is that one or an earlier one. An answer
+  inside a transaction has none: nothing is committed until the commit,
+  whose answer carries it.
 - **A write can be sent again.** With an `Idempotency-Key` header it is
   made once however many times it arrives; see
   [Sending a write again](#sending-a-write-again).
@@ -314,10 +318,10 @@ nothing a replaced writer put after that is ever applied. Shipped log that
 a publication has covered is deleted when it is published.
 
 `/v1/query` takes `"min_lsn": n`. A server that has not reached commit `n`
-answers `503` with the code `stale_replica`. No answer yet tells a client
-the number of the commit its write made, so this is of use only to a
-program that learns the number some other way, such as from a backup's
-`committed_lsn`.
+answers `503` with the code `stale_replica`. Every answer to a write
+carries `"lsn"`, the commit number to ask for: a client that wrote to the
+writer sends it as `min_lsn` to a reader, and is either given an answer
+that holds its write or told to ask again.
 
 ```bash
 owl-server --data /var/owl/shop.owl --s3-bucket my-bucket --s3-prefix shop/ --checkpoint-seconds 10

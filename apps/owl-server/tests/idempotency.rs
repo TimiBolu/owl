@@ -142,7 +142,8 @@ async fn a_commit_sent_again_is_told_whether_it_was_made() {
     assert_eq!((status, replayed), (StatusCode::OK, false), "{first}");
     let (status, replayed, second) = service.post(&commit, json!({}), Some("c1")).await;
     assert_eq!((status, replayed), (StatusCode::OK, true));
-    assert_eq!(second, json!({ "committed": true }));
+    assert_eq!(second["committed"], true);
+    assert_eq!(first, second);
     assert_eq!(service.n().await, 1);
 
     // A commit that was never made: the transaction was rolled back, and
@@ -256,4 +257,35 @@ async fn a_keyed_statement_sent_alone_is_never_a_conflict() {
         writer.await.unwrap();
     }
     assert_eq!(service.n().await, 120);
+}
+
+#[tokio::test]
+async fn an_answer_outside_a_transaction_carries_the_commit_number() {
+    let service = Service::start().await;
+    let (_, _, read) = service.query(r#"counters.where { .id == "a" }.select { n }"#, None).await;
+    let before = read["lsn"].as_u64().unwrap();
+
+    let (_, _, written) = service.query(ADD_ONE, Some("k")).await;
+    let after = written["lsn"].as_u64().unwrap();
+    assert!(after > before, "{before} then {after}");
+    let body = json!({ "collection": "notes", "documents": [{ "id": "n1", "text": "one" }] });
+    let (_, _, inserted) = service.post("/v1/insert", body, None).await;
+    assert!(inserted["lsn"].as_u64().unwrap() > after);
+
+    // In a transaction nothing is committed, so only the commit says.
+    let (_, _, begun) = service.post("/v1/transactions", json!({}), None).await;
+    let id = begun["transaction"].as_u64().unwrap();
+    let (_, _, inside) = service.post("/v1/query", json!({ "query": ADD_ONE, "transaction": id }), None).await;
+    assert!(inside.get("lsn").is_none(), "{inside}");
+    let (_, _, committed) = service.post(&format!("/v1/transactions/{id}/commit"), json!({}), None).await;
+    let last = committed["lsn"].as_u64().unwrap();
+    assert!(last > inserted["lsn"].as_u64().unwrap());
+
+    // The number a write gave is one this server has reached, and the
+    // next is one it has not.
+    let ask = |min: u64| json!({ "query": "counters.select { n }", "min_lsn": min });
+    assert_eq!(service.post("/v1/query", ask(last), None).await.0, StatusCode::OK);
+    let (status, _, refused) = service.post("/v1/query", ask(last + 1), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused["error"]["code"], "stale_replica");
 }
