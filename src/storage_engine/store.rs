@@ -183,7 +183,7 @@ fn read_wal_frame_or_damage(file: &mut dyn FileHandle, path: &Path) -> OQLResult
     {
         return Ok(WalRead::End);
     }
-    let mut hasher = Hasher::new();
+        let mut hasher = Hasher::new();
     if version != WAL_LEGACY_VERSION {
         hasher.update(&header[0..20]);
     }
@@ -200,6 +200,147 @@ fn read_wal_frame_or_damage(file: &mut dyn FileHandle, path: &Path) -> OQLResult
         synced_len,
         len: (WAL_HEADER_LEN + body_len) as u64,
     }))
+}
+
+/// A read-only [`FileHandle`] over an in-memory byte slice, used to scan WAL
+/// chunks fetched from object storage with the same frame decoder as files.
+struct SliceFileHandle<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceFileHandle<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl FileHandle for SliceFileHandle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.bytes.len().saturating_sub(self.pos);
+        let count = buf.len().min(available);
+        buf[..count].copy_from_slice(&self.bytes[self.pos..self.pos + count]);
+        self.pos += count;
+        Ok(count)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let available = self.bytes.len().saturating_sub(offset);
+        let count = buf.len().min(available);
+        buf[..count].copy_from_slice(&self.bytes[offset..offset + count]);
+        Ok(count)
+    }
+
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "slice handle is read-only",
+        ))
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "slice handle is read-only",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(at) => at as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => self.bytes.len() as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start",
+            ));
+        }
+        self.pos = (next as u64).min(self.bytes.len() as u64) as usize;
+        Ok(self.pos as u64)
+    }
+
+    fn position(&self) -> u64 {
+        self.pos as u64
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.bytes.len() as u64)
+    }
+
+    fn set_len(&mut self, _len: u64) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "slice handle is read-only",
+        ))
+    }
+}
+
+/// Scan all valid contiguous WAL frames in `file`, returning `(lsn, start, end)`
+/// byte offsets for each frame.
+fn read_wal_range(file: &dyn FileHandle, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    let total = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAL chunk too large"))?;
+    let mut buffer = vec![0u8; total];
+    let mut done = 0;
+    while done < total {
+        let count = file.read_at(&mut buffer[done..], start + done as u64)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "active WAL ended before expected synced length",
+            ));
+        }
+        done += count;
+    }
+    Ok(buffer)
+}
+
+pub(super) fn scan_wal_frames_in_file(
+    file: &mut dyn FileHandle,
+    path: &Path,
+) -> OQLResult<Vec<(u64, u64, u64)>> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| storage_io("seek WAL for scan", path, e))?;
+    let mut frames = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        match read_wal_frame_or_damage(file, path)? {
+            WalRead::Frame(frame) => {
+                let end = offset.saturating_add(frame.len);
+                frames.push((frame.lsn, offset, end));
+                offset = end;
+            }
+            WalRead::End | WalRead::Damaged(_) => break,
+        }
+    }
+    Ok(frames)
+}
+
+/// Scan all valid contiguous WAL frames in an in-memory chunk, returning
+/// `(lsn, start, end)` byte offsets for each frame.
+pub(super) fn scan_wal_frames_in_bytes(
+    bytes: &[u8],
+    path: &Path,
+) -> OQLResult<Vec<(u64, usize, usize)>> {
+    let mut handle = SliceFileHandle::new(bytes);
+    let frames = scan_wal_frames_in_file(&mut handle, path)?;
+    Ok(frames
+        .into_iter()
+        .map(|(lsn, start, end)| (lsn, start as usize, end as usize))
+        .collect())
 }
 
 /// How a WAL file is read when a frame in it is damaged.
@@ -2514,6 +2655,29 @@ impl BuiltColumns {
     }
 }
 
+/// A durable off-node destination for committed WAL frames.
+///
+/// Called during commit durability syncs with contiguous WAL frame bytes
+/// covering `first_lsn..=last_lsn`. Implementations must only return `Ok(())`
+/// once the bytes are durable off-node (and fenced against stale writers, if
+/// applicable).
+struct PendingCommit {
+    operations: Vec<WriteOperation>,
+    transaction: Option<u64>,
+    reserved: ReservedRefs,
+    done: std::sync::Arc<(Mutex<Option<OQLResult<u64>>>, Condvar)>,
+}
+
+#[derive(Default)]
+struct CommitQueue {
+    draining: bool,
+    pending: Vec<PendingCommit>,
+}
+
+pub trait WalSink: Send + Sync {
+    fn ship_wal(&self, first_lsn: u64, last_lsn: u64, bytes: &[u8]) -> OQLResult<()>;
+}
+
 pub struct StoreCore {
     filesystem: Arc<dyn FileSystem>,
     wal_path: PathBuf,
@@ -2551,6 +2715,11 @@ pub struct StoreCore {
     /// frame carries the value at the time it is written. It may run behind
     /// the truth, never ahead, and is only changed while holding the WAL.
     wal_synced_len: AtomicU64,
+    /// Current byte length of the active WAL file, updated under `wal.lock()`.
+    wal_written_len: AtomicU64,
+    /// Leader-follower queue coalescing concurrent write batches under one
+    /// lock acquisition and flush.
+    commit_queue: Mutex<CommitQueue>,
     /// Commits that have started and not yet written their frame.
     commits_in_flight: AtomicUsize,
     next_transaction_id: AtomicU64,
@@ -2558,6 +2727,14 @@ pub struct StoreCore {
     /// The file system to publish through after each checkpoint, when the
     /// store has been asked to keep readers up to date.
     publisher: Mutex<Option<Arc<ObjectFileSystem>>>,
+    /// Optional off-node WAL sink that must receive and confirm newly synced
+    /// WAL frames before commits become durable.
+    wal_sink: Mutex<Option<Arc<dyn WalSink>>>,
+    /// Byte offset in the active WAL file up to which frames have been shipped
+    /// to `wal_sink`.
+    wal_shipped_offset: AtomicU64,
+    /// Highest LSN shipped to `wal_sink`.
+    wal_shipped_lsn: AtomicU64,
     /// The checkpoint and the last commit of the last such publication.
     published_at: Mutex<Option<(u64, u64)>>,
     record_delta_base_lsn: AtomicU64,
@@ -3020,12 +3197,7 @@ impl RustStore {
                 )
                 .map_err(|e| storage_io("open WAL", &wal_path, e))?
         } else {
-            let mut file = filesystem
-                .create(&wal_path)
-                .map_err(|e| storage_io("create WAL", &wal_path, e))?;
-            file.sync()
-                .map_err(|e| storage_io("sync new WAL", &wal_path, e))?;
-            file
+            create_synced_wal(filesystem.as_ref(), &wal_path)?
         };
 
         let (checkpoint_state, checkpoint_sequence) = Self::recover_checkpoint(
@@ -3116,10 +3288,15 @@ impl RustStore {
             durable: Condvar::new(),
             written_lsn: AtomicU64::new(recovered_lsn),
             wal_synced_len: AtomicU64::new(valid_wal_len),
+            wal_written_len: AtomicU64::new(valid_wal_len),
+            commit_queue: Mutex::new(CommitQueue::default()),
             commits_in_flight: AtomicUsize::new(0),
             next_transaction_id: AtomicU64::new(1),
             checkpoint_sequence: AtomicU64::new(checkpoint_sequence),
             publisher: Mutex::new(None),
+            wal_sink: Mutex::new(None),
+            wal_shipped_offset: AtomicU64::new(valid_wal_len),
+            wal_shipped_lsn: AtomicU64::new(recovered_lsn),
             published_at: Mutex::new(None),
             record_delta_base_lsn: AtomicU64::new(record_delta_base_lsn),
             auto_checkpoint_policy: Mutex::new(AutoCheckpointPolicy::for_size_limit(
@@ -3372,29 +3549,197 @@ impl RustStore {
         if operations.is_empty() {
             return Ok(self.committed_lsn());
         }
-        // Tell whoever syncs next that another frame is on its way, so it
-        // can wait a moment and cover this one too.
-        self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
-        let written = self.write_and_apply(operations, transaction, reserved);
-        self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
-        let lsn = written?;
-        // The commit is applied and visible; it is answered only once it
-        // is on disk.
-        self.sync_through(lsn)?;
-
-        self.commits_since_checkpoint.fetch_add(1, Ordering::AcqRel);
-        // The commit is already durable and visible. Maintenance failure is
-        // therefore reported through status and must not turn this write into
-        // a false negative that callers might retry.
-        self.schedule_maintenance();
-        // With a memory budget, what has been written since the last
-        // checkpoint is held in memory until the next one. A writer that
-        // outruns the checkpoints waits here for them to catch up, so that
-        // what is held stays bounded.
-        if self.checkpoints_are_behind().unwrap_or(false) {
-            let _ = self.wait_for_maintenance();
+        if self.read_only.load(Ordering::Acquire) {
+            return Err(OQLError::storage_error(
+                "this database is a read-only copy and takes no writes",
+                None,
+            ));
         }
-        Ok(lsn)
+
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let is_leader = {
+            let mut queue = self
+                .commit_queue
+                .lock()
+                .map_err(|_| OQLError::generic("commit queue lock poisoned"))?;
+            queue.pending.push(PendingCommit {
+                operations,
+                transaction,
+                reserved: reserved.clone(),
+                done: done.clone(),
+            });
+            if queue.draining {
+                false
+            } else {
+                queue.draining = true;
+                true
+            }
+        };
+
+        if is_leader {
+            self.drain_commit_queue();
+        }
+
+        let (lock, condvar) = &*done;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| OQLError::generic("commit result lock poisoned"))?;
+        loop {
+            if let Some(result) = guard.take() {
+                let lsn = result?;
+                self.commits_since_checkpoint.fetch_add(1, Ordering::AcqRel);
+                self.schedule_maintenance();
+                if self.checkpoints_are_behind().unwrap_or(false) {
+                    let _ = self.wait_for_maintenance();
+                }
+                return Ok(lsn);
+            }
+            guard = condvar
+                .wait(guard)
+                .map_err(|_| OQLError::generic("commit result lock poisoned"))?;
+        }
+    }
+
+    fn drain_commit_queue(&self) {
+        let batch_items = {
+            let Ok(mut queue) = self.commit_queue.lock() else {
+                return;
+            };
+            let items = std::mem::take(&mut queue.pending);
+            queue.draining = false;
+            if items.is_empty() {
+                return;
+            }
+            items
+        };
+
+        self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
+        let (outcomes, max_lsn) = self.write_and_apply_group(batch_items);
+        self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
+
+        let sync_outcome = match max_lsn {
+            Some(lsn) => self.sync_through(lsn),
+            None => Ok(()),
+        };
+
+        for (done, item_outcome) in outcomes {
+            let final_result = match (item_outcome, &sync_outcome) {
+                (Ok(lsn), Ok(())) => Ok(lsn),
+                (Ok(_), Err(err)) => Err(err.clone()),
+                (Err(err), _) => Err(err),
+            };
+            let (lock, condvar) = &*done;
+            if let Ok(mut guard) = lock.lock() {
+                *guard = Some(final_result);
+                condvar.notify_one();
+            }
+        }
+    }
+
+    fn write_and_apply_group(
+        &self,
+        items: Vec<PendingCommit>,
+    ) -> (
+        Vec<(Arc<(Mutex<Option<OQLResult<u64>>>, Condvar)>, OQLResult<u64>)>,
+        Option<u64>,
+    ) {
+        let mut outcomes = Vec::with_capacity(items.len());
+        let mut max_lsn = None;
+
+        if self.poisoned.load(Ordering::Acquire) {
+            let err = OQLError::storage_error(
+                "storage writer is poisoned after a failed WAL append; reopen to recover",
+                None,
+            );
+            for item in items {
+                outcomes.push((item.done, Err(err.clone())));
+            }
+            return (outcomes, None);
+        }
+
+        let Ok(_commit) = self.commit_lock.lock() else {
+            let err = OQLError::generic("storage commit lock poisoned");
+            for item in items {
+                outcomes.push((item.done, Err(err.clone())));
+            }
+            return (outcomes, None);
+        };
+        let Ok(mut wal) = self.wal.lock() else {
+            let err = OQLError::generic("WAL lock poisoned");
+            for item in items {
+                outcomes.push((item.done, Err(err.clone())));
+            }
+            return (outcomes, None);
+        };
+        let Ok(mut state) = self.state.write() else {
+            let err = OQLError::generic("storage state lock poisoned");
+            for item in items {
+                outcomes.push((item.done, Err(err.clone())));
+            }
+            return (outcomes, None);
+        };
+
+        let mut wrote_any = false;
+        for item in items {
+            let PendingCommit {
+                operations,
+                transaction,
+                reserved,
+                done,
+            } = item;
+            let res = (|| -> OQLResult<u64> {
+                let written = WrittenKeys::of(&operations);
+                if let Some(id) = transaction {
+                    state.conflicts.check(id, &written)?;
+                }
+                let lsn = state.committed_lsn.checked_add(1).ok_or_else(|| {
+                    OQLError::storage_error("commit sequence number space exhausted", None)
+                })?;
+                let mutations = Self::plan_mutations(&state, operations, &reserved)?;
+                let batch = WalBatch { lsn, mutations };
+                Self::validate_batch(&state, &batch)?;
+                let payload = bincode::serialize(&batch).map_err(|e| {
+                    OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
+                })?;
+                if payload.len() > MAX_WAL_FRAME {
+                    return Err(OQLError::storage_error(
+                        "storage batch exceeds WAL frame limit",
+                        None,
+                    ));
+                }
+                self.append_frame_with_flush(&mut wal, lsn, &payload, false)?;
+                wrote_any = true;
+                self.written_lsn.store(lsn, Ordering::Release);
+                Self::apply_batch(&mut state, batch)
+                    .expect("a validated logged batch must remain applicable");
+                if let Some(id) = transaction {
+                    state.conflicts.open.remove(&id);
+                }
+                state.conflicts.committed(lsn, written);
+                Ok(lsn)
+            })();
+            if let Ok(lsn) = res {
+                max_lsn = Some(lsn);
+            }
+            outcomes.push((done, res));
+        }
+
+        if wrote_any {
+            if let Some(wal_handle) = wal.as_mut() {
+                if let Err(error) = wal_handle.flush() {
+                    self.poisoned.store(true, Ordering::Release);
+                    let err = storage_io("flush WAL batch", &self.wal_path, error);
+                    for (_, outcome) in &mut outcomes {
+                        if outcome.is_ok() {
+                            *outcome = Err(err.clone());
+                        }
+                    }
+                    return (outcomes, None);
+                }
+            }
+        }
+
+        (outcomes, max_lsn)
     }
 
     /// Whether a memory budget is set and the log has grown to several
@@ -3439,66 +3784,6 @@ impl RustStore {
         Ok(wal_bytes >= allowed)
     }
 
-    /// Check, plan, log and apply one batch, without waiting for the log
-    /// to reach disk.
-    ///
-    /// The WAL is taken before the state, and a sync in progress holds the
-    /// WAL: so a commit that has to wait for one waits holding nothing a
-    /// reader needs.
-    fn write_and_apply(
-        &self,
-        operations: Vec<WriteOperation>,
-        transaction: Option<u64>,
-        reserved: &ReservedRefs,
-    ) -> OQLResult<u64> {
-        if self.read_only.load(Ordering::Acquire) {
-            return Err(OQLError::storage_error(
-                "this database is a read-only copy and takes no writes",
-                None,
-            ));
-        }
-        let _commit = self
-            .commit_lock
-            .lock()
-            .map_err(|_| OQLError::generic("storage commit lock poisoned"))?;
-        let mut wal = self
-            .wal
-            .lock()
-            .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
-        let mut state = self
-            .state
-            .write()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        let written = WrittenKeys::of(&operations);
-        if let Some(id) = transaction {
-            state.conflicts.check(id, &written)?;
-        }
-        let lsn = state.committed_lsn.checked_add(1).ok_or_else(|| {
-            OQLError::storage_error("commit sequence number space exhausted", None)
-        })?;
-        let mutations = Self::plan_mutations(&state, operations, reserved)?;
-        let batch = WalBatch { lsn, mutations };
-        Self::validate_batch(&state, &batch)?;
-        let payload = bincode::serialize(&batch).map_err(|e| {
-            OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
-        })?;
-        if payload.len() > MAX_WAL_FRAME {
-            return Err(OQLError::storage_error(
-                "storage batch exceeds WAL frame limit",
-                None,
-            ));
-        }
-        self.append_frame(&mut wal, lsn, &payload)?;
-        self.written_lsn.store(lsn, Ordering::Release);
-        Self::apply_batch(&mut state, batch)
-            .expect("a validated logged batch must remain applicable");
-        if let Some(id) = transaction {
-            state.conflicts.open.remove(&id);
-        }
-        state.conflicts.committed(lsn, written);
-        Ok(lsn)
-    }
-
     /// Return once frame `lsn` is on disk.
     ///
     /// The first committer to arrive syncs; the others wait for it, and are
@@ -3535,6 +3820,11 @@ impl RustStore {
             {
                 thread::yield_now();
             }
+            let sink = self
+                .wal_sink
+                .lock()
+                .map_err(|_| lost())?
+                .clone();
             let synced = self
                 .wal
                 .lock()
@@ -3547,8 +3837,29 @@ impl RustStore {
                         .as_mut()
                         .ok_or_else(|| "active WAL handle is unavailable".to_string())?;
                     wal.sync().map_err(|error| error.to_string())?;
-                    if let Ok(len) = wal.size() {
-                        self.wal_synced_len.fetch_max(len, Ordering::AcqRel);
+                    let len = wal.size().map_err(|error| error.to_string())?;
+                    self.wal_synced_len.fetch_max(len, Ordering::AcqRel);
+                    let pending_ship = if let Some(sink) = sink {
+                        let shipped_offset = self.wal_shipped_offset.load(Ordering::Acquire);
+                        if len > shipped_offset && through > self.wal_shipped_lsn.load(Ordering::Acquire) {
+                            let first_lsn = self.wal_shipped_lsn.load(Ordering::Acquire).saturating_add(1);
+                            let chunk = read_wal_range(wal.as_ref(), shipped_offset, len)
+                                .map_err(|error| error.to_string())?;
+                            Some((sink, first_lsn, len, chunk))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((through, pending_ship))
+                })
+                .and_then(|(through, pending_ship)| {
+                    if let Some((sink, first_lsn, new_offset, chunk)) = pending_ship {
+                        sink.ship_wal(first_lsn, through, &chunk)
+                            .map_err(|error| error.to_string())?;
+                        self.wal_shipped_offset.store(new_offset, Ordering::Release);
+                        self.wal_shipped_lsn.store(through, Ordering::Release);
                     }
                     Ok(through)
                 });
@@ -3773,6 +4084,123 @@ impl RustStore {
             .lock()
             .map_err(|_| OQLError::generic("publisher lock poisoned"))? = Some(filesystem);
         Ok(())
+    }
+
+    /// Ship the log to `sink` from now on: a commit is acknowledged only
+    /// once its frames are there as well as on this disk.
+    ///
+    /// To be called when the store is opened, before anything is written.
+    /// The log as it stands is shipped first, whole. After a crash it may
+    /// hold commits that were never shipped: one whose frame reached the
+    /// disk and whose sync, or whose shipping, did not finish was never
+    /// acknowledged, yet it is in the log, and the store opened from that
+    /// log shows it. From here on it is promised like any other, so it
+    /// has to be where a writer taking over will find it.
+    pub fn replicate_wal(&self, sink: Arc<dyn WalSink>) -> OQLResult<()> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .map_err(|_| OQLError::generic("storage commit lock poisoned"))?;
+        {
+            let wal = self
+                .wal
+                .lock()
+                .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
+            if let Some(wal) = wal.as_ref() {
+                let through = self.written_lsn.load(Ordering::Acquire);
+                let len = wal
+                    .size()
+                    .map_err(|error| storage_io("measure WAL to ship it", &self.wal_path, error))?;
+                if len > 0 && through > 0 {
+                    let chunk = read_wal_range(wal.as_ref(), 0, len)
+                        .map_err(|error| storage_io("read WAL to ship it", &self.wal_path, error))?;
+                    let first = scan_wal_frames_in_bytes(&chunk, &self.wal_path)?
+                        .first()
+                        .map_or(through, |(lsn, _, _)| *lsn);
+                    sink.ship_wal(first, through, &chunk)?;
+                }
+                self.wal_shipped_offset.store(len, Ordering::Release);
+                self.wal_shipped_lsn.store(through, Ordering::Release);
+            }
+        }
+        *self
+            .wal_sink
+            .lock()
+            .map_err(|_| OQLError::generic("WAL sink lock poisoned"))? = Some(sink);
+        Ok(())
+    }
+
+    /// Apply a replicated WAL chunk onto a read-only replica's in-memory state.
+    ///
+    /// Frames already covered by `committed_lsn` are skipped. Returns an error
+    /// if the chunk starts past `committed_lsn + 1` (meaning a checkpoint/publish
+    /// refresh is required to bridge the gap).
+    pub fn apply_wal_chunk(&self, bytes: &[u8]) -> OQLResult<u64> {
+        if !self.read_only.load(Ordering::Acquire) {
+            return Err(OQLError::storage_error(
+                "apply_wal_chunk is only valid on a read-only replica",
+                None,
+            ));
+        }
+        let mut handle = SliceFileHandle::new(bytes);
+        let mut batches = Vec::new();
+        loop {
+            match read_wal_frame_or_damage(&mut handle, &self.wal_path)? {
+                WalRead::Frame(frame) => {
+                    let batch: WalBatch = bincode::deserialize(&frame.payload).map_err(|e| {
+                        OQLError::serialization_error(&format!("cannot decode WAL batch: {e}"), None)
+                    })?;
+                    if batch.lsn != frame.lsn {
+                        return Err(OQLError::storage_error(
+                            "WAL header and batch sequence disagree",
+                            None,
+                        ));
+                    }
+                    batches.push(batch);
+                }
+                WalRead::End => break,
+                WalRead::Damaged(what) => {
+                    return Err(OQLError::storage_error(
+                        &format!("replicated WAL chunk is damaged: {what}"),
+                        None,
+                    ));
+                }
+            }
+        }
+        let _commit = self
+            .commit_lock
+            .lock()
+            .map_err(|_| OQLError::generic("storage commit lock poisoned"))?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let mut applied_any = false;
+        for batch in batches {
+            if batch.lsn <= state.committed_lsn {
+                continue;
+            }
+            if state.committed_lsn.checked_add(1) != Some(batch.lsn) {
+                return Err(OQLError::storage_error(
+                    "replicated WAL chunk does not continue from replica LSN",
+                    None,
+                ));
+            }
+            Self::apply_batch(&mut state, batch)?;
+            applied_any = true;
+        }
+        let lsn = state.committed_lsn;
+        drop(state);
+        if applied_any {
+            if let Ok(mut built) = self.built_columns.lock() {
+                built.collections.clear();
+            }
+            self.written_lsn.store(lsn, Ordering::Release);
+            if let Ok(mut durability) = self.durability.lock() {
+                durability.synced_lsn = durability.synced_lsn.max(lsn);
+            }
+        }
+        Ok(lsn)
     }
 
     /// Force a bounded full compaction into a new immutable base generation.
@@ -5230,6 +5658,28 @@ impl StoreCore {
             *wal_guard = Some(old_wal);
             return Err(storage_io("sync WAL before sealing it", &self.wal_path, error));
         }
+        if let Some(sink) = self
+            .wal_sink
+            .lock()
+            .map_err(|_| OQLError::generic("WAL sink lock poisoned"))?
+            .clone()
+        {
+            let old_len = old_wal
+                .size()
+                .map_err(|error| storage_io("measure WAL before sealing", &self.wal_path, error))?;
+            let shipped_offset = self.wal_shipped_offset.load(Ordering::Acquire);
+            let shipped_lsn = self.wal_shipped_lsn.load(Ordering::Acquire);
+            if old_len > shipped_offset && through > shipped_lsn {
+                let chunk = read_wal_range(old_wal.as_ref(), shipped_offset, old_len)
+                    .map_err(|error| storage_io("read WAL before sealing", &self.wal_path, error))?;
+                if let Err(error) = sink.ship_wal(shipped_lsn.saturating_add(1), through, &chunk) {
+                    *wal_guard = Some(old_wal);
+                    return Err(error);
+                }
+                self.wal_shipped_offset.store(old_len, Ordering::Release);
+                self.wal_shipped_lsn.store(through, Ordering::Release);
+            }
+        }
         {
             let mut durability = self
                 .durability
@@ -5251,6 +5701,8 @@ impl StoreCore {
             Ok(new_wal) => {
                 *wal_guard = Some(new_wal);
                 self.wal_synced_len.store(0, Ordering::Release);
+                self.wal_written_len.store(0, Ordering::Release);
+                self.wal_shipped_offset.store(0, Ordering::Release);
                 if let Err(error) = self.filesystem.sync_all() {
                     self.poisoned.store(true, Ordering::Release);
                     return Err(storage_io("sync WAL rotation", &self.wal_path, error));
@@ -5304,6 +5756,10 @@ impl StoreCore {
                 .as_mut()
                 .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
             self.wal_synced_len.store(0, Ordering::Release);
+            self.wal_written_len.store(0, Ordering::Release);
+            self.wal_shipped_offset.store(0, Ordering::Release);
+            self.wal_shipped_lsn
+                .store(checkpoint.checkpoint_lsn, Ordering::Release);
             wal.set_len(0)
                 .and_then(|_| wal.seek(SeekFrom::Start(0)).map(|_| ()))
                 .and_then(|_| wal.sync())
@@ -5873,16 +6329,14 @@ impl RustStore {
 
     /// Write one frame at the end of the WAL. It is in the file when this
     /// returns, and on disk once a sync follows.
-    fn append_frame(
+    fn append_frame_with_flush(
         &self,
         wal: &mut Option<Box<dyn FileHandle>>,
         lsn: u64,
         payload: &[u8],
+        flush: bool,
     ) -> OQLResult<()> {
-        let current_size =
-            self.filesystem
-                .file_size(&self.wal_path)
-                .map_err(|e| storage_io("inspect WAL", &self.wal_path, e))? as usize;
+        let current_size = self.wal_written_len.load(Ordering::Acquire) as usize;
         let frame_size = (WAL_HEADER_LEN + WAL_SYNCED_POINT_LEN).saturating_add(payload.len());
         if self.max_size_bytes > 0 && current_size.saturating_add(frame_size) > self.max_size_bytes
         {
@@ -5903,7 +6357,7 @@ impl RustStore {
             .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
         let result = write_all(wal.as_mut(), &head)
             .and_then(|_| write_all(wal.as_mut(), payload))
-            .and_then(|_| wal.flush());
+            .and_then(|_| if flush { wal.flush() } else { Ok(()) });
         if let Err(error) = result {
             self.poisoned.store(true, Ordering::Release);
             let _ = wal.set_len(current_size as u64);
@@ -5911,6 +6365,8 @@ impl RustStore {
             let _ = wal.sync();
             return Err(storage_io("append WAL batch", &self.wal_path, error));
         }
+        self.wal_written_len
+            .store((current_size + frame_size) as u64, Ordering::Release);
         Ok(())
     }
 
@@ -10993,7 +11449,16 @@ fn open_writable_wal(filesystem: &dyn FileSystem, path: &Path) -> OQLResult<Box<
 
 fn create_synced_wal(filesystem: &dyn FileSystem, path: &Path) -> OQLResult<Box<dyn FileHandle>> {
     let mut wal = filesystem
-        .create(path)
+        .open_with_options(
+            path,
+            &FileOptions {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
         .map_err(|error| storage_io("create WAL", path, error))?;
     wal.sync()
         .map_err(|error| storage_io("sync new WAL", path, error))?;

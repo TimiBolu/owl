@@ -45,5 +45,5 @@ pub use vector_index::{divisions as vector_index_divisions, Searched as VectorSe
 pub(crate) use vector_index::VectorIndex;
 pub use store::{
     AutoCheckpointPolicy, IntegrityReport, MaintenanceStatus, ReclamationReport, RustStore,
-    StorageLayoutStats, TransactionBinding, WriteOperation,
+    StorageLayoutStats, TransactionBinding, WalSink, WriteOperation,
 };

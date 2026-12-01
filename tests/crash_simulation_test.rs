@@ -360,6 +360,9 @@ impl Run {
         if self.publishes_itself() {
             store.publish_after_checkpoints(layer.clone()).map_err(|error| error.to_string())?;
         }
+        if self.ships_its_log() {
+            store.replicate_wal(layer.clone()).map_err(|error| error.to_string())?;
+        }
         self.layer = Some(layer);
         Ok(store)
     }
@@ -444,6 +447,9 @@ impl Run {
         if self.publishes_itself() {
             store.publish_after_checkpoints(layer.clone()).map_err(|error| self.fail(error.to_string()))?;
         }
+        if self.ships_its_log() {
+            store.replicate_wal(layer.clone()).map_err(|error| self.fail(error.to_string()))?;
+        }
         self.trace.push(format!("machine {} took the database over", self.machines));
 
         // The old writer, still up, does what a writer does.
@@ -468,10 +474,20 @@ impl Run {
 
         self.filesystem = machine;
         self.layer = Some(layer);
-        self.rows = published.clone();
+        // A writer that ships its log has every commit it acknowledged in
+        // the object store, so all of them cross, published or not.
+        if !self.ships_its_log() {
+            self.rows = published.clone();
+        }
         self.published = vec![Some(published)];
         self.check(&store, &[])?;
         Ok(store)
+    }
+
+    /// Every other pair of seeds has the writer ship its log to the object
+    /// store before a commit is acknowledged.
+    fn ships_its_log(&self) -> bool {
+        self.objects.is_some() && (self.seed / 2) % 2 == 1
     }
 
     fn publishes_itself(&self) -> bool {

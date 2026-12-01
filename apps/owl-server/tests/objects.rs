@@ -201,3 +201,90 @@ async fn a_reader_that_is_refreshed_serves_the_newer_publication_without_restart
     kept.sort();
     assert_eq!(kept, ["2", "3", "cache"]);
 }
+
+#[tokio::test]
+async fn replicated_wal_keeps_live_reader_fresh_between_checkpoints_and_survives_take_over() {
+    let (bucket, here, there, standby) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let writer_options = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Writer,
+        cache_bytes: 8 << 20,
+    };
+    let writer_store = owl_server::open_in_objects_with_wal_replication(
+        &here.path().join("shop.owl"),
+        64 << 20,
+        &writer_options,
+        true,
+    )
+    .unwrap();
+    let (writer_app, _writer_janitor) = router(writer_store.clone(), Options::default());
+    let writer = Service {
+        store: writer_store.clone(),
+        app: writer_app,
+    };
+    writer.insert(0..50).await;
+    assert!(checkpoint_if_written(&writer.store).unwrap());
+
+    let reader_options = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Reader,
+        cache_bytes: 8 << 20,
+    };
+    let (mut reader, reader_store) =
+        Reader::open(&there.path().join("shop.owl"), 64 << 20, &reader_options).unwrap();
+    let (reader_app, reader_janitor) = router(reader_store.clone(), Options::default());
+    let reader_slot = reader_janitor.store();
+    let serving = Service {
+        store: reader_store,
+        app: reader_app,
+    };
+    assert_eq!(serving.count().await, 50);
+
+    // Writer commits more rows without checkpointing or publishing.
+    writer.insert(50..90).await;
+    assert_eq!(serving.count().await, 50);
+
+    // Asking the stale replica for a read-your-writes min_lsn is rejected
+    // with 503 stale_replica until it catches up.
+    let writer_lsn = writer.store.committed_lsn();
+    let (status, body) = serving
+        .post("/v1/query", json!({ "query": "notes.count()", "min_lsn": writer_lsn }))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "stale_replica", "{body}");
+
+    // Live refresh catches up in place without opening a new publication.
+    assert!(reader.refresh_live(&reader_slot.get()).unwrap().is_none());
+    let (status, body) = serving
+        .post("/v1/query", json!({ "query": "notes.count()", "min_lsn": writer_lsn }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serving.count().await, 90);
+
+    // Take over on a standby node without a checkpoint: all 90 rows survive.
+    drop(writer);
+    drop(writer_store);
+    let takeover_options = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::TakeOver,
+        cache_bytes: 8 << 20,
+    };
+    let standby_store = owl_server::open_in_objects_with_wal_replication(
+        &standby.path().join("shop.owl"),
+        64 << 20,
+        &takeover_options,
+        true,
+    )
+    .unwrap();
+    let (standby_app, _standby_janitor) = router(standby_store.clone(), Options::default());
+    let standby_service = Service {
+        store: standby_store,
+        app: standby_app,
+    };
+    assert_eq!(standby_service.count().await, 90);
+}

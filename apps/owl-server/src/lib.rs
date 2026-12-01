@@ -145,6 +145,17 @@ pub fn open_in_objects(
     max_size_bytes: usize,
     options: &ObjectOptions,
 ) -> Result<Arc<RustStore>, String> {
+    open_in_objects_with_wal_replication(data, max_size_bytes, options, false)
+}
+
+/// As [`open_in_objects`], optionally replicating committed WAL frames to
+/// the object store before acknowledging durability.
+pub fn open_in_objects_with_wal_replication(
+    data: &std::path::Path,
+    max_size_bytes: usize,
+    options: &ObjectOptions,
+    replicate_wal: bool,
+) -> Result<Arc<RustStore>, String> {
     use owl_db::simulation::filesystem::RealFileSystem;
     use owl_db::storage_engine::ObjectFileSystem;
     if options.role == Role::Reader {
@@ -162,6 +173,9 @@ pub fn open_in_objects(
     };
     let store = RustStore::new_with_fs(directory.join(&name), max_size_bytes, filesystem.clone())
         .map_err(|error| format!("open {}: {error}", data.display()))?;
+    if replicate_wal {
+        store.replicate_wal(filesystem.clone()).map_err(|error| error.to_string())?;
+    }
     store.publish_after_checkpoints(filesystem).map_err(|error| error.to_string())?;
     Ok(Arc::new(store))
 }
@@ -257,6 +271,35 @@ impl Reader {
             Some(newest) if newest.number != self.published => self.fetch().map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// Apply any replicated WAL chunks past `store.committed_lsn()` onto
+    /// `store` in place without reopening.
+    pub fn catch_up(&self, store: &RustStore) -> Result<u64, String> {
+        owl_db::storage_engine::ObjectFileSystem::catch_up_reader(
+            self.objects.as_ref(),
+            &self.name,
+            store,
+        )
+        .map_err(|error| format!("catch up '{}': {error}", self.name))
+    }
+
+    /// Keep a reader fresh: if a newer publication exists, open it (and apply
+    /// any WAL chunks past it); otherwise apply new WAL chunks directly onto
+    /// `current` in place.
+    pub fn refresh_live(&mut self, current: &RustStore) -> Result<Option<Arc<RustStore>>, String> {
+        if let Some(store) = self.refresh()? {
+            let _ = self.catch_up(&store);
+            return Ok(Some(store));
+        }
+        if let Err(error) = self.catch_up(current) {
+            if let Some(store) = self.refresh()? {
+                let _ = self.catch_up(&store);
+                return Ok(Some(store));
+            }
+            return Err(error);
+        }
+        Ok(None)
     }
 }
 
@@ -854,6 +897,9 @@ struct QueryRequest {
     /// Stop the statement once it holds more rows than this at one time.
     #[serde(default)]
     max_rows: Option<usize>,
+    /// Require the serving node to have reached at least this commit LSN.
+    #[serde(default)]
+    min_lsn: Option<u64>,
 }
 
 /// The lesser of two limits, where either may be absent.
@@ -880,6 +926,16 @@ async fn query(
     axum::Json(request): axum::Json<QueryRequest>,
 ) -> Response {
     blocking_keyed(move || {
+        if let Some(min_lsn) = request.min_lsn {
+            let current_lsn = server.store.get().committed_lsn();
+            if current_lsn < min_lsn {
+                return Err(Failure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "stale_replica",
+                    format!("replica is at LSN {current_lsn}, below requested min_lsn {min_lsn}"),
+                ));
+            }
+        }
         let key = key_of(&headers)?;
         if key.is_some() && request.transaction.is_some() {
             return Err(Failure::invalid(
