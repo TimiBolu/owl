@@ -318,12 +318,24 @@ only once it is there. Two things follow.
 
 The price is that every commit waits for a put to the object store, and
 for a look at the pointer after it, which is how a writer that has been
-replaced finds out before it acknowledges. With a directory as the object
-store, on a laptop, one update at a time took about 15 ms with the flag
-and 5 ms without: the put there is two more syncs to disk. Against S3 it
-is two requests to the bucket for each commit, or for each group of
-commits made at once, and has not been measured. A
-writer that has been replaced may still put a piece of its log before it
+replaced finds out before it acknowledges: two requests to the bucket for
+each commit, or for each group of commits made at once.
+
+Measured on a laptop, in a debug build, one update at a time:
+
+| Object store | Without the flag | With it |
+|---|---|---|
+| MinIO on the same machine | 6 to 8 ms | about 9 ms |
+| A directory (`--objects-dir`) | 5 ms | about 15 ms |
+
+A directory costs more than MinIO because each put to it is synced to
+disk twice, the file and then its directory. With eight clients writing at once the server made 420 to 500
+updates a second with the flag and 510 to 530 without, since commits made
+together are shipped together: 400 such commits went in about a hundred
+pieces. A bucket across a network adds its round trip twice to every
+commit or group, and that has not been measured.
+
+A writer that has been replaced may still put a piece of its log before it
 finds out; the new writer records in the pointer where it began, and
 nothing a replaced writer put after that is ever applied. Shipped log that
 a publication has covered is deleted when it is published.
