@@ -1788,12 +1788,12 @@
         "test": null
       },
       {
-        "answer": "no",
+        "answer": "yes",
         "check": "places.where { .address.zip == \"1\" }.explain()",
         "feature": "Index on a field inside an object",
         "gives": "",
         "mongo": "db.places.createIndex(\n  { \"address.zip\": 1 })",
-        "note": "The declaration is accepted, but a filter on the field still reads every row.",
+        "note": "",
         "oql": "schema places { id: String, address: { zip: String }, index(.address.zip) }\nplaces.insert { id: \"a\", address: { zip: \"1\" } }",
         "refuses": "",
         "sql": "CREATE INDEX ON places\n  ((address->>'zip'));",

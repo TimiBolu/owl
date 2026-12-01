@@ -179,8 +179,9 @@ impl Schema {
                 }
             }
             (_, Value::Null) if field_type.is_optional() => Ok(()),
+            // Named, so that whoever sent the value knows which one it was.
             _ => Err(OQLError::TypeError {
-                expected: field_type.type_name().to_string(),
+                expected: format!("{} for '{}' of '{}'", field_type.type_name(), field_name, self.name),
                 actual: value.type_name().to_string(),
             }),
         }

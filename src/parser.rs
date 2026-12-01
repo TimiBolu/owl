@@ -8618,6 +8618,37 @@ pub fn parse_stored_expression(source: &str) -> Result<Expression, Box<dyn std::
     Ok(Parser::new(tokens).parse_expression()?)
 }
 
+thread_local! {
+    /// Set while a script is run for a caller that reads its report and
+    /// wants nothing printed, such as the server.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says what a script did as it runs, unless it is being run quietly.
+macro_rules! narrate {
+    ($($arg:tt)*) => {
+        if !QUIET.with(|quiet| quiet.get()) {
+            println!($($arg)*);
+        }
+    };
+}
+
+/// [`execute_oql_file`], printing nothing: everything it would have said
+/// is in the report it returns.
+pub fn execute_oql_file_quietly<S: crate::storage::DocumentStore>(
+    file: &OQLFile,
+    executor: &crate::executor::QueryExecutor<S>,
+) -> Result<OQLFileExecutionResult, Box<dyn std::error::Error>> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET.with(|quiet| quiet.set(self.0));
+        }
+    }
+    let _restore = Restore(QUIET.with(|quiet| quiet.replace(true)));
+    execute_oql_file(file, executor)
+}
+
 /// Execute a parsed OQL file
 pub fn execute_oql_file<S: crate::storage::DocumentStore>(
     file: &OQLFile,
@@ -8694,12 +8725,12 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                 schema_count += 1;
                 if let Some(reason) = schema_failures.get(&schema.name) {
                     let message = format!("Schema '{}' was not defined: {}", schema.name, reason);
-                    println!("❌ {}", message);
+                    narrate!("❌ {}", message);
                     errors.push(message.clone());
                     results.push(StatementResult::Error(message));
                     continue;
                 }
-                println!("📋 Schema definition: {}", schema.name);
+                narrate!("📋 Schema definition: {}", schema.name);
                 success_count += 1;
                 results.push(StatementResult::Schema(schema.name.clone()));
             }
@@ -8707,13 +8738,13 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                 query_count += 1;
                 match script_executor.drop_collection(name) {
                     Ok(removed) => {
-                        println!("🗑️  Dropped {} ({} documents)", name, removed);
+                        narrate!("🗑️  Dropped {} ({} documents)", name, removed);
                         success_count += 1;
                         results.push(StatementResult::Query(removed));
                     }
                     Err(error) => {
                         let message = format!("Drop failed: {}", error);
-                        println!("❌ {}", message);
+                        narrate!("❌ {}", message);
                         errors.push(message.clone());
                         results.push(StatementResult::Error(message));
                     }
@@ -8722,7 +8753,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
             OQLFileStatement::QueryBinding(binding) => {
                 binding_count += 1;
                 query_bindings.insert(binding.name.clone(), binding.query.clone());
-                println!("🔗 Query binding: {}", binding.name);
+                narrate!("🔗 Query binding: {}", binding.name);
                 success_count += 1;
                 results.push(StatementResult::Binding(binding.name.clone()));
             }
@@ -8745,7 +8776,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                     Ok(q) => resolve_query_with_value_bindings(&q, &value_bindings),
                     Err(e) => {
                         let error_msg = format!("Binding resolution failed: {}", e);
-                        println!("❌ {}", error_msg);
+                        narrate!("❌ {}", error_msg);
                         errors.push(error_msg.clone());
                         results.push(StatementResult::Error(error_msg));
                         continue;
@@ -8783,7 +8814,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                                 .collect::<Vec<_>>()
                                 .join(".")
                         );
-                        println!(
+                        narrate!(
                             "✅ {} -> {} documents ({:.3}ms)",
                             query_str.chars().take(50).collect::<String>(),
                             document_count,
@@ -8794,7 +8825,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                     Err(e) => {
                         let elapsed = start_time.elapsed();
                         let error_msg = format!("Execution failed: {}", e);
-                        println!("❌ {} ({:.3}ms)", error_msg, elapsed.as_secs_f64() * 1000.0);
+                        narrate!("❌ {} ({:.3}ms)", error_msg, elapsed.as_secs_f64() * 1000.0);
                         errors.push(error_msg);
                         results.push(StatementResult::Error(e.to_string()));
                     }
@@ -8804,13 +8835,13 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                 function_count += 1;
                 match script_executor.register_user_function(func_def.clone()) {
                     Ok(()) => {
-                        println!("🔧 Function definition registered: {}", func_def.name);
+                        narrate!("🔧 Function definition registered: {}", func_def.name);
                         success_count += 1;
                         results.push(StatementResult::Function(func_def.name.clone()));
                     }
                     Err(e) => {
                         let msg = format!("Function registration failed: {}", e);
-                        println!("❌ {}", msg);
+                        narrate!("❌ {}", msg);
                         errors.push(msg.clone());
                         results.push(StatementResult::Error(msg));
                     }
@@ -8959,7 +8990,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                     rows = tx_rows;
                     results.extend(tx_results);
                     results.push(StatementResult::Transaction("committed".to_string()));
-                    println!(
+                    narrate!(
                         "🔒 Transaction committed ({} statements)",
                         tx_statements.len()
                     );
@@ -8984,7 +9015,7 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
                         "Transaction rolled back due to {} error(s)",
                         tx_errors.len()
                     );
-                    println!("❌ {}", tx_msg);
+                    narrate!("❌ {}", tx_msg);
                     errors.push(tx_msg.clone());
                     errors.extend(tx_errors.into_iter());
                     results.push(StatementResult::Transaction("rolled_back".to_string()));
@@ -8998,20 +9029,20 @@ pub fn execute_oql_file<S: crate::storage::DocumentStore>(
         let message = format!(
             "{not_run} later statement(s) were not run because an earlier statement failed"
         );
-        println!("⏭️  {}", message);
+        narrate!("⏭️  {}", message);
         errors.push(message);
     }
 
-    println!(
+    narrate!(
         "\n📊 Summary: {}/{} statements executed successfully",
         success_count,
         schema_count + query_count + function_count + binding_count + transaction_count
     );
-    println!("   - {} schemas", schema_count);
-    println!("   - {} bindings", binding_count);
-    println!("   - {} queries", query_count);
-    println!("   - {} functions", function_count);
-    println!("   - {} transactions", transaction_count);
+    narrate!("   - {} schemas", schema_count);
+    narrate!("   - {} bindings", binding_count);
+    narrate!("   - {} queries", query_count);
+    narrate!("   - {} functions", function_count);
+    narrate!("   - {} transactions", transaction_count);
 
     Ok(OQLFileExecutionResult {
         results,

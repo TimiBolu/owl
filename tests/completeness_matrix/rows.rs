@@ -434,10 +434,11 @@ fn indexes() -> Vec<Row> {
             r#""uses_index":true"#)
             .check(r#"jobs.where { .state == "open" && .n == 2 }.explain()"#)
             .holding(),
-        no("Index on a field inside an object", "CREATE INDEX ON places ((address->>'zip'))", "createIndex({ \"address.zip\": 1 })",
-            "The declaration is accepted, but a filter on the field still reads every row.")
-            .shown("schema places { id: String, address: { zip: String }, index(.address.zip) }\nplaces.insert { id: \"a\", address: { zip: \"1\" } }",
-                r#"places.where { .address.zip == "1" }.explain()"#, r#""uses_index":false"#),
+        yes("Index on a field inside an object", "CREATE INDEX ON places ((address->>'zip'))", "createIndex({ \"address.zip\": 1 })",
+            "schema places { id: String, address: { zip: String }, index(.address.zip) }\nplaces.insert { id: \"a\", address: { zip: \"1\" } }",
+            r#""uses_index":true"#)
+            .check(r#"places.where { .address.zip == "1" }.explain()"#)
+            .holding(),
         yes("Index that keeps values unique", "CREATE UNIQUE INDEX", "createIndex(..., { unique: true })",
             "schema logins { id: String, email: String unique }\nlogins.insert { id: \"l1\", email: \"a@x.io\" }",
             r#""uses_index":true"#)

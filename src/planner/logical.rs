@@ -390,11 +390,22 @@ impl LogicalPlanner {
                 let left_type = self.infer_expression_type(left, schema)?;
                 let right_type = self.infer_expression_type(right, schema)?;
 
-                // Validate operator is valid for these types
-                self.validate_comparison_operator(&left_type, operator)?;
+                let is_object = |ft: &FieldType| match ft {
+                    FieldType::Object => true,
+                    FieldType::Optional(inner) => matches!(inner.as_ref(), FieldType::Object),
+                    _ => false,
+                };
+                let nested_object_field = matches!(
+                    left,
+                    Expression::FieldAccess(field_access) if field_access.path.len() > 1
+                ) && is_object(&left_type);
+                if !nested_object_field {
+                    // Validate operator is valid for these types
+                    self.validate_comparison_operator(&left_type, operator)?;
 
-                // Validate types are compatible
-                self.validate_type_compatibility(&left_type, &right_type)?;
+                    // Validate types are compatible
+                    self.validate_type_compatibility(&left_type, &right_type)?;
+                }
 
                 Ok(())
             }
@@ -418,7 +429,7 @@ impl LogicalPlanner {
                     let mut current_schema = schema.to_string();
                     let mut current_type: Option<FieldType> = None;
 
-                    for field_name in &field_access.path {
+                    for (index, field_name) in field_access.path.iter().enumerate() {
                         let field_type = registry
                             .get_field_type(&current_schema, field_name)?
                             .ok_or_else(|| OQLError::SchemaValidation {
@@ -427,6 +438,15 @@ impl LogicalPlanner {
                                     field_name, current_schema
                                 ),
                             })?;
+
+                        let is_object = match &field_type {
+                            FieldType::Object => true,
+                            FieldType::Optional(inner) => matches!(inner.as_ref(), FieldType::Object),
+                            _ => false,
+                        };
+                        if is_object && index + 1 < field_access.path.len() {
+                            return Ok(FieldType::Object);
+                        }
 
                         // If this is a reference, update current_schema for next iteration
                         if let Some(target_schema) = field_type.referenced_schema() {

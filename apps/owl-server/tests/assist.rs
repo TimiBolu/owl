@@ -324,3 +324,40 @@ async fn a_row_comes_back_with_its_fields_in_the_order_they_were_asked_for() {
         .await;
     assert_eq!(grouped["rows"][0].to_string(), r#"{"n":2,"manager":"Kim"}"#);
 }
+
+#[tokio::test]
+async fn a_refused_write_says_why_in_a_plain_sentence_and_a_code() {
+    let service = Service::start(Options::default()).await;
+
+    // A row others refer to: the message is the sentence alone, with no
+    // name of the error's kind in front, and the problem's code says which
+    // refusal it was.
+    let (status, refused) = service.post("/v1/query", json!({ "query": r#"people.where { .id == "kim" }.delete()"# })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused["error"]["code"], "rejected");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("cannot delete 'people' document 'kim'"), "{message}");
+    assert_eq!(refused["error"]["problem"]["code"], "still_referenced");
+    assert_eq!(refused["error"]["problem"]["message"], refused["error"]["message"]);
+
+    // A reference to a row that is not there.
+    let (_, refused) = service.post("/v1/query", json!({ "query": r#"people.where { .id == "ada" }.update { manager: "nobody" }"# })).await;
+    assert_eq!(refused["error"]["problem"]["code"], "missing_reference");
+    assert!(!refused["error"]["message"].as_str().unwrap().starts_with("Reference error"), "{refused}");
+
+    // A value of the wrong kind names its field, in a statement and in a
+    // prepared insert alike.
+    let wrong = json!({ "query": r#"people.where { .id == "ada" }.update { level: $level }"#, "params": { "level": "high" } });
+    let (status, refused) = service.post("/v1/query", wrong).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused["error"]["message"], "Expected Integer for 'level' of 'people', got String");
+    assert_eq!(refused["error"]["problem"]["code"], "type_mismatch");
+    let (status, refused) = service
+        .post("/v1/insert", json!({ "collection": "people", "documents": [{ "id": "zed", "name": "Zed", "level": "high" }] }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"]["message"], "Expected Integer for 'level' of 'people', got String");
+
+    // Nothing was changed by any of it.
+    assert_eq!(service.count("people").await, 3);
+}

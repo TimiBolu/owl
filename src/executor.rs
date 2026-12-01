@@ -2395,13 +2395,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             plan.root.explain()
                         ),
                         None => format!(
-                            "scan {} and apply {} operation(s) in order",
+                            "scan {} and apply {} operation(s) in order: {}",
                             query.collection,
-                            query.operations.len()
+                            query.operations.len(),
+                            Self::steps_in_words(&query.operations)
                         ),
                     }),
                 );
             }
+        }
+        if !writes && query.operations.iter().any(|op| matches!(op,
+            Operation::Where(block) if Self::has_walk_membership(&block.condition)
+        )) {
+            let before = STATEMENT.with(|s| s.borrow().walk_counts);
+            self.execute_general_query(query)?;
+            let after = STATEMENT.with(|s| s.borrow().walk_counts);
+            fields.insert("walk_evaluations".into(), Value::Integer(after.0 - before.0));
+            fields.insert("walk_cache_hits".into(), Value::Integer(after.1 - before.1));
         }
         Ok(vec![Document::with_id(
             "explain".to_string(),
@@ -2616,6 +2626,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
                 Operation::Step(path) => {
                     direct.extend(path.path.first().cloned());
+                    break;
+                }
+                // A search names the field it searches. One that is not
+                // there is a mistake to report, not a search of nothing.
+                Operation::Nearest(block) => {
+                    direct.extend(block.field.path.first().cloned());
                     break;
                 }
                 Operation::Limit(_)
@@ -5507,14 +5523,26 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
         }
 
+        fn field_type_at_path<'a>(schema: &'a Schema, path: &[String]) -> Option<Option<&'a FieldType>> {
+            let root = schema.fields.get(path.first()?).map(scalar_type);
+            if path.len() == 1 {
+                return Some(root);
+            }
+            match root {
+                Some(FieldType::Object) => Some(None),
+                _ => None,
+            }
+        }
+
         fn normalize(condition: &Condition, schema: &Schema) -> Option<Condition> {
             match condition {
                 Condition::Comparison {
                     left: Expression::FieldAccess(FieldAccess { path }),
                     operator,
                     right: Expression::Literal(literal),
-                } if path.len() == 1 => {
-                    let literal = match (schema.fields.get(&path[0]).map(scalar_type), literal) {
+                } if !path.is_empty() => {
+                    let field_type = field_type_at_path(schema, path)?;
+                    let literal = match (field_type, literal) {
                         (Some(FieldType::Float), Literal::Integer(value)) => {
                             let widened = *value as f64;
                             // Beyond 2^53 the float cannot represent the
@@ -5643,7 +5671,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 operator,
                 right: Expression::Literal(_),
             } => {
-                path.len() == 1
+                !path.is_empty()
+                    && path[0] != "*"
                     && matches!(
                         operator,
                         ComparisonOperator::Equal
@@ -6235,7 +6264,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some(declared) = declared else {
             return Ok(None);
         };
-        let wanted = self.resolve_query_vector(&block.query)?;
+        let Some(wanted) = self.resolve_query_vector(&block.query)? else {
+            return Ok(None);
+        };
         if wanted.len() != declared as usize {
             return Ok(None);
         }
@@ -6472,7 +6503,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(Vec::new());
         }
 
-        let query_vector = self.resolve_query_vector(&nearest_block.query)?;
+        // Nothing is near no vector, as nothing equals null.
+        let Some(query_vector) = self.resolve_query_vector(&nearest_block.query)? else {
+            return Ok(Vec::new());
+        };
         if query_vector.is_empty() {
             return Err(OQLError::TypeError {
                 expected: "non-empty numeric query vector".to_string(),
@@ -6558,19 +6592,103 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(output)
     }
 
-    fn resolve_query_vector(&self, query_expression: &Expression) -> OQLResult<Vec<f32>> {
+    /// A query's operations by name, for `explain()`: what each one is, and
+    /// whether it walks a relationship or runs a query of its own for every
+    /// row, which is where the work of such a step is.
+    fn steps_in_words(operations: &[Operation]) -> String {
+        fn count(tree: &serde_json::Value, key: &str, found: &mut usize) {
+            match tree {
+                serde_json::Value::Object(fields) => {
+                    for (name, inner) in fields {
+                        *found += usize::from(name == key);
+                        count(inner, key, found);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|item| count(item, key, found)),
+                _ => {}
+            }
+        }
+        operations
+            .iter()
+            .map(|operation| {
+                let tree = serde_json::to_value(operation).unwrap_or(serde_json::Value::Null);
+                let name = match &tree {
+                    serde_json::Value::String(name) => name.clone(),
+                    serde_json::Value::Object(fields) => fields.keys().next().cloned().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let name = match name.as_str() {
+                    "Where" => "filter".to_string(),
+                    "Nearest" => "search by vector".to_string(),
+                    "GroupBy" => "group".to_string(),
+                    "PartitionBy" => "partition".to_string(),
+                    "LimitExpr" => "limit".to_string(),
+                    "OffsetExpr" => "offset".to_string(),
+                    other => other.to_lowercase(),
+                };
+                // The step's own name is the first key; what is counted is
+                // what lies inside it.
+                let inside = match &tree {
+                    serde_json::Value::Object(fields) => fields.values().next().cloned(),
+                    _ => None,
+                }
+                .unwrap_or(serde_json::Value::Null);
+                let (mut walks, mut nested) = (0, 0);
+                count(&inside, "Walk", &mut walks);
+                count(&inside, "QueryExpression", &mut nested);
+                let mut notes = Vec::new();
+                if walks > 0 {
+                    notes.push(format!("{walks} walk(s) for each row"));
+                }
+                if nested > 0 {
+                    notes.push(format!("{nested} nested quer{} for each row", if nested == 1 { "y" } else { "ies" }));
+                }
+                if notes.is_empty() { name } else { format!("{name} ({})", notes.join(", ")) }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The vector a search is given. `None` when it is null: a search with
+    /// no vector finds nothing, where anything else that is not a vector is
+    /// a mistake.
+    fn resolve_query_vector(&self, query_expression: &Expression) -> OQLResult<Option<Vec<f32>>> {
         let temp_doc = Document::new("__vector_query__".to_string(), crate::document::Fields::default());
         let query_value = self.evaluate_expression(&temp_doc, query_expression)?;
+        if matches!(query_value, Value::Null) {
+            return Ok(None);
+        }
         query_value
             .as_vector()
-            .map(std::borrow::Cow::into_owned)
+            .map(|vector| Some(vector.into_owned()))
             .ok_or_else(|| OQLError::TypeError {
-                expected: "a vector: a list of numbers".to_string(),
+                expected: "nearest.query to be a vector: a list of numbers".to_string(),
                 actual: query_value.type_name().to_string(),
             })
     }
 
     /// Evaluate a condition against a document
+    fn walk_membership<'a>(left: &'a Expression, operator: &ComparisonOperator, right: &'a Expression)
+        -> Option<(&'a str, &'a str, &'a str)>
+    {
+        let (ComparisonOperator::Contains, Expression::Literal(Literal::String(wanted)),
+             Expression::ChainedAccess { base, field }) = (operator, right, left) else { return None };
+        if field != "id" { return None; }
+        let Expression::CollectionExpression { source, operations } = base.as_ref() else { return None };
+        let Expression::FieldAccess(source) = source.as_ref() else { return None };
+        let [Operation::Walk { path, depth: None, every: false, paths: false }] = operations.as_slice() else { return None };
+        let ([source], [hop]) = (source.path.as_slice(), path.path.as_slice()) else { return None };
+        Some((source, hop, wanted))
+    }
+
+    fn has_walk_membership(condition: &Condition) -> bool {
+        match condition {
+            Condition::Comparison { left, operator, right } => Self::walk_membership(left, operator, right).is_some(),
+            Condition::And(a,b) | Condition::Or(a,b) => Self::has_walk_membership(a) || Self::has_walk_membership(b),
+            Condition::Not(inner) => Self::has_walk_membership(inner),
+        }
+    }
+
     fn evaluate_condition(&self, document: &Document, condition: &Condition) -> OQLResult<bool> {
         match condition {
             Condition::Comparison {
@@ -6578,6 +6696,31 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 operator,
                 right,
             } => {
+                if let Some((source, hop, wanted)) = Self::walk_membership(left, operator, right) {
+                    if let Some(Value::Reference(start)) = document.fields.get(source) {
+                        if StatementGuard::active() && !CallFrame::any_active() && DocumentSystemField::from_name(source).is_none() {
+                            // Once the source is a stored reference, the walk depends only on
+                            // that object, the relationship being walked and the requested ID.
+                            let key = (*start, hop.to_owned(), wanted.to_owned());
+                            let known = STATEMENT.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let answer = s.walk_membership.get(&key).copied();
+                                if answer.is_some() { s.walk_counts.1 += 1; } else { s.walk_counts.0 += 1; }
+                                answer
+                            });
+                            MANY_VALUED.with(|flag| flag.set(false));
+                            if let Some(answer) = known { return Ok(answer); }
+                            let reached = self.evaluate_expression(document, left)?;
+                            MANY_VALUED.with(|flag| flag.set(false));
+                            let answer = self.compare_values(&reached, operator, &Value::String(wanted.into()))?;
+                            STATEMENT.with(|s| {
+                                let mut s = s.borrow_mut();
+                                if s.walk_membership.len() < 4096 { s.walk_membership.insert(key, answer); }
+                            });
+                            return Ok(answer);
+                        }
+                    }
+                }
                 // A plain field of the row against a constant, the commonest
                 // comparison there is: the field is compared where it lies
                 // instead of being copied out first.
@@ -10034,23 +10177,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// so traversing `.customer.country` for every row need not decode the
     /// same customer again each time.
     fn referenced_document(&self, reference: &ObjRef) -> OQLResult<Option<Arc<Document>>> {
-        // A null reference points nowhere, and a reference the store cannot
-        // follow is left to the slower lookup by id.
-        let follow = || -> Option<Arc<Document>> {
+        // A null reference points nowhere, and a missing target is left to the
+        // slower lookup by id; real storage errors must propagate.
+        let follow = || -> OQLResult<Option<Arc<Document>>> {
             if reference.is_null() {
-                return None;
+                return Ok(None);
             }
-            self.store.navigate_reference_shared(reference).ok().flatten()
+            self.store.navigate_reference_shared(reference)
         };
         if !StatementGuard::active() {
-            return Ok(follow());
+            return follow();
         }
         if let Some(known) =
             STATEMENT.with(|scope| scope.borrow().referenced.get(reference).cloned())
         {
             return Ok(known);
         }
-        let document = follow();
+        let document = follow()?;
         STATEMENT.with(|scope| {
             scope
                 .borrow_mut()
@@ -10204,13 +10347,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
         };
 
         // Try to load the referenced document
-        match self.store.get_document(schema, &doc_id.to_string()) {
-            Ok(Some(referenced_doc)) => {
+        match self.store.get_document(schema, &doc_id.to_string())? {
+            Some(referenced_doc) => {
                 // Successfully loaded - continue navigation
                 self.resolve_nested_field_path(&referenced_doc, remaining_path)
             }
-            Ok(None) | Err(_) => {
-                // Referenced document doesn't exist or can't be loaded - return null gracefully
+            None => {
+                // Referenced document doesn't exist - return null gracefully
                 Ok(Value::Null)
             }
         }
@@ -10225,11 +10368,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(Value::Null);
         }
 
-        match self.store.navigate_global_reference(objref) {
-            Ok(Some(referenced_doc)) => {
+        match self.store.navigate_global_reference(objref)? {
+            Some(referenced_doc) => {
                 self.resolve_nested_field_path(&referenced_doc, remaining_path)
             }
-            Ok(None) | Err(_) => Ok(Value::Null),
+            None => Ok(Value::Null),
         }
     }
 
@@ -17541,6 +17684,8 @@ impl StatementScope {
 
 #[derive(Default)]
 struct StatementScope {
+    walk_membership: HashMap<(ObjRef, String, String), bool>,
+    walk_counts: (i64, i64),
     /// Nested statements in progress on this thread; the scope is live
     /// while this is non-zero.
     depth: usize,
@@ -17603,6 +17748,7 @@ impl StatementGuard {
         });
         if outermost {
             crate::storage::statement_begins();
+            crate::functions::statement_time_begins();
         }
         Self
     }
@@ -17619,6 +17765,7 @@ impl Drop for StatementGuard {
             scope.depth -= 1;
             if scope.depth == 0 {
                 *scope = StatementScope::default();
+                crate::functions::statement_time_ends();
             }
         });
     }

@@ -97,9 +97,13 @@ that does not comes back with a problem:
 | `unknown_collection` | names a collection that is not there |
 | `unknown_name` | reads a field or relationship that is not there |
 | `unknown_function` | calls a function that is not defined |
-| `type_mismatch` | compares kinds that could never be equal |
+| `type_mismatch` | compares kinds that could never be equal, or gives a field a value of the wrong kind |
 | `read_only` | would write, where only reads are taken |
 | `over_budget` | was stopped at its budget |
+| `still_referenced` | would delete a row that others refer to |
+| `missing_reference` | refers to a row that is not there |
+| `not_unique` | repeats a value that must be unique |
+| `check_failed` | breaks a `check` rule of the schema |
 | `rejected` | was refused for another reason; see the message |
 
 These are the checks every statement gets before it runs, so the check

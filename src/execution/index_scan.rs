@@ -954,7 +954,7 @@ impl IndexScanExec {
             FilterCondition::Comparison { left, right, .. } => {
                 [left, right].iter().all(|expression| match expression {
                     crate::parser::Expression::FieldAccess(field) => {
-                        field.path.len() == 1 && fields.contains(&field.path[0])
+                        !field.path.is_empty() && fields.contains(&field.path.join("."))
                     }
                     crate::parser::Expression::Literal(_) => true,
                     _ => false,
@@ -986,17 +986,18 @@ impl IndexScanExec {
                     crate::parser::Expression::Literal(literal),
                 ) = (left, right)
                 {
-                    if field.path.len() == 1
-                        && matches!(operator, crate::parser::ComparisonOperator::Equal)
-                        && enforced_prefix
-                            .iter()
-                            .any(|(name, value)| *name == field.path[0] && *value == literal)
-                    {
+                    let field_name = (!field.path.is_empty()).then(|| field.path.join("."));
+                    if field_name.as_deref().is_some_and(|field_name| {
+                        matches!(operator, crate::parser::ComparisonOperator::Equal)
+                            && enforced_prefix
+                                .iter()
+                                .any(|(name, value)| *name == field_name && *value == literal)
+                    }) {
                         return Ok(Some(true));
                     }
-                    if field.path.len() == 1 {
+                    if let Some(field_name) = field_name {
                         if let Some(position) =
-                            fields.iter().position(|name| name == &field.path[0])
+                            fields.iter().position(|name| *name == field_name)
                         {
                             let left = crate::storage_engine::TypedKey::decode_component(
                                 encoded_key,
