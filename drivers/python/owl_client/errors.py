@@ -10,8 +10,8 @@ class OwlError(Exception):
 
     `status` is the HTTP status of the answer. `code` says what kind of
     failure it is: "conflict", "rejected", "parse_error", "invalid_request",
-    "read_only", "over_budget", "no_such_transaction", "unauthorized",
-    "not_found" or "internal". `message` is the server's account of it.
+    "read_only", "over_budget", "no_such_transaction", "stale_replica",
+    "unauthorized", "not_found" or "internal". `message` is the server's account of it.
     `problem` is the same failure as data a program can act on, when the
     server sent one, and None otherwise. `resent` is whether the request
     was sent more than once before this answer came.
@@ -32,6 +32,13 @@ class OwlError(Exception):
         a document the transaction wrote. Nothing was applied, and running
         the transaction again from the start is the remedy."""
         return self.code == "conflict"
+
+    @property
+    def is_stale(self) -> bool:
+        """Whether this is a query refused because the server has not yet
+        reached the commit asked for with `min_lsn`. Nothing was run.
+        Asking again a little later, or asking the writer, is the remedy."""
+        return self.code == "stale_replica"
 
 
 class OwlUnreachable(OwlError):

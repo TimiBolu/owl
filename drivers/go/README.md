@@ -30,7 +30,7 @@ err = db.QueryInto(ctx, &orders,
 rows, err := db.Query(ctx, `orders.select { id, who: .customer.name }`, nil)
 ```
 
-`owl.New` also takes `owl.WithTransactionAttempts(n)` (3 unless set) and
+`owl.New` also takes `owl.WithTransactionAttempts(n)` (16 unless set) and
 `owl.WithHTTPClient(client)` for your own timeouts and connection pool.
 
 ## Rows in the order asked for
@@ -58,6 +58,7 @@ rows, err := db.QueryRaw(ctx, typed, nil, owl.ReadOnly(), owl.MaxMs(2000), owl.M
 
 `ReadOnly` has the server refuse a statement that would write (`read_only`,
 403). `MaxMs` and `MaxRows` stop one that costs more (`over_budget`, 422).
+`MinLSN` is for reading from a replica: see below.
 
 ## Queries kept in a file
 
@@ -153,11 +154,43 @@ again, and nothing is once the context is done.
 db := owl.New(address, owl.WithWriteRetries(0)) // off; any other number sets how many
 ```
 
+A query marked `owl.ReadOnly()` is sent once, with no key. The server does
+not keep the answer to a read, so sending again one that ran into the
+client's timeout would only run it again. A query without the mark keeps
+the key and the resend, since the driver cannot tell whether it writes.
+
 Statements inside a transaction, `Script` and the rest are sent once, as
 before. If a commit got no answer and the server then says it was never
 made, `Transaction` runs the function again, as it does on a conflict. A
 `Commit` you call yourself returns that as `no_such_transaction`: nothing
 was applied, so run the work again in a new transaction.
+
+## Reading your own write from a replica
+
+Every answer to a statement or insert outside a transaction, and to a
+commit, carries the number of the database's last commit. The client keeps
+the highest it has seen: `db.LastLSN()`, 0 before any. A write's own commit
+is that one or an earlier one. Answers inside a transaction carry none.
+
+A read-only replica may be a little behind the writer. `owl.MinLSN(n)` has
+a server answer a query only if it has reached commit `n`:
+
+```go
+writer := owl.New(writerAddress, owl.WithToken(token))
+replica := owl.New(replicaAddress, owl.WithToken(token))
+
+_, err := writer.Insert(ctx, "orders", []Order{{ID: "o2", Customer: "c1"}})
+
+rows, err := replica.Query(ctx, `orders.where { .id == "o2" }`, nil,
+    owl.ReadOnly(), owl.MinLSN(writer.LastLSN()))
+if owl.IsStale(err) {
+    // The replica is not there yet: ask again shortly, or ask the writer.
+}
+```
+
+A server that has not reached the commit refuses with `stale_replica`
+(503), and `owl.IsStale(err)` says so. Nothing was run, and the driver does
+not ask again by itself.
 
 ## Failures
 
@@ -166,7 +199,7 @@ Every failure is an `*owl.Error`:
 | Field | Holds |
 | --- | --- |
 | `Status` | The HTTP status. 0 when the server did not answer. |
-| `Code` | `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `unauthorized`, `not_found`, `backups_disabled`, `internal`, or `owl_unreachable`. |
+| `Code` | `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `unauthorized`, `not_found`, `backups_disabled`, `internal`, or `owl_unreachable`. |
 | `Message` | The server's words. |
 | `Problem` | For a refused statement, the server's `problem` as JSON: where the mistake is, which names exist, a suggestion. Otherwise nil. |
 

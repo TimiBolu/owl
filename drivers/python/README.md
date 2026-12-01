@@ -32,8 +32,9 @@ A row is a `dict` with its fields in the order the query asked for them. A
 whole number is an `int`, any other number a `float`, a timestamp RFC 3339
 text, and a reference the id of the document it points at.
 
-`query` takes three options: `read_only=True` refuses a statement that
+`query` takes these options: `read_only=True` refuses a statement that
 would write, and `max_ms` and `max_rows` stop one that costs more.
+`min_lsn` is under [Reading your own write from another server](#reading-your-own-write-from-another-server).
 
 ```python
 rows = db.query(typed_by_a_person, read_only=True, max_ms=2000, max_rows=5000)
@@ -89,10 +90,11 @@ for when you need to hold the transaction yourself.
 A failure reported by the server is an `OwlError`, with the server's answer
 unchanged: the HTTP `status`, a `code` (`conflict`, `rejected`,
 `parse_error`, `invalid_request`, `read_only`, `over_budget`,
-`no_such_transaction`, `unauthorized`, `not_found`, `internal`), a `message`
-and, for a statement's failure, the `problem`: the same failure as data,
-with where it is and which names do exist. `error.is_conflict` tells a lost
-commit from any other failure.
+`no_such_transaction`, `stale_replica`, `unauthorized`, `not_found`,
+`internal`), a `message` and, for a statement's failure, the `problem`: the
+same failure as data, with where it is and which names do exist.
+`error.is_conflict` tells a lost commit from any other failure, and
+`error.is_stale` a server that has not yet reached the commit asked for.
 
 When the server cannot be reached, or does not answer in time, the error is
 an `OwlUnreachable`: an `OwlError` with the code `owl_unreachable` and the
@@ -112,6 +114,11 @@ request is sent again with the same key, after 50 ms and then 200 ms, and
 the server carries the write out once however many times it arrives. If
 there is still no answer, the failure is raised as `OwlUnreachable`.
 
+A `query` marked `read_only=True` carries no key and is sent once. The
+server does not keep the answers to reads, so sending one again after the
+client's timeout would only run it again. A query not marked so keeps the
+key and is sent again, because the client cannot tell whether it writes.
+
 An answer from the server is never sent for again, whatever its status.
 Statements inside a transaction, `begin`, `rollback`, `script` and the
 rest are sent once, as before.
@@ -124,6 +131,32 @@ If a commit had to be sent again and the server answers
 `transaction` runs its function again, as it does on a conflict, and
 counts it as an attempt. A `commit()` you call yourself raises that error,
 and the remedy is to run the work again in a new transaction.
+
+## Reading your own write from another server
+
+Every answer to a `query` or `insert` outside a transaction, and to a
+commit, comes with the number of the database's last commit. The client
+keeps the highest it has seen in `last_lsn`, which is 0 before any. After a
+write it is that write's commit or a later one.
+
+`query(..., min_lsn=n)` asks for an answer no older than commit `n`. A
+server that has not reached it runs nothing and answers with an `OwlError`
+whose `is_stale` is true (code `stale_replica`, status 503). The client
+does not ask again by itself: wait a little and ask again, or ask the
+writer.
+
+```python
+writer = Client("http://writer:7878", token)
+replica = Client("http://replica:7878", token)
+
+writer.insert("orders", [{"id": "o2", "customer": "c1", "total": 40.0}])
+try:
+    rows = replica.query("orders.count()", read_only=True, min_lsn=writer.last_lsn)
+except OwlError as error:
+    if not error.is_stale:
+        raise
+    rows = writer.query("orders.count()", read_only=True)
+```
 
 ## Named queries
 

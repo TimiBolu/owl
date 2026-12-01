@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ struct Inner {
     http: reqwest::Client,
     attempts: u32,
     retries: u32,
+    /// The highest commit number any answer has carried.
+    lsn: AtomicU64,
 }
 
 /// Sets up a [`Client`]. Made by [`Client::builder`].
@@ -60,6 +63,10 @@ impl Builder {
     /// sent again after a short pause, and the answer is that of the one
     /// time it ran. An answer from the server, whatever its status, is
     /// never sent for again.
+    ///
+    /// A query marked [`QueryOptions::read_only`] carries no key and is
+    /// sent once: the server does not keep reads, so sending one again
+    /// would only run it again.
     pub fn write_retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -87,7 +94,7 @@ impl Builder {
                 .build()
                 .expect("an HTTP client with these settings can always be made")
         });
-        Client { inner: Arc::new(Inner { base: self.base, token: self.token, http, attempts: self.attempts, retries: self.retries }) }
+        Client { inner: Arc::new(Inner { base: self.base, token: self.token, http, attempts: self.attempts, retries: self.retries, lsn: AtomicU64::new(0) }) }
     }
 }
 
@@ -97,6 +104,7 @@ pub struct QueryOptions {
     read_only: bool,
     max_ms: Option<u64>,
     max_rows: Option<u64>,
+    min_lsn: Option<u64>,
 }
 
 impl QueryOptions {
@@ -104,7 +112,9 @@ impl QueryOptions {
         Self::default()
     }
 
-    /// Refuse the statement if it would write.
+    /// Refuse the statement if it would write. Outside a transaction such
+    /// a query is sent once, with no `Idempotency-Key`: see
+    /// [`Builder::write_retries`].
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -119,6 +129,15 @@ impl QueryOptions {
     /// Stop the statement once it holds more rows than this at one time.
     pub fn max_rows(mut self, rows: u64) -> Self {
         self.max_rows = Some(rows);
+        self
+    }
+
+    /// Answer only from a server that has reached this commit, such as one
+    /// client's [`Client::last_lsn`] after its write. A server that has
+    /// not, a replica still behind, refuses with an error for which
+    /// [`Error::is_stale`] holds. The driver does not ask again by itself.
+    pub fn min_lsn(mut self, lsn: u64) -> Self {
+        self.min_lsn = Some(lsn);
         self
     }
 }
@@ -142,11 +161,15 @@ pub struct ScriptReport {
 #[derive(Deserialize)]
 struct Rows<T> {
     rows: Vec<T>,
+    #[serde(default)]
+    lsn: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Inserted {
     ids: Vec<String>,
+    #[serde(default)]
+    lsn: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +201,22 @@ impl Client {
         &self.inner.base
     }
 
+    /// The number of the database's last commit, as the latest answer to
+    /// this client or a clone of it gave it: the highest seen, and nought
+    /// before any. Answers to a query or insert outside a transaction and
+    /// to a commit carry it, so after a write it is at or past that
+    /// write's own commit. Give it to [`QueryOptions::min_lsn`] to read
+    /// the write back from another server.
+    pub fn last_lsn(&self) -> u64 {
+        self.inner.lsn.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_lsn(&self, lsn: Option<u64>) {
+        if let Some(lsn) = lsn {
+            self.inner.lsn.fetch_max(lsn, Ordering::SeqCst);
+        }
+    }
+
     /// Whether the server is up, and its version: `{status, version}`.
     pub async fn health(&self) -> Result<Value, Error> {
         self.call(Method::GET, "/v1/health", None).await
@@ -196,8 +235,8 @@ impl Client {
         self.run_query(None, text, params, QueryOptions::default()).await
     }
 
-    /// Run one OQL statement within limits: read only, for so long, or
-    /// holding so many rows.
+    /// Run one OQL statement within limits: read only, for so long,
+    /// holding so many rows, or from a server that has reached a commit.
     pub async fn query_with<T: DeserializeOwned>(
         &self,
         text: &str,
@@ -338,12 +377,17 @@ impl Client {
         if let Some(max_rows) = options.max_rows {
             body.insert("max_rows".into(), json!(max_rows));
         }
+        if let Some(min_lsn) = options.min_lsn {
+            body.insert("min_lsn".into(), json!(min_lsn));
+        }
         let body = Value::Object(body);
-        // The server refuses a key on a statement inside a transaction.
+        // The server refuses a key on a statement inside a transaction,
+        // and keeps no read: one marked read only is sent once.
         let answer: Rows<T> = match transaction {
-            Some(_) => self.call(Method::POST, "/v1/query", Some(body)).await?,
-            None => self.call_keyed("/v1/query", body).await.0?,
+            None if !options.read_only => self.call_keyed("/v1/query", body).await.0?,
+            _ => self.call(Method::POST, "/v1/query", Some(body)).await?,
         };
+        self.note_lsn(answer.lsn);
         Ok(answer.rows)
     }
 
@@ -362,6 +406,7 @@ impl Client {
             Some(_) => self.call(Method::POST, "/v1/insert", Some(body)).await?,
             None => self.call_keyed("/v1/insert", body).await.0?,
         };
+        self.note_lsn(answer.lsn);
         Ok(answer.ids)
     }
 

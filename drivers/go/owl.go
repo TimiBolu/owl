@@ -25,7 +25,13 @@
 // A statement or insert outside a transaction, and a commit, is sent with
 // a key that names it, and the server makes a write with a key once
 // however many times it arrives. So when such a request gets no answer the
-// client sends it again: see WithWriteRetries.
+// client sends it again: see WithWriteRetries. A query marked ReadOnly is
+// sent once, with no key.
+//
+// Every answer outside a transaction, and a commit's, carries the number
+// of the database's last commit. The client keeps the highest it has seen,
+// LastLSN, and MinLSN asks another server, a replica, to answer only once
+// it has reached that commit.
 package owl
 
 import (
@@ -39,6 +45,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,8 +68,8 @@ type Error struct {
 	Status int
 	// Code says what kind of failure it is: "conflict", "rejected",
 	// "parse_error", "invalid_request", "read_only", "over_budget",
-	// "no_such_transaction", "unauthorized", "not_found" or "internal"
-	// from the server, or Unreachable.
+	// "no_such_transaction", "stale_replica", "unauthorized", "not_found"
+	// or "internal" from the server, or Unreachable.
 	Code string
 	// Message is the server's account of it.
 	Message string
@@ -89,11 +96,20 @@ func IsConflict(err error) bool {
 	return errors.As(err, &failure) && failure.Code == "conflict"
 }
 
+// IsStale reports whether err is a server refusing a query sent with
+// MinLSN because it has not reached that commit yet. Nothing was run. The
+// client does not send it again by itself: ask again a little later, or
+// ask the server that took the write.
+func IsStale(err error) bool {
+	var failure *Error
+	return errors.As(err, &failure) && failure.Code == "stale_replica"
+}
+
 // IsUnreachable reports whether err is the server not answering: nothing
 // listening at the address, a connection dropped, a timeout. Whether the
 // request was applied is then not known. A statement or insert outside a
 // transaction, and a commit, has by then been sent again as
-// WithWriteRetries allows.
+// WithWriteRetries allows; a query marked ReadOnly has not.
 func IsUnreachable(err error) bool {
 	var failure *Error
 	return errors.As(err, &failure) && failure.Code == Unreachable
@@ -106,6 +122,8 @@ type Client struct {
 	http     *http.Client
 	attempts int
 	retries  int
+	// lsn is the highest commit number seen in an answer.
+	lsn atomic.Uint64
 }
 
 // Option adjusts a Client.
@@ -137,8 +155,11 @@ func WithTransactionAttempts(attempts int) Option {
 // that ran into the HTTP client's timeout. The default is 2, after pauses
 // of about 50 and 200 milliseconds, and 0 turns it off.
 //
-// It covers a statement or insert outside a transaction, and a commit.
-// Each is sent with an Idempotency-Key header that is new for the call and
+// It covers a statement or insert outside a transaction, and a commit. A
+// query marked ReadOnly is left out: it is sent once, with no key, since
+// the server does not keep the answer to a read and sending one again
+// would only run it again. A query not so marked may write for all the
+// client can tell, so it is covered. Each request covered is sent with an Idempotency-Key header that is new for the call and
 // the same on every try, and the server makes a write with a key once and
 // gives the first answer again, so a write whose answer was lost is not
 // made twice. An answer from the server, whatever its status, is never
@@ -184,7 +205,9 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 // QueryOption limits what one query may do.
 type QueryOption func(map[string]any)
 
-// ReadOnly has the server refuse the statement if it would write.
+// ReadOnly has the server refuse the statement if it would write. Outside
+// a transaction such a query is sent once and never again: see
+// WithWriteRetries.
 func ReadOnly() QueryOption {
 	return func(fields map[string]any) { fields["read_only"] = true }
 }
@@ -198,6 +221,30 @@ func MaxMs(milliseconds int) QueryOption {
 // MaxRows stops the statement if it handles more than this many rows.
 func MaxRows(rows int) QueryOption {
 	return func(fields map[string]any) { fields["max_rows"] = rows }
+}
+
+// MinLSN has the server answer only if it has reached commit number lsn,
+// and refuse otherwise with an error for which IsStale holds. Give it the
+// LastLSN of the client that wrote, to read from a replica an answer that
+// holds the write.
+func MinLSN(lsn uint64) QueryOption {
+	return func(fields map[string]any) { fields["min_lsn"] = lsn }
+}
+
+// LastLSN is the highest commit number the client has seen in an answer:
+// that of the database's last commit when a statement or insert outside a
+// transaction, or a commit, was answered. A write's own commit is that one
+// or an earlier one. It is 0 before any such answer.
+func (c *Client) LastLSN() uint64 { return c.lsn.Load() }
+
+// saw keeps lsn if it is the highest seen.
+func (c *Client) saw(lsn uint64) {
+	for {
+		highest := c.lsn.Load()
+		if lsn <= highest || c.lsn.CompareAndSwap(highest, lsn) {
+			return
+		}
+	}
 }
 
 // Query runs one OQL statement and returns its rows.
@@ -359,7 +406,11 @@ func (t *Tx) Commit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	t.resent, err = t.client.send(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, nil, key)
+	var answer struct {
+		LSN uint64 `json:"lsn"`
+	}
+	t.resent, err = t.client.send(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, &answer, key)
+	t.client.saw(answer.LSN)
 	return err
 }
 
@@ -425,16 +476,14 @@ func (c *Client) request(transaction uint64, fields map[string]any) map[string]a
 }
 
 func (c *Client) queryRaw(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption) ([]json.RawMessage, error) {
-	var answer struct {
-		Rows []json.RawMessage `json:"rows"`
-	}
-	if err := c.runQuery(ctx, transaction, query, params, options, &answer); err != nil {
+	var rows []json.RawMessage
+	if err := c.runQuery(ctx, transaction, query, params, options, &rows); err != nil {
 		return nil, err
 	}
-	if answer.Rows == nil {
-		answer.Rows = []json.RawMessage{}
+	if rows == nil {
+		rows = []json.RawMessage{}
 	}
-	return answer.Rows, nil
+	return rows, nil
 }
 
 func (c *Client) query(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption) ([]Row, error) {
@@ -456,19 +505,19 @@ func (c *Client) query(ctx context.Context, transaction uint64, query string, pa
 }
 
 func (c *Client) queryInto(ctx context.Context, transaction uint64, dest any, query string, params Params, options []QueryOption) error {
-	var answer struct {
-		Rows json.RawMessage `json:"rows"`
-	}
-	if err := c.runQuery(ctx, transaction, query, params, options, &answer); err != nil {
+	var rows json.RawMessage
+	if err := c.runQuery(ctx, transaction, query, params, options, &rows); err != nil {
 		return err
 	}
-	if err := json.Unmarshal(answer.Rows, dest); err != nil {
+	if err := json.Unmarshal(rows, dest); err != nil {
 		return fmt.Errorf("owl: decode rows: %w", err)
 	}
 	return nil
 }
 
-func (c *Client) runQuery(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption, answer any) error {
+// runQuery sends a statement and decodes the answer's rows into rows, a
+// pointer.
+func (c *Client) runQuery(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption, rows any) error {
 	fields := map[string]any{"query": query}
 	if len(params) > 0 {
 		fields["params"] = params
@@ -476,15 +525,31 @@ func (c *Client) runQuery(ctx context.Context, transaction uint64, query string,
 	for _, option := range options {
 		option(fields)
 	}
-	return c.write(ctx, "/v1/query", transaction, fields, answer)
+	answer := struct {
+		Rows any    `json:"rows"`
+		LSN  uint64 `json:"lsn"`
+	}{Rows: rows}
+	var err error
+	if fields["read_only"] == true && transaction == 0 {
+		// A read: the server keeps no answer to give again, so it is
+		// sent once and without a key.
+		err = c.call(ctx, http.MethodPost, "/v1/query", fields, &answer)
+	} else {
+		err = c.write(ctx, "/v1/query", transaction, fields, &answer)
+	}
+	c.saw(answer.LSN)
+	return err
 }
 
 func (c *Client) insert(ctx context.Context, transaction uint64, collection string, documents any) ([]string, error) {
 	var answer struct {
 		IDs []string `json:"ids"`
+		LSN uint64   `json:"lsn"`
 	}
 	fields := map[string]any{"collection": collection, "documents": documents}
-	if err := c.write(ctx, "/v1/insert", transaction, fields, &answer); err != nil {
+	err := c.write(ctx, "/v1/insert", transaction, fields, &answer)
+	c.saw(answer.LSN)
+	if err != nil {
 		return nil, err
 	}
 	return answer.IDs, nil
@@ -492,7 +557,8 @@ func (c *Client) insert(ctx context.Context, transaction uint64, collection stri
 
 // write sends a statement or an insert. Outside a transaction it goes with
 // a key, so that it can be sent again if it gets no answer. Inside one it
-// goes without: the server takes the key with the commit.
+// goes without: the server takes the key with the commit. A query marked
+// read-only does not come here.
 func (c *Client) write(ctx context.Context, path string, transaction uint64, fields map[string]any, answer any) error {
 	if transaction != 0 {
 		return c.call(ctx, http.MethodPost, path, c.request(transaction, fields), answer)

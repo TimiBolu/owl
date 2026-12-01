@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -74,6 +75,8 @@ class Client:
         if token:
             self._headers["Authorization"] = "Bearer " + token
         self._pool = Pool(parts.scheme, parts.hostname, parts.port, timeout, max_idle_connections)
+        self._last_lsn = 0
+        self._lsn_lock = threading.Lock()
 
     def __enter__(self) -> Client:
         return self
@@ -85,6 +88,17 @@ class Client:
         """Close the idle connections. The client can still be used after:
         it opens new ones."""
         self._pool.close()
+
+    @property
+    def last_lsn(self) -> int:
+        """The highest commit number this client has seen in an answer, 0
+        before any. The server gives the number of the database's last
+        commit with every answer to a statement or insert outside a
+        transaction and to a commit, so after a write it is that write's
+        commit or a later one. Give it as `min_lsn` to a query on another
+        server to read what this client wrote."""
+        with self._lsn_lock:
+            return self._last_lsn
 
     # ------------------------------------------------------------ requests
 
@@ -100,16 +114,22 @@ class Client:
         read_only: bool = False,
         max_ms: int | None = None,
         max_rows: int | None = None,
+        min_lsn: int | None = None,
     ) -> list[Row]:
         """Run one OQL statement and return its rows.
 
         `read_only` refuses a statement that would write. `max_ms` and
-        `max_rows` stop one that takes longer or reads more.
+        `max_rows` stop one that takes longer or reads more. `min_lsn`
+        asks for an answer no older than that commit: a server that has not
+        reached it answers with an error that has `is_stale`, and the
+        client does not ask again by itself.
 
         If no answer comes back, the statement is sent again, up to
         `write_retries` more times. The server carries it out once however
-        many times it arrives."""
-        return self._query(None, text, params, read_only, max_ms, max_rows)
+        many times it arrives. A statement marked `read_only` is sent once:
+        the server does not keep the answers to reads, so sending one again
+        would only run it again."""
+        return self._query(None, text, params, read_only, max_ms, max_rows, min_lsn)
 
     def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
         """Add documents to a collection in one commit: all of them or, if
@@ -192,6 +212,7 @@ class Client:
         read_only: bool,
         max_ms: int | None,
         max_rows: int | None,
+        min_lsn: int | None = None,
     ) -> list[Row]:
         body: dict[str, Any] = {"query": text}
         if params:
@@ -204,7 +225,12 @@ class Client:
             body["max_ms"] = max_ms
         if max_rows is not None:
             body["max_rows"] = max_rows
-        return self._call("POST", "/v1/query", body, keyed=transaction is None)["rows"]
+        if min_lsn is not None:
+            body["min_lsn"] = min_lsn
+        # A read is not kept by the server, so a key would not stop it
+        # running again. Without read_only the statement may be a write.
+        keyed = transaction is None and not read_only
+        return self._call("POST", "/v1/query", body, keyed=keyed)["rows"]
 
     def _insert(self, transaction: int | None, collection: str, documents: Sequence[Document]) -> list[str]:
         body: dict[str, Any] = {"collection": collection, "documents": list(documents)}
@@ -219,7 +245,10 @@ class Client:
         A `keyed` request carries a new idempotency key, which makes it
         safe to send again: the server carries out a write once for a key
         and gives the same answer each time. The server refuses a key on a
-        statement inside a transaction and on a script."""
+        statement inside a transaction and on a script.
+
+        The commit number in an answer, when there is one, is remembered
+        for `last_lsn`."""
         headers = dict(self._headers)
         retries = 0
         if keyed:
@@ -238,9 +267,15 @@ class Client:
         try:
             # A dict keeps the order of the text, so a row's fields stay in
             # the order the server wrote them.
-            return json.loads(content) if content else None
+            answer = json.loads(content) if content else None
         except ValueError as error:
             raise OwlError(status, "internal", f"the server's answer is not JSON: {error}") from None
+        lsn = answer.get("lsn") if isinstance(answer, dict) else None
+        if isinstance(lsn, int):
+            with self._lsn_lock:
+                if lsn > self._last_lsn:
+                    self._last_lsn = lsn
+        return answer
 
     def _exchange(
         self, method: str, path: str, payload: bytes | None, headers: dict[str, str], retries: int = 0,
@@ -302,9 +337,11 @@ class Transaction:
         read_only: bool = False,
         max_ms: int | None = None,
         max_rows: int | None = None,
+        min_lsn: int | None = None,
     ) -> list[Row]:
-        """Run one statement inside the transaction."""
-        return self._client._query(self.id, text, params, read_only, max_ms, max_rows)
+        """Run one statement inside the transaction. The options are those
+        of the client's `query`."""
+        return self._client._query(self.id, text, params, read_only, max_ms, max_rows, min_lsn)
 
     def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
         """Add documents inside the transaction."""
