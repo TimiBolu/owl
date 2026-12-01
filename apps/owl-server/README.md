@@ -88,8 +88,32 @@ It reads schemas, index definitions and counts, and no rows.
 **The check.** `POST /v1/check` says whether a statement would be
 accepted, and runs nothing: nothing is read and nothing is written, so it
 costs the same on any amount of data. A statement that passes comes back
-with whether it would write and which `$name` parameters it needs. One
-that does not comes back with a problem:
+with whether it would write and which `$name` parameters it needs:
+
+```json
+{ "ok": true, "collection": "people", "writes": false, "one": false,
+  "parameters": ["least"],
+  "takes": [{ "name": "least", "type": "Integer" }],
+  "gives": [{ "name": "id", "type": "String" }, { "name": "boss", "type": "Optional(String)" },
+            { "name": "team", "type": "Integer" }] }
+```
+
+- **`takes`** is each parameter with the type the statement uses it as:
+  that of the field it is stored in or compared with. One compared with
+  `null`, or the first choice of a `coalesce`, is `Optional`.
+- **`gives`** is the fields of each row, in order: what its `select`
+  names, or the whole row of its collection. It is `null` where the rows
+  cannot be told from the statement, as after a grouping or a walk.
+- **`one`** is whether it gives one row at most: it ends in `first()` or
+  `count()`, inserts or upserts one row, or asks for a row by its `id`.
+- A type is written as a schema writes it. One that cannot be told is
+  `Any`: the result of a function, or of a division. What is said is
+  read off the names and the schema and is never a guess.
+
+This is what a driver's generator reads to write a typed function for a
+query; see `owlgen` in [`drivers/go`](../../drivers/go).
+
+One that does not pass comes back with a problem:
 
 ```json
 { "ok": false, "problem": {

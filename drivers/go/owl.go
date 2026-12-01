@@ -291,6 +291,14 @@ type Checked struct {
 	Collection string   `json:"collection"`
 	Writes     bool     `json:"writes"`
 	Parameters []string `json:"parameters"`
+	// Takes is each parameter with the type the statement uses it as, and
+	// Gives the fields of each row it gives, in order. Gives is nil where
+	// the server cannot tell them, as for a grouping. One is whether it
+	// gives one row at most. A type is written as a schema writes it, and
+	// is "Any" where it is not known.
+	Takes []Typed `json:"takes"`
+	Gives []Typed `json:"gives"`
+	One   bool    `json:"one"`
 	// Problem is why a statement was not accepted, as the server sent it.
 	Problem json.RawMessage `json:"problem"`
 	// Raw is the whole answer as the server sent it.
@@ -525,12 +533,14 @@ func (c *Client) runQuery(ctx context.Context, transaction uint64, query string,
 	for _, option := range options {
 		option(fields)
 	}
+	reads := fields[readsMark] == true
+	delete(fields, readsMark)
 	answer := struct {
 		Rows any    `json:"rows"`
 		LSN  uint64 `json:"lsn"`
 	}{Rows: rows}
 	var err error
-	if fields["read_only"] == true && transaction == 0 {
+	if (reads || fields["read_only"] == true) && transaction == 0 {
 		// A read: the server keeps no answer to give again, so it is
 		// sent once and without a key.
 		err = c.call(ctx, http.MethodPost, "/v1/query", fields, &answer)

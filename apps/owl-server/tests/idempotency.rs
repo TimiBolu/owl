@@ -319,3 +319,23 @@ async fn many_old_answers_are_forgotten_and_the_new_ones_kept() {
     assert_eq!(store.scan_documents("_owl_requests").unwrap().len(), 100);
     assert_eq!(service.janitor.forget_old_requests(), 0);
 }
+
+#[tokio::test]
+async fn a_keyed_write_refused_at_its_commit_says_why_as_data() {
+    let service = Service::start().await;
+    let source = "schema people { id: String, email: String unique }\n people.insert [ { id: \"a\", email: \"a@x.org\" } ]";
+    assert_eq!(service.post("/v1/script", json!({ "source": source }), None).await.0, StatusCode::OK);
+    let again = r#"people.insert { id: "b", email: "a@x.org" }"#;
+    for key in [None, Some("k")] {
+        let (status, _, answer) = service.query(again, key).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"]["problem"]["code"], "not_unique", "with key {key:?}: {answer}");
+    }
+    // And in a transaction of the client's own, at its commit.
+    let (_, _, begun) = service.post("/v1/transactions", json!({}), None).await;
+    let id = begun["transaction"].as_u64().unwrap();
+    service.post("/v1/query", json!({ "query": again, "transaction": id }), None).await;
+    let (status, _, answer) = service.post(&format!("/v1/transactions/{id}/commit"), json!({}), Some("c")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["problem"]["code"], "not_unique", "{answer}");
+}

@@ -85,6 +85,79 @@ A query runs from its `-- name:` line to the next one. Other lines that
 start with `--` are comments and are left out. `owl.ParseQueries` reads the
 same from a string.
 
+## Queries as functions
+
+`owlgen` reads that file and writes a Go function for every query in it,
+with what the query takes and what it gives as Go types:
+
+```bash
+go run github.com/TimiBolu/owl/drivers/go/cmd/owlgen -queries queries.oql -out shopdb/queries.go
+```
+
+It asks an Owl server that holds the schema (`-url` and `-token`, or
+`OWL_URL` and `OWL_TOKEN`) what each query takes and gives. For the file
+above it writes:
+
+```go
+type OpenOrdersParams struct {
+	Who string
+}
+
+type OpenOrdersRow struct {
+	ID       string    `json:"id"`
+	Customer string    `json:"customer"`
+	Items    []struct {
+		Sku string `json:"sku"`
+		Qty int64  `json:"qty"`
+	} `json:"items"`
+	Note   *string   `json:"note"`
+	Placed time.Time `json:"placed"`
+	Stock  int64     `json:"stock"`
+	Total  float64   `json:"total"`
+}
+
+// Orders of one customer, largest first.
+func OpenOrders(ctx context.Context, db owl.Querier, p OpenOrdersParams) ([]OpenOrdersRow, error)
+
+func OrderCount(ctx context.Context, db owl.Querier) (OrderCountRow, error)
+```
+
+```go
+orders, err := shopdb.OpenOrders(ctx, db, shopdb.OpenOrdersParams{Who: "c1"})
+for _, order := range orders {
+	fmt.Println(order.ID, order.Total, order.Placed.Year())
+}
+```
+
+- **The queries stay in OQL**, in the one file every language reads.
+  Nothing here builds a query, and there are no models: the schema is the
+  database's.
+- **A mistake is found when the code is made.** A query the schema does
+  not accept stops `owlgen`, with the server's words: `open_orders:
+  'orders' has no field or relationship 'totl'. Did you mean 'total'?`. A
+  parameter left out or misspelt in Go does not compile.
+- **`db` is the client or a transaction.** Each function takes an
+  `owl.Querier`, which a `*owl.Client` and a `*owl.Tx` both are.
+- **One row or many.** A query that gives one row at most (it ends in
+  `first()` or `count()`, inserts or upserts one row, or asks by `id`)
+  returns the row, and `owl.ErrNoRow` when there is none.
+- **A query that reads is sent as one.** The server says which queries
+  write. The others carry no idempotency key and are sent once.
+- **Types.** `String` is `string`, `Integer` `int64`, `Float` `float64`,
+  `Boolean` `bool`, `DateTime` `time.Time`, a reference the `string` id it
+  points at, `List(T)` a slice, `Optional(T)` a pointer, a vector
+  `[]float32`. A type the server cannot tell is `json.RawMessage` in a row
+  and `any` in a parameter, and a query whose rows it cannot tell returns
+  them as `[]json.RawMessage`.
+
+The file also has `Verify(ctx, db)`. Call it when the program starts: it
+asks the server about every query again and says which ones the schema no
+longer accepts, or now takes or gives something else. Then the schema has
+moved on and the file is to be made again.
+
+`owl.Many[T]` and `owl.One[T]` are what the functions are written with,
+and do the same for a statement you hold yourself.
+
 ## Checking, the catalogue, backups and health
 
 ```go
@@ -207,6 +280,18 @@ Every failure is an `*owl.Error`:
 var failure *owl.Error
 if errors.As(err, &failure) { ... }
 ```
+
+A refused write says what kind of refusal it is, so nothing has to read
+the message:
+
+| | The write was refused because |
+| --- | --- |
+| `owl.IsNotUnique(err)` | a value that must be unique is already there |
+| `owl.IsMissingReference(err)` | it refers to a row that is not there |
+| `owl.IsStillReferenced(err)` | it would delete a row others refer to |
+| `owl.IsCheckFailed(err)` | a schema's `check` does not hold |
+
+`owl.ProblemCode(err)` gives the code itself, for the ones not listed.
 
 `owl.IsConflict(err)` is a commit that lost to another one. Nothing was
 applied; `Transaction` has already tried again the configured number of

@@ -16,10 +16,11 @@
 
 use crate::error::OQLError;
 use crate::executor::QueryExecutor;
+use crate::parser::{ComparisonOperator, Condition, Expression, Literal, OQLQuery, Operation};
 use crate::schema::{FieldType, Schema};
 use crate::storage::DocumentStore;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Why a statement was not accepted, or did not finish.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -160,6 +161,402 @@ pub struct Checked {
     pub writes: bool,
     /// The `$name` parameters it needs values for.
     pub parameters: Vec<String>,
+    /// The same parameters, each with the type the statement uses it as:
+    /// the type of the field it is stored in or compared with, as a
+    /// schema would write it. `Any` where the statement does not say.
+    pub takes: Vec<Typed>,
+    /// The fields of each row the statement gives, in order, where they
+    /// can be told from the statement and the schema: what its `select`
+    /// names, or the whole row of its collection. `None` where they
+    /// cannot, as for a count or a grouping. A field whose type cannot be
+    /// told is `Any`.
+    pub gives: Option<Vec<Typed>>,
+    /// Whether the statement gives one row at most: it ends in `first()`,
+    /// inserts or upserts one row, or asks for a row by its `id`.
+    pub one: bool,
+}
+
+/// A name and its type, written as a schema declares one: `String`,
+/// `Optional(Ref(people))`, `List(String)`. `Any` is a type not known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Typed {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub declared: String,
+}
+
+const ANY: &str = "Any";
+
+/// Not a type: the mark that a parameter was compared with null.
+const MAY_BE_NULL: &str = "?";
+
+fn typed(name: &str, declared: impl Into<String>) -> Typed {
+    Typed {
+        name: name.to_string(),
+        declared: declared.into(),
+    }
+}
+
+/// `Optional(T)` as `T`, and anything else as it is.
+fn required(declared: &str) -> &str {
+    declared
+        .strip_prefix("Optional(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(declared)
+}
+
+fn optional(declared: String) -> String {
+    match declared.starts_with("Optional(") || declared == ANY {
+        true => declared,
+        false => format!("Optional({declared})"),
+    }
+}
+
+/// What a statement takes and gives, read off its tree and the schema.
+///
+/// This is not the engine's own typing of a statement, which it does not
+/// have: it is what can be said for certain from the names. Whatever it
+/// cannot say for certain it calls `Any`, or leaves out, and it is never
+/// wrong about what it does say.
+struct Shapes<'a> {
+    known: &'a Catalogue,
+}
+
+impl Shapes<'_> {
+    /// The type at the end of a path of names from a row of `collection`,
+    /// following references from one collection to the next.
+    fn path(&self, collection: Option<&str>, path: &[String]) -> String {
+        let Some(mut collection) = collection.and_then(|name| self.known.collection(name)) else {
+            return ANY.to_string();
+        };
+        let mut may_be_absent = false;
+        for (index, name) in path.iter().enumerate() {
+            let Some(field) = collection.fields.iter().find(|field| &field.name == name) else {
+                return ANY.to_string();
+            };
+            if index + 1 == path.len() {
+                return match may_be_absent {
+                    true => optional(field.declared.clone()),
+                    false => field.declared.clone(),
+                };
+            }
+            // Only a single reference is followed: a list of them, or an
+            // object, leads to something this does not type.
+            let inner = required(&field.declared);
+            may_be_absent |= inner != field.declared;
+            let next = inner
+                .starts_with("Ref(")
+                .then(|| field.refers_to.as_deref())
+                .flatten()
+                .and_then(|target| self.known.collection(target));
+            match next {
+                Some(next) => collection = next,
+                None => return ANY.to_string(),
+            }
+        }
+        ANY.to_string()
+    }
+
+    /// The names an expression is a path of, when it is one.
+    fn names(expression: &Expression) -> Option<Vec<String>> {
+        match expression {
+            Expression::FieldAccess(access) => Some(access.path.clone()),
+            Expression::Identifier(name) if !name.starts_with('$') => Some(vec![name.clone()]),
+            Expression::ChainedAccess { base, field } => {
+                let mut names = Self::names(base)?;
+                names.push(field.clone());
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+
+    fn expression(&self, collection: Option<&str>, expression: &Expression) -> String {
+        if let Some(names) = Self::names(expression) {
+            return self.path(collection, &names);
+        }
+        let of = |operations: &[Operation]| match operations.last() {
+            Some(Operation::Count) => "Integer",
+            Some(Operation::Exists) => "Boolean",
+            _ => ANY,
+        };
+        match expression {
+            Expression::Literal(Literal::String(_)) => "String".to_string(),
+            Expression::Literal(Literal::Integer(_)) => "Integer".to_string(),
+            Expression::Literal(Literal::Float(_)) => "Float".to_string(),
+            Expression::Literal(Literal::Boolean(_)) => "Boolean".to_string(),
+            Expression::Literal(Literal::Timestamp(_)) => "DateTime".to_string(),
+            Expression::CollectionExpression { operations, .. } => of(operations).to_string(),
+            Expression::QueryExpression { query } => of(&query.operations).to_string(),
+            Expression::ConditionExpr(_)
+            | Expression::LogicalAnd(..)
+            | Expression::LogicalOr(..)
+            | Expression::LogicalNot(_) => "Boolean".to_string(),
+            // Whole numbers added, taken away or multiplied are a whole
+            // number. Division, and anything with a fraction in it, is
+            // left unsaid.
+            Expression::BinaryOp { left, operator, right }
+                if !matches!(operator, crate::parser::BinaryOperator::Divide)
+                    && self.expression(collection, left) == "Integer"
+                    && self.expression(collection, right) == "Integer" =>
+            {
+                "Integer".to_string()
+            }
+            Expression::IfThenElse {
+                then_expr, else_expr, ..
+            } => {
+                let then = self.expression(collection, then_expr);
+                match then == self.expression(collection, else_expr) {
+                    true => then,
+                    false => ANY.to_string(),
+                }
+            }
+            _ => ANY.to_string(),
+        }
+    }
+
+    /// The whole row of a collection: its declared fields, `id` first.
+    fn row(&self, collection: Option<&str>) -> Option<Vec<Typed>> {
+        let collection = self.known.collection(collection?)?;
+        Some(
+            collection
+                .fields
+                .iter()
+                .map(|field| typed(&field.name, field.declared.clone()))
+                .collect(),
+        )
+    }
+
+    /// The collection a path of names from a row of `collection` leads
+    /// to: through references, or back along a relationship.
+    fn leads_to(&self, collection: Option<&str>, path: &[String]) -> Option<String> {
+        let mut at = self.known.collection(collection?)?;
+        for name in path {
+            let next = match at.fields.iter().find(|field| &field.name == name) {
+                Some(field) => field.refers_to.clone()?,
+                None => at.relationships.iter().find(|back| &back.name == name)?.from.clone(),
+            };
+            at = self.known.collection(&next)?;
+        }
+        Some(at.name.clone())
+    }
+
+    /// The rows a statement gives, and whether there is one at most.
+    fn gives(&self, query: &OQLQuery) -> (Option<Vec<Typed>>, bool) {
+        let mut collection = Some(query.collection.clone());
+        let mut gives = self.row(collection.as_deref());
+        let mut one = false;
+        for operation in &query.operations {
+            match operation {
+                Operation::Where(block) => one |= by_id(&block.condition),
+                Operation::Sort(_)
+                | Operation::Limit(_)
+                | Operation::Offset(_)
+                | Operation::LimitExpr(_)
+                | Operation::OffsetExpr(_)
+                | Operation::Distinct
+                | Operation::Having(_)
+                | Operation::PartitionBy(_) => {}
+                Operation::First => one = true,
+                Operation::Insert(_) | Operation::Upsert(_) => one = true,
+                Operation::InsertMany(_) | Operation::Update(_) | Operation::Delete => {}
+                Operation::Select(block) => {
+                    let mut fields: Option<Vec<Typed>> = Some(Vec::new());
+                    for field in &block.fields {
+                        let names = Self::names(&field.expression);
+                        // `*` is every field of the row; a field named
+                        // again after it takes the place of that one.
+                        let all = field.alias.is_none() && names.as_deref().is_some_and(|names| names == ["*"]);
+                        let made = match all {
+                            true => self.row(collection.as_deref()),
+                            false => field
+                                .alias
+                                .clone()
+                                .or_else(|| names.and_then(|mut names| names.pop()))
+                                .map(|name| {
+                                    vec![typed(&name, self.expression(collection.as_deref(), &field.expression))]
+                                }),
+                        };
+                        let (Some(fields), Some(made)) = (fields.as_mut(), made) else {
+                            fields = None;
+                            break;
+                        };
+                        for one in made {
+                            match fields.iter_mut().find(|field| field.name == one.name) {
+                                Some(field) => *field = one,
+                                None => fields.push(one),
+                            }
+                        }
+                    }
+                    gives = fields;
+                    // What follows reads the rows the select made, whose
+                    // names are not a collection's.
+                    collection = None;
+                }
+                Operation::Step(access) => {
+                    collection = self.leads_to(collection.as_deref(), &access.path);
+                    gives = self.row(collection.as_deref());
+                    one = false;
+                }
+                // A count is one row with the one field.
+                Operation::Count => {
+                    gives = Some(vec![typed("count", "Integer")]);
+                    one = true;
+                    collection = None;
+                }
+                // A grouping, a walk, rows from a function: rows this
+                // does not describe.
+                _ => return (None, false),
+            }
+        }
+        (gives, one)
+    }
+
+    /// The type each parameter is used as. One used as two is `Any`.
+    fn takes(&self, query: &OQLQuery, names: &[String]) -> Vec<Typed> {
+        let mut found: HashMap<String, String> = HashMap::new();
+        let mut nullable: Vec<String> = Vec::new();
+        let mut note = |parameter: &Expression, declared: String| {
+            let Expression::Identifier(name) = parameter else { return };
+            let Some(name) = name.strip_prefix('$') else { return };
+            if declared == MAY_BE_NULL {
+                nullable.push(name.to_string());
+                return;
+            }
+            found
+                .entry(name.to_string())
+                .and_modify(|was| {
+                    if *was != declared {
+                        *was = ANY.to_string();
+                    }
+                })
+                .or_insert(declared);
+        };
+        let mut collection = Some(query.collection.clone());
+        for operation in &query.operations {
+            let at = collection.as_deref();
+            match operation {
+                Operation::Where(block) => self.compared(at, &block.condition, &mut note),
+                Operation::Insert(block) => {
+                    for field in &block.fields {
+                        self.stored(at, &field.name, &field.value, &mut note);
+                    }
+                }
+                Operation::InsertMany(blocks) => {
+                    for field in blocks.iter().flat_map(|block| &block.fields) {
+                        self.stored(at, &field.name, &field.value, &mut note);
+                    }
+                }
+                Operation::Upsert(block) => {
+                    for field in &block.fields {
+                        self.stored(at, &field.name, &field.value, &mut note);
+                    }
+                }
+                Operation::Update(block) => {
+                    for field in &block.fields {
+                        self.stored(at, &field.name, &field.value, &mut note);
+                    }
+                }
+                Operation::LimitExpr(count) | Operation::OffsetExpr(count) | Operation::Last(count) => {
+                    note(count, "Integer".to_string());
+                }
+                Operation::Step(access) => collection = self.leads_to(at, &access.path),
+                Operation::Select(_) => collection = None,
+                _ => {}
+            }
+        }
+        names
+            .iter()
+            .map(|name| {
+                let declared = found.get(name).cloned().unwrap_or_else(|| ANY.to_string());
+                match nullable.contains(name) {
+                    true => typed(name, optional(declared)),
+                    false => typed(name, declared),
+                }
+            })
+            .collect()
+    }
+
+    /// Note the type of a parameter stored in a field: the field's own,
+    /// or, where the parameter is the first choice of a `coalesce`, that
+    /// type or nothing, since the next choice is there for when it is null.
+    fn stored(
+        &self,
+        collection: Option<&str>,
+        field: &str,
+        value: &Expression,
+        note: &mut impl FnMut(&Expression, String),
+    ) {
+        let declared = self.path(collection, &[field.to_string()]);
+        if declared == ANY {
+            return;
+        }
+        match value {
+            Expression::FunctionCall { name, args } if name == "coalesce" => {
+                for choice in args {
+                    note(choice, optional(declared.clone()));
+                }
+            }
+            _ => note(value, declared),
+        }
+    }
+
+    /// Note the type of every parameter a condition compares with a field.
+    fn compared(&self, collection: Option<&str>, condition: &Condition, note: &mut impl FnMut(&Expression, String)) {
+        match condition {
+            Condition::And(left, right) | Condition::Or(left, right) => {
+                self.compared(collection, left, note);
+                self.compared(collection, right, note);
+            }
+            Condition::Not(inner) => self.compared(collection, inner, note),
+            Condition::Comparison { left, operator, right } => {
+                for (parameter, other, on_the_right) in [(right, left, true), (left, right, false)] {
+                    if !matches!(parameter, Expression::Identifier(name) if name.starts_with('$')) {
+                        continue;
+                    }
+                    // Compared with null, it may be null: that is how a
+                    // statement makes a filter one that can be left out.
+                    if matches!(other, Expression::Literal(Literal::Null)) {
+                        note(parameter, MAY_BE_NULL.to_string());
+                        continue;
+                    }
+                    let field = self.expression(collection, other);
+                    let field = required(&field);
+                    let element = field.strip_prefix("List(").and_then(|rest| rest.strip_suffix(')'));
+                    // Compared with something of no known type, such
+                    // as `null`, it is told nothing about itself.
+                    if field == ANY {
+                        continue;
+                    }
+                    let declared = match operator {
+                        ComparisonOperator::StartsWith | ComparisonOperator::EndsWith => "String".to_string(),
+                        // A list contains one of its elements; text contains text.
+                        ComparisonOperator::Contains => element.unwrap_or("String").to_string(),
+                        ComparisonOperator::In if on_the_right => format!("List({field})"),
+                        ComparisonOperator::In => element.unwrap_or(ANY).to_string(),
+                        _ => field.to_string(),
+                    };
+                    note(parameter, declared);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a condition holds a row to one `id`: `.id == ..`, alone or
+/// with more conditions that must also hold.
+fn by_id(condition: &Condition) -> bool {
+    match condition {
+        Condition::And(left, right) => by_id(left) || by_id(right),
+        Condition::Comparison {
+            left,
+            operator: ComparisonOperator::Equal,
+            right,
+        } => [left, right]
+            .iter()
+            .any(|side| Shapes::names(side).is_some_and(|names| names == ["id"])),
+        _ => false,
+    }
 }
 
 /// Check one statement without running it.
@@ -178,10 +575,17 @@ pub fn check<S: DocumentStore>(executor: &QueryExecutor<S>, text: &str) -> Resul
         let known = catalogue(executor).unwrap_or_default();
         Problem::of_error(&error, &known)
     })?;
+    let parameters: Vec<String> = crate::parser::query_parameters(&query).into_iter().collect();
+    let known = catalogue(executor).unwrap_or_default();
+    let shapes = Shapes { known: &known };
+    let (gives, one) = shapes.gives(&query);
     Ok(Checked {
         collection: query.collection.clone(),
         writes: QueryExecutor::<S>::writes(&query),
-        parameters: crate::parser::query_parameters(&query).into_iter().collect(),
+        takes: shapes.takes(&query, &parameters),
+        parameters,
+        gives,
+        one,
     })
 }
 
