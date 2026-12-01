@@ -110,10 +110,25 @@ impl Db {
                         (name.clone(), value.to_clean_json())
                     })
                     .collect::<serde_json::Map<_, _>>();
-                serde_json::Value::Object(fields).to_string()
+                by_name(serde_json::Value::Object(fields)).to_string()
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// A value with every object's fields put in order of name. A row keeps the
+/// order its fields were asked for in; the rows written here are compared
+/// by name.
+fn by_name(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.into_iter().map(|(name, value)| (name, by_name(value))).collect();
+            fields.sort_by(|(one, _), (other, _)| one.cmp(other));
+            serde_json::Value::Object(fields.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.into_iter().map(by_name).collect()),
+        other => other,
     }
 }
 

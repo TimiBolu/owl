@@ -13,6 +13,10 @@
 // Values belong in parameters. A parameter is never read as OQL, whatever
 // it contains.
 //
+// Rows come back from Query as maps, which is convenient and loses the
+// order of a row's fields. QueryRaw gives each row as the JSON the server
+// wrote, with its fields in the order the statement asked for them.
+//
 // A statement run on the client is its own commit and is atomic by itself:
 // `update { stock: .stock - 1 }` from two callers takes two off. To make
 // several statements one step, use Transaction, which runs a function and
@@ -38,21 +42,36 @@ type Params map[string]any
 // reference the id of the document it points at.
 type Row map[string]any
 
-// Error is a failure reported by the server.
+// Unreachable is the Code of an Error for a server that did not answer.
+const Unreachable = "owl_unreachable"
+
+// Error is a failure reported by the server, or the server not answering
+// at all.
 type Error struct {
-	// Status is the HTTP status of the response.
+	// Status is the HTTP status of the response. It is 0 when the server
+	// could not be reached.
 	Status int
 	// Code says what kind of failure it is: "conflict", "rejected",
-	// "parse_error", "invalid_request", "no_such_transaction",
-	// "unauthorized", "not_found" or "internal".
+	// "parse_error", "invalid_request", "read_only", "over_budget",
+	// "no_such_transaction", "unauthorized", "not_found" or "internal"
+	// from the server, or Unreachable.
 	Code string
 	// Message is the server's account of it.
 	Message string
+	// Problem is the server's "problem" for a statement it refused: the
+	// same failure as data, with where it is and which names do exist. It
+	// is the JSON as the server sent it, and nil when there was none.
+	Problem json.RawMessage
+
+	cause error
 }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("owl: %s (%s)", e.Message, e.Code)
 }
+
+// Unwrap gives the network error behind a server that did not answer.
+func (e *Error) Unwrap() error { return e.cause }
 
 // IsConflict reports whether err is a commit refused because another
 // commit changed a document the transaction wrote. Nothing was applied,
@@ -60,6 +79,14 @@ func (e *Error) Error() string {
 func IsConflict(err error) bool {
 	var failure *Error
 	return errors.As(err, &failure) && failure.Code == "conflict"
+}
+
+// IsUnreachable reports whether err is the server not answering: nothing
+// listening at the address, a connection dropped, a timeout. Whether the
+// request was applied is then not known.
+func IsUnreachable(err error) bool {
+	var failure *Error
+	return errors.As(err, &failure) && failure.Code == Unreachable
 }
 
 // Client talks to one owl-server.
@@ -113,16 +140,56 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/v1/health", nil, nil)
 }
 
+// Health is what the server says of itself.
+type Health struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
+// Health asks the server whether it is up and which version it is. It
+// needs no token.
+func (c *Client) Health(ctx context.Context) (Health, error) {
+	var health Health
+	err := c.call(ctx, http.MethodGet, "/v1/health", nil, &health)
+	return health, err
+}
+
+// QueryOption limits what one query may do.
+type QueryOption func(map[string]any)
+
+// ReadOnly has the server refuse the statement if it would write.
+func ReadOnly() QueryOption {
+	return func(fields map[string]any) { fields["read_only"] = true }
+}
+
+// MaxMs stops the statement if it runs for longer than this many
+// milliseconds.
+func MaxMs(milliseconds int) QueryOption {
+	return func(fields map[string]any) { fields["max_ms"] = milliseconds }
+}
+
+// MaxRows stops the statement if it handles more than this many rows.
+func MaxRows(rows int) QueryOption {
+	return func(fields map[string]any) { fields["max_rows"] = rows }
+}
+
 // Query runs one OQL statement and returns its rows.
-func (c *Client) Query(ctx context.Context, query string, params Params) ([]Row, error) {
-	return c.query(ctx, 0, query, params)
+func (c *Client) Query(ctx context.Context, query string, params Params, options ...QueryOption) ([]Row, error) {
+	return c.query(ctx, 0, query, params, options)
+}
+
+// QueryRaw runs one OQL statement and returns each row as the JSON the
+// server wrote, with its fields in the order the statement asked for them.
+// Use it to pass rows on unchanged, or to decode a row yourself.
+func (c *Client) QueryRaw(ctx context.Context, query string, params Params, options ...QueryOption) ([]json.RawMessage, error) {
+	return c.queryRaw(ctx, 0, query, params, options)
 }
 
 // QueryInto runs one OQL statement and decodes its rows into dest, which
 // must point to a slice. Fields are matched to struct fields by their
 // `json` tags.
-func (c *Client) QueryInto(ctx context.Context, dest any, query string, params Params) error {
-	return c.queryInto(ctx, 0, dest, query, params)
+func (c *Client) QueryInto(ctx context.Context, dest any, query string, params Params, options ...QueryOption) error {
+	return c.queryInto(ctx, 0, dest, query, params, options)
 }
 
 // Insert adds documents to a collection in one commit: all of them or, if
@@ -138,6 +205,68 @@ func (c *Client) Insert(ctx context.Context, collection string, documents any) (
 // statements, in order. It is how a schema is created or changed.
 func (c *Client) Script(ctx context.Context, source string) error {
 	return c.call(ctx, http.MethodPost, "/v1/script", map[string]any{"source": source}, nil)
+}
+
+// Checked is the server's answer to Check.
+type Checked struct {
+	// OK is whether the statement would be accepted.
+	OK bool `json:"ok"`
+	// Collection, Writes and Parameters say what an accepted statement
+	// would do: the collection it starts from, whether it writes, and the
+	// $name parameters it needs.
+	Collection string   `json:"collection"`
+	Writes     bool     `json:"writes"`
+	Parameters []string `json:"parameters"`
+	// Problem is why a statement was not accepted, as the server sent it.
+	Problem json.RawMessage `json:"problem"`
+	// Raw is the whole answer as the server sent it.
+	Raw json.RawMessage `json:"-"`
+}
+
+// Check asks whether a statement would be accepted, without running it. A
+// statement that would not is an answer and not an error: OK is false and
+// Problem says why.
+func (c *Client) Check(ctx context.Context, query string) (*Checked, error) {
+	var raw json.RawMessage
+	if err := c.call(ctx, http.MethodPost, "/v1/check", map[string]any{"query": query}, &raw); err != nil {
+		return nil, err
+	}
+	checked := &Checked{}
+	if err := json.Unmarshal(raw, checked); err != nil {
+		return nil, fmt.Errorf("owl: decode response: %w", err)
+	}
+	checked.Raw = raw
+	return checked, nil
+}
+
+// Catalogue says what is in the database: collections, fields,
+// relationships, indexes and functions, and under "text" the same as a
+// schema. It is the JSON as the server sent it.
+func (c *Client) Catalogue(ctx context.Context) (json.RawMessage, error) {
+	var raw json.RawMessage
+	err := c.call(ctx, http.MethodGet, "/v1/catalogue", nil, &raw)
+	return raw, err
+}
+
+// BackupInfo describes a backup the server took.
+type BackupInfo struct {
+	// Name is the backup's directory inside the server's backup directory.
+	Name string `json:"name"`
+	// CommittedLSN is the last commit the backup holds.
+	CommittedLSN uint64 `json:"committed_lsn"`
+	Files        int    `json:"files"`
+	Bytes        uint64 `json:"bytes"`
+}
+
+// Backup takes a backup into the server's backup directory while the
+// server goes on answering. A server started without a backup directory
+// refuses with the code "backups_disabled".
+func (c *Client) Backup(ctx context.Context) (*BackupInfo, error) {
+	info := &BackupInfo{}
+	if err := c.call(ctx, http.MethodPost, "/v1/backups", struct{}{}, info); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // Tx is an open transaction. What it writes is seen by nobody else until
@@ -162,14 +291,20 @@ func (c *Client) Begin(ctx context.Context) (*Tx, error) {
 }
 
 // Query runs one statement inside the transaction.
-func (t *Tx) Query(ctx context.Context, query string, params Params) ([]Row, error) {
-	return t.client.query(ctx, t.id, query, params)
+func (t *Tx) Query(ctx context.Context, query string, params Params, options ...QueryOption) ([]Row, error) {
+	return t.client.query(ctx, t.id, query, params, options)
+}
+
+// QueryRaw runs one statement inside the transaction and returns each row
+// as the JSON the server wrote.
+func (t *Tx) QueryRaw(ctx context.Context, query string, params Params, options ...QueryOption) ([]json.RawMessage, error) {
+	return t.client.queryRaw(ctx, t.id, query, params, options)
 }
 
 // QueryInto runs one statement inside the transaction and decodes its rows
 // into dest.
-func (t *Tx) QueryInto(ctx context.Context, dest any, query string, params Params) error {
-	return t.client.queryInto(ctx, t.id, dest, query, params)
+func (t *Tx) QueryInto(ctx context.Context, dest any, query string, params Params, options ...QueryOption) error {
+	return t.client.queryInto(ctx, t.id, dest, query, params, options)
 }
 
 // Insert adds documents inside the transaction.
@@ -240,15 +375,26 @@ func (c *Client) request(transaction uint64, fields map[string]any) map[string]a
 	return fields
 }
 
-func (c *Client) query(ctx context.Context, transaction uint64, query string, params Params) ([]Row, error) {
+func (c *Client) queryRaw(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption) ([]json.RawMessage, error) {
 	var answer struct {
 		Rows []json.RawMessage `json:"rows"`
 	}
-	if err := c.runQuery(ctx, transaction, query, params, &answer); err != nil {
+	if err := c.runQuery(ctx, transaction, query, params, options, &answer); err != nil {
 		return nil, err
 	}
-	rows := make([]Row, len(answer.Rows))
-	for index, raw := range answer.Rows {
+	if answer.Rows == nil {
+		answer.Rows = []json.RawMessage{}
+	}
+	return answer.Rows, nil
+}
+
+func (c *Client) query(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption) ([]Row, error) {
+	raws, err := c.queryRaw(ctx, transaction, query, params, options)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]Row, len(raws))
+	for index, raw := range raws {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
 		var fields map[string]any
@@ -260,11 +406,11 @@ func (c *Client) query(ctx context.Context, transaction uint64, query string, pa
 	return rows, nil
 }
 
-func (c *Client) queryInto(ctx context.Context, transaction uint64, dest any, query string, params Params) error {
+func (c *Client) queryInto(ctx context.Context, transaction uint64, dest any, query string, params Params, options []QueryOption) error {
 	var answer struct {
 		Rows json.RawMessage `json:"rows"`
 	}
-	if err := c.runQuery(ctx, transaction, query, params, &answer); err != nil {
+	if err := c.runQuery(ctx, transaction, query, params, options, &answer); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(answer.Rows, dest); err != nil {
@@ -273,10 +419,13 @@ func (c *Client) queryInto(ctx context.Context, transaction uint64, dest any, qu
 	return nil
 }
 
-func (c *Client) runQuery(ctx context.Context, transaction uint64, query string, params Params, answer any) error {
+func (c *Client) runQuery(ctx context.Context, transaction uint64, query string, params Params, options []QueryOption, answer any) error {
 	fields := map[string]any{"query": query}
 	if len(params) > 0 {
 		fields["params"] = params
+	}
+	for _, option := range options {
+		option(fields)
 	}
 	return c.call(ctx, http.MethodPost, "/v1/query", c.request(transaction, fields), answer)
 }
@@ -338,18 +487,19 @@ func (c *Client) call(ctx context.Context, method, path string, body, answer any
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return fmt.Errorf("owl: %w", err)
+		return c.unanswered(ctx, err)
 	}
 	defer response.Body.Close()
 	content, err := io.ReadAll(response.Body)
 	if err != nil {
-		return fmt.Errorf("owl: read response: %w", err)
+		return c.unanswered(ctx, err)
 	}
 	if response.StatusCode >= 300 {
 		var failure struct {
 			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Code    string          `json:"code"`
+				Message string          `json:"message"`
+				Problem json.RawMessage `json:"problem"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(content, &failure) != nil || failure.Error.Code == "" {
@@ -364,7 +514,11 @@ func (c *Client) call(ctx context.Context, method, path string, body, answer any
 				failure.Error.Message = response.Status
 			}
 		}
-		return &Error{Status: response.StatusCode, Code: failure.Error.Code, Message: failure.Error.Message}
+		problem := failure.Error.Problem
+		if string(problem) == "null" {
+			problem = nil
+		}
+		return &Error{Status: response.StatusCode, Code: failure.Error.Code, Message: failure.Error.Message, Problem: problem}
 	}
 	if answer == nil {
 		return nil
@@ -373,4 +527,18 @@ func (c *Client) call(ctx context.Context, method, path string, body, answer any
 		return fmt.Errorf("owl: decode response: %w", err)
 	}
 	return nil
+}
+
+// unanswered is the error for a request that got no answer. A caller that
+// gave up, through its context, is told so and not that the server is
+// down.
+func (c *Client) unanswered(ctx context.Context, cause error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("owl: %w", cause)
+	}
+	return &Error{
+		Code:    Unreachable,
+		Message: fmt.Sprintf("the Owl server at %s did not answer: %v", c.base, cause),
+		cause:   cause,
+	}
 }

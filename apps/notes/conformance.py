@@ -166,6 +166,8 @@ def scenario(c):
     check(c.ok("GET", "/api/search?q=of%20the")["meaning"] == [], "nothing to search by meaning for")
     c.refused("GET", "/api/search?q=", None, 400, "invalid_request")
 
+    ordered = c.ok("POST", "/api/console/run", {"query": "notes.limit(1).select { title, words, id }"})["rows"]
+    check(list(ordered[0]) == ["title", "words", "id"], "fields in the order asked for: %r" % list(ordered[0]))
     asked = c.ok("GET", "/api/queries")["rows"]
     check(len(asked) > 30 and [q["name"] for q in asked] == sorted(q["name"] for q in asked), "the app's queries, by name")
     tags = c.ok("GET", "/api/tags")["rows"]

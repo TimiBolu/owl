@@ -1,0 +1,296 @@
+"""The client and its transactions."""
+
+from __future__ import annotations
+
+import http.client
+import json
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TypeVar
+from urllib.parse import urlsplit
+
+from ._http import Pool
+from .errors import OwlError, OwlUnreachable
+
+Params = Mapping[str, Any]
+"""The values of a query's $name parameters."""
+
+Row = dict[str, Any]
+"""One result row: field names to values, in the order the query asked for
+them. A whole number is an int, any other number a float, a timestamp
+RFC 3339 text, and a reference the id of the document it points at."""
+
+Document = Mapping[str, Any]
+"""A document to insert. A reference is given as the id it points at and a
+timestamp as RFC 3339 text."""
+
+T = TypeVar("T")
+
+
+class Client:
+    """Talks to one owl-server.
+
+    A client is safe to share between threads. It keeps connections open
+    and reuses them, one request on a connection at a time. Call `close`,
+    or use the client in a `with` block, to drop them.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        token: str | None = None,
+        *,
+        transaction_attempts: int = 3,
+        timeout: float = 30.0,
+        max_idle_connections: int = 16,
+    ) -> None:
+        """`url` is the server's address, such as "http://127.0.0.1:7878".
+        `token` is sent as the bearer token on every request.
+        `transaction_attempts` is how many times `transaction` runs its
+        function before giving up on a conflict. `timeout` is how many
+        seconds to wait on the server, for a connection or for an answer.
+        `max_idle_connections` is how many open connections are kept
+        between requests; more are opened when more threads ask at once."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"not an http or https address: {url!r}")
+        if transaction_attempts < 1:
+            raise ValueError("transaction_attempts must be at least 1")
+        self.url = url.rstrip("/")
+        self.transaction_attempts = transaction_attempts
+        self._prefix = parts.path.rstrip("/")
+        self._headers = {"Accept": "application/json"}
+        if token:
+            self._headers["Authorization"] = "Bearer " + token
+        self._pool = Pool(parts.scheme, parts.hostname, parts.port, timeout, max_idle_connections)
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the idle connections. The client can still be used after:
+        it opens new ones."""
+        self._pool.close()
+
+    # ------------------------------------------------------------ requests
+
+    def health(self) -> dict[str, Any]:
+        """The server's `{status, version}`. Raises if it cannot be reached."""
+        return self._call("GET", "/v1/health")
+
+    def query(
+        self,
+        text: str,
+        params: Params | None = None,
+        *,
+        read_only: bool = False,
+        max_ms: int | None = None,
+        max_rows: int | None = None,
+    ) -> list[Row]:
+        """Run one OQL statement and return its rows.
+
+        `read_only` refuses a statement that would write. `max_ms` and
+        `max_rows` stop one that takes longer or reads more."""
+        return self._query(None, text, params, read_only, max_ms, max_rows)
+
+    def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
+        """Add documents to a collection in one commit: all of them or, if
+        any is refused, none. Returns the ids of the documents inserted."""
+        return self._insert(None, collection, documents)
+
+    def script(self, source: str) -> dict[str, Any]:
+        """Run an OQL script: schema declarations, functions and statements,
+        in order. It is how a schema is created or changed. Returns the
+        server's report of what it ran."""
+        return self._call("POST", "/v1/script", {"source": source})
+
+    def check(self, text: str) -> dict[str, Any]:
+        """Say whether a statement would be accepted, without running it:
+        `{ok: True, collection, writes, parameters}` or `{ok: False,
+        problem}`. A statement that would be refused is an answer here, not
+        an exception."""
+        return self._call("POST", "/v1/check", {"query": text})
+
+    def catalogue(self) -> dict[str, Any]:
+        """What is in the database: collections, fields, relationships,
+        indexes and functions."""
+        return self._call("GET", "/v1/catalogue")
+
+    def backup(self) -> dict[str, Any]:
+        """Take a backup into the server's backup directory. Returns its
+        `{name, bytes, files, committed_lsn}`."""
+        return self._call("POST", "/v1/backups", {})
+
+    # -------------------------------------------------------- transactions
+
+    def begin(self) -> Transaction:
+        """Open a transaction. Prefer `transaction`, which commits, rolls
+        back and retries for you. A transaction left untouched for longer
+        than the server's idle time is rolled back by the server."""
+        opened = self._call("POST", "/v1/transactions", {})
+        return Transaction(self, opened["transaction"])
+
+    def transaction(self, work: Callable[[Transaction], T]) -> T:
+        """Run `work` in a transaction, commit it, and return what `work`
+        returned.
+
+        If `work` raises, the transaction is rolled back and the exception
+        raised again. If the commit is refused because another commit
+        changed a document this one wrote, `work` is run again in a new
+        transaction, so it must read what it needs afresh each time and
+        must not do anything outside the database that cannot be repeated.
+        After `transaction_attempts` attempts the conflict is raised."""
+        attempt = 1
+        while True:
+            tx = self.begin()
+            try:
+                result = work(tx)
+            except BaseException:
+                try:
+                    tx.rollback()
+                except OwlError:
+                    pass  # The work's error is the one worth reporting.
+                raise
+            try:
+                tx.commit()
+                return result
+            except OwlError as error:
+                if not error.is_conflict or attempt >= self.transaction_attempts:
+                    raise
+            attempt += 1
+
+    # ------------------------------------------------------------ plumbing
+
+    def _query(
+        self,
+        transaction: int | None,
+        text: str,
+        params: Params | None,
+        read_only: bool,
+        max_ms: int | None,
+        max_rows: int | None,
+    ) -> list[Row]:
+        body: dict[str, Any] = {"query": text}
+        if params:
+            body["params"] = params
+        if transaction is not None:
+            body["transaction"] = transaction
+        if read_only:
+            body["read_only"] = True
+        if max_ms is not None:
+            body["max_ms"] = max_ms
+        if max_rows is not None:
+            body["max_rows"] = max_rows
+        return self._call("POST", "/v1/query", body)["rows"]
+
+    def _insert(self, transaction: int | None, collection: str, documents: Sequence[Document]) -> list[str]:
+        body: dict[str, Any] = {"collection": collection, "documents": list(documents)}
+        if transaction is not None:
+            body["transaction"] = transaction
+        return self._call("POST", "/v1/insert", body)["ids"]
+
+    def _call(self, method: str, path: str, body: Any = None) -> Any:
+        """One request. Returns the JSON the server answered with, or
+        raises its failure."""
+        headers = dict(self._headers)
+        payload = None
+        if body is not None:
+            # NaN and infinity are not JSON, and the server would refuse them.
+            payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        status, content = self._exchange(method, self._prefix + path, payload, headers)
+        if status >= 300:
+            raise _failure(status, content)
+        try:
+            # A dict keeps the order of the text, so a row's fields stay in
+            # the order the server wrote them.
+            return json.loads(content) if content else None
+        except ValueError as error:
+            raise OwlError(status, "internal", f"the server's answer is not JSON: {error}") from None
+
+    def _exchange(self, method: str, path: str, payload: bytes | None, headers: dict[str, str]) -> tuple[int, bytes]:
+        retried = False
+        while True:
+            connection, reused = self._pool.take()
+            try:
+                connection.request(method, path, body=payload, headers=headers)
+                response = connection.getresponse()
+                content = response.read()
+            except (OSError, http.client.HTTPException) as error:
+                connection.close()
+                # The server may close a kept connection just as it is used
+                # again. A read is safe to ask a second time. A write is
+                # not: it may have been carried out before the connection
+                # went, so that failure goes to the caller.
+                if reused and method == "GET" and not retried:
+                    retried = True
+                    continue
+                raise OwlUnreachable(self.url, error) from error
+            except BaseException:
+                connection.close()
+                raise
+            if response.will_close:
+                connection.close()
+            else:
+                self._pool.give(connection)
+            return response.status, content
+
+
+class Transaction:
+    """An open transaction. What it writes is seen by nobody else until it
+    commits. It is not safe for use by several threads at once."""
+
+    def __init__(self, client: Client, id: int) -> None:
+        self._client = client
+        self.id = id
+        self._done = False
+
+    def query(
+        self,
+        text: str,
+        params: Params | None = None,
+        *,
+        read_only: bool = False,
+        max_ms: int | None = None,
+        max_rows: int | None = None,
+    ) -> list[Row]:
+        """Run one statement inside the transaction."""
+        return self._client._query(self.id, text, params, read_only, max_ms, max_rows)
+
+    def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
+        """Add documents inside the transaction."""
+        return self._client._insert(self.id, collection, documents)
+
+    def commit(self) -> None:
+        """Apply everything the transaction wrote, or nothing. Either way
+        the transaction is over. If the error raised has `is_conflict`, run
+        the work again in a new transaction."""
+        if self._done:
+            raise RuntimeError("the transaction is already over")
+        self._done = True
+        self._client._call("POST", f"/v1/transactions/{self.id}/commit", {})
+
+    def rollback(self) -> None:
+        """Abandon the transaction. Calling it after `commit` or a second
+        time does nothing, so it can go in a `finally`."""
+        if self._done:
+            return
+        self._done = True
+        self._client._call("POST", f"/v1/transactions/{self.id}/rollback", {})
+
+
+def _failure(status: int, content: bytes) -> OwlError:
+    try:
+        error = json.loads(content)["error"]
+        code, message = error["code"], error["message"]
+        if isinstance(code, str) and isinstance(message, str):
+            return OwlError(status, code, message, error.get("problem"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    # Not one of the server's own failures: a proxy, or a request the
+    # server could not read.
+    text = content.decode("utf-8", "replace").strip()
+    code = "internal" if status >= 500 else "invalid_request"
+    return OwlError(status, code, text or http.client.responses.get(status, f"HTTP {status}"))

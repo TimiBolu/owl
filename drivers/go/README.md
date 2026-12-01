@@ -30,6 +30,75 @@ err = db.QueryInto(ctx, &orders,
 rows, err := db.Query(ctx, `orders.select { id, who: .customer.name }`, nil)
 ```
 
+`owl.New` also takes `owl.WithTransactionAttempts(n)` (3 unless set) and
+`owl.WithHTTPClient(client)` for your own timeouts and connection pool.
+
+## Rows in the order asked for
+
+The server writes a row's fields in the order the statement asked for them.
+A Go map does not keep an order, so `Query` loses it. `QueryRaw` gives each
+row as the JSON the server wrote: pass it on unchanged, or decode the
+fields you need from it.
+
+```go
+rows, err := db.QueryRaw(ctx, `orders.select { total, id }`, nil)
+// rows[0] is json.RawMessage(`{"total":12.5,"id":"o1"}`)
+```
+
+`QueryInto` with a `*[]json.RawMessage` does the same. `Tx` has all three.
+
+## Limits on a query
+
+`Query`, `QueryRaw` and `QueryInto` take options after the parameters, for
+a statement you did not write yourself:
+
+```go
+rows, err := db.QueryRaw(ctx, typed, nil, owl.ReadOnly(), owl.MaxMs(2000), owl.MaxRows(5000))
+```
+
+`ReadOnly` has the server refuse a statement that would write (`read_only`,
+403). `MaxMs` and `MaxRows` stop one that costs more (`over_budget`, 422).
+
+## Queries kept in a file
+
+A program need not hold query text. Keep the statements in a file under
+names and send them by name:
+
+```
+-- name: open_orders
+-- Orders of one customer, largest first.
+orders.where { .customer == $who }.sort { .total.desc }
+
+-- name: order_count
+orders.count()
+```
+
+```go
+queries, err := owl.LoadQueries("queries.oql")
+text, err := queries.Get("open_orders") // an unknown name is an error
+rows, err := db.Query(ctx, text, owl.Params{"who": "c1"})
+names := queries.Names()                // in the order of the file
+```
+
+A query runs from its `-- name:` line to the next one. Other lines that
+start with `--` are comments and are left out. `owl.ParseQueries` reads the
+same from a string.
+
+## Checking, the catalogue, backups and health
+
+```go
+checked, err := db.Check(ctx, `orders.where { .totl > 1 }`)
+// checked.OK is false and checked.Problem says why, with a suggestion.
+// For a statement that would be accepted: Collection, Writes, Parameters.
+
+catalogue, err := db.Catalogue(ctx) // the schema as JSON; "text" holds it as OQL
+backup, err := db.Backup(ctx)       // Name, CommittedLSN, Files, Bytes
+health, err := db.Health(ctx)       // Status, Version; Ping only says yes or no
+```
+
+`Check` runs nothing. A statement that would be refused is an answer, not
+an error. `Catalogue` and `Checked.Raw` are the server's JSON unchanged.
+
 ## Writes that must not be lost
 
 One statement is atomic by itself, so most updates need no transaction:
@@ -68,9 +137,28 @@ other failure.
 
 ## Failures
 
-A failure reported by the server is an `*owl.Error` with the HTTP `Status`,
-a `Code` (`conflict`, `rejected`, `parse_error`, `invalid_request`,
-`no_such_transaction`, `unauthorized`, `internal`) and a `Message`.
+Every failure is an `*owl.Error`:
+
+| Field | Holds |
+| --- | --- |
+| `Status` | The HTTP status. 0 when the server did not answer. |
+| `Code` | `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `unauthorized`, `not_found`, `backups_disabled`, `internal`, or `owl_unreachable`. |
+| `Message` | The server's words. |
+| `Problem` | For a refused statement, the server's `problem` as JSON: where the mistake is, which names exist, a suggestion. Otherwise nil. |
+
+```go
+var failure *owl.Error
+if errors.As(err, &failure) { ... }
+```
+
+`owl.IsConflict(err)` is a commit that lost to another one. Nothing was
+applied; `Transaction` has already tried again the configured number of
+times.
+
+`owl.IsUnreachable(err)` is a server that did not answer: nothing
+listening, a dropped connection, a timeout. Whether the request was applied
+is then not known. A context that was cancelled or ran out is returned as
+the context's own error, not as this.
 
 ## Testing
 
@@ -79,6 +167,9 @@ The tests start a real server. Build it first:
 ```bash
 cargo build -p owl-server
 ```
+
+or point `OWL_SERVER_BIN` at an owl-server binary. Without either, the tests
+that need a server are skipped.
 
 ```bash
 go test ./...

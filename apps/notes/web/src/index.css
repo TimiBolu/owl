@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+/* The palette of the first version: warm paper, one brown accent. */
+@theme {
+  --color-paper: #fbfaf7;
+  --color-card: #ffffff;
+  --color-ink: #1d1b16;
+  --color-soft: #6b665b;
+  --color-line: #e4e0d6;
+  --color-accent: #8a4b12;
+  --color-accent-soft: #f4e7d8;
+  --color-good: #2f6b3a;
+  --color-bad: #a3271f;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --color-paper: #171612;
+      --color-card: #1f1e19;
+      --color-ink: #ece8dd;
+      --color-soft: #a29c8d;
+      --color-line: #34322b;
+      --color-accent: #e0a467;
+      --color-accent-soft: #3a2c1c;
+      --color-good: #86c592;
+      --color-bad: #f08a80;
+    }
+  }
+
+  html {
+    color-scheme: light dark;
+  }
+
+  body {
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+
+  button:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+}

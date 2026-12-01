@@ -1,0 +1,143 @@
+# Owl driver for Python
+
+A client for [owl-server](../../apps/owl-server). Standard library only,
+Python 3.10 or later, with type hints.
+
+```bash
+pip install ./drivers/python
+```
+
+```python
+from owl_client import Client
+
+db = Client("http://127.0.0.1:7878", os.environ["OWL_TOKEN"])
+
+# Declare the schema once.
+db.script("""
+    schema customers { id: String, name: String }
+    schema orders { id: String, customer: Ref(customers), total: Float, stock: Integer = 0 }
+""")
+
+# Insert dicts. A reference is the id it points at. It returns the ids.
+ids = db.insert("orders", [{"id": "o1", "customer": "c1", "total": 12.5}])
+
+# Query for rows. Values go in parameters, and are never read as OQL.
+rows = db.query(
+    "orders.where { .customer == $who && .total >= $least }.select { id, who: .customer.name }",
+    {"who": "c1", "least": 10},
+)
+```
+
+A row is a `dict` with its fields in the order the query asked for them. A
+whole number is an `int`, any other number a `float`, a timestamp RFC 3339
+text, and a reference the id of the document it points at.
+
+`query` takes three options: `read_only=True` refuses a statement that
+would write, and `max_ms` and `max_rows` stop one that costs more.
+
+```python
+rows = db.query(typed_by_a_person, read_only=True, max_ms=2000, max_rows=5000)
+```
+
+Also there: `check(text)` says whether a statement would be accepted
+without running it, `catalogue()` says what is in the database, `backup()`
+takes a backup into the server's backup directory, and `health()` says the
+server is up.
+
+## One client, many threads
+
+A `Client` is safe to share between threads, and one for the whole program
+is the intended use. It keeps connections open and reuses them, one request
+on a connection at a time, and opens more when more threads ask at once.
+`Client(url, token, timeout=30.0, max_idle_connections=16)` sets how long to
+wait on the server and how many open connections are kept between requests.
+`close()` drops them; so does leaving a `with Client(...) as db:` block.
+
+## Writes that must not be lost
+
+One statement is atomic by itself, so most updates need no transaction:
+
+```python
+# Takes one from stock only if there is one. len(rows) says whether it did.
+rows = db.query("orders.where { .id == $id && .stock > 0 }.update { stock: .stock - 1 }", {"id": "o1"})
+```
+
+To make several statements one step, hand the work to `transaction`. It
+commits what the function did and returns what the function returned, rolls
+back if the function raises, and runs the function again if another commit
+got there first:
+
+```python
+def transfer(tx):
+    a, b = tx.query("accounts.where { .id == $a || .id == $b }.sort { .id.asc }", {"a": source, "b": target})
+    tx.query("accounts.where { .id == $id }.update { balance: $v }", {"id": source, "v": a["balance"] - amount})
+    tx.query("accounts.where { .id == $id }.update { balance: $v }", {"id": target, "v": b["balance"] + amount})
+
+db.transaction(transfer)
+```
+
+Because the function may run more than once, it must read what it needs
+afresh each time and must not send an email or charge a card inside it. It
+is run at most `transaction_attempts` times, three unless the client was
+made with another number, and then the conflict is raised.
+
+`begin()`, and the `commit()` and `rollback()` of what it returns, are there
+for when you need to hold the transaction yourself.
+
+## Failures
+
+A failure reported by the server is an `OwlError`, with the server's answer
+unchanged: the HTTP `status`, a `code` (`conflict`, `rejected`,
+`parse_error`, `invalid_request`, `read_only`, `over_budget`,
+`no_such_transaction`, `unauthorized`, `not_found`, `internal`), a `message`
+and, for a statement's failure, the `problem`: the same failure as data,
+with where it is and which names do exist. `error.is_conflict` tells a lost
+commit from any other failure.
+
+When the server cannot be reached, or does not answer in time, the error is
+an `OwlUnreachable`: an `OwlError` with the code `owl_unreachable` and the
+status 0. Catch it before `OwlError` to treat it differently.
+
+A connection the server has closed is noticed before it is used again. If
+one fails all the same in the middle of a request, a read sent with GET is
+asked once more; a query or a write is not, because it may have been
+carried out, and the failure is raised as `OwlUnreachable`.
+
+## Named queries
+
+Queries can be kept in a file by name, so that none is written in code:
+
+```
+-- name: orders_of
+-- Lines that start with two dashes are comments.
+orders.where { .customer == $who }
+
+-- name: order_count
+orders.count()
+```
+
+```python
+from owl_client import load_queries
+
+queries = load_queries("queries.oql")
+rows = db.query(queries["orders_of"], {"who": "c1"})
+queries.names  # ["orders_of", "order_count"], in the order of the file
+```
+
+A query starts at a line `-- name: <name>` and runs to the next such line.
+Other lines that start with `--` are dropped, and each query is trimmed. An
+unknown name raises `UnknownQuery`, which is a `KeyError`. A name given
+twice in the file is a `ValueError`.
+
+## Testing
+
+The tests start a real server. Build it first, or name one with
+`OWL_SERVER_BIN`:
+
+```bash
+cargo build -p owl-server
+```
+
+```bash
+cd drivers/python && python3 -m unittest discover -t . -s tests
+```

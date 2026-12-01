@@ -1,3 +1,7 @@
 .data/
 backends/go/notes-go
 backends/rust/target/
+.venv/
+__pycache__/
+backends/node/node_modules/
+backends/node/dist/
