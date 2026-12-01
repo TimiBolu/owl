@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use owl_client::owlgen;
 use owl_client::{Client, Error, QueryOptions, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -814,4 +815,212 @@ async fn a_read_marked_read_only_is_sent_once() {
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[0].key.is_some());
     assert_eq!(seen[0].key, seen[1].key);
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct Customer {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct ById<'a> {
+    id: &'a str,
+}
+
+#[tokio::test]
+async fn one_and_many_decode_rows_as_their_type() {
+    let (_server, db) = shop().await;
+    let reads = QueryOptions::new().reads(true);
+    let all: Vec<Customer> =
+        owl_client::many(&db, "customers.sort { .id }.select { id, name }", (), reads).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], Customer { id: "c1".into(), name: "Ada".into() });
+
+    const BY_ID: &str = "customers.where { .id == $id }.select { id, name }";
+    let ada: Customer = owl_client::one(&db, BY_ID, ById { id: "c1" }, reads).await.unwrap();
+    assert_eq!(ada.name, "Ada");
+    let nobody = owl_client::one::<Customer>(&db, BY_ID, ById { id: "nobody" }, reads).await.unwrap_err();
+    assert!(matches!(nobody, Error::NoRow) && nobody.is_no_row(), "{nobody:?}");
+    assert_eq!(nobody.code(), "no_row");
+
+    // Inside a transaction, the same.
+    db.transaction(|tx| async move {
+        const RENAME: &str = "customers.where { .id == $id }.update { name: \"Bola\" }.select { id, name }";
+        let bola: Customer = owl_client::one(&tx, RENAME, ById { id: "c2" }, QueryOptions::new()).await?;
+        assert_eq!(bola.name, "Bola");
+        Ok::<_, Error>(())
+    })
+    .await
+    .unwrap();
+    let bo: Customer = owl_client::one(&db, BY_ID, ById { id: "c2" }, reads).await.unwrap();
+    assert_eq!(bo.name, "Bola");
+}
+
+#[tokio::test]
+async fn a_statement_known_to_read_carries_no_key_and_is_sent_once() {
+    let (server, _direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+    let reads = QueryOptions::new().reads(true);
+
+    let rows: Vec<Row> = db.query_with("orders.count()", (), reads).await.unwrap();
+    assert_eq!(rows[0]["count"], 2);
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].key, None, "a read carries no key");
+
+    // Its answer lost, it is not sent again.
+    proxy.lose_next("/v1/query", Lose::Answer);
+    let error = owl_client::many::<Row>(&db, "orders.count()", (), reads).await.unwrap_err();
+    assert!(error.is_unreachable(), "{error:?}");
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].key, None);
+
+    // The mark asks nothing of the server: a statement that does write,
+    // wrongly marked, still runs.
+    let wrote: Vec<Row> =
+        db.query_with("orders.where { .id == \"o1\" }.update { stock: 9 }.select { stock }", (), reads).await.unwrap();
+    assert_eq!(wrote[0]["stock"], 9);
+    assert_eq!(proxy.seen()[0].key, None);
+
+    // A write, not marked, carries its key.
+    let unmarked = QueryOptions::new();
+    owl_client::many::<Row>(&db, "orders.where { .id == \"o1\" }.update { stock: 8 }", (), unmarked).await.unwrap();
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].key.is_some(), "a write carries a key");
+}
+
+#[tokio::test]
+async fn what_owl_refuses_is_told_by_kind() {
+    let (_server, db) = shop().await;
+    let twice = db
+        .query::<Row>("customers.insert { id: \"c3\", name: \"Cy\", email: \"ada@x.org\" }", ())
+        .await
+        .unwrap_err();
+    assert!(twice.is_not_unique(), "a second customer with the email: {twice:?}");
+    assert_eq!(twice.problem_code(), "not_unique");
+    assert!(!twice.is_missing_reference() && !twice.is_still_referenced() && !twice.is_check_failed());
+
+    let no_one = db
+        .query::<Row>(
+            "orders.insert { id: \"o9\", customer: \"nobody\", total: 1.0, placed: \"2026-01-01\", items: [] }",
+            (),
+        )
+        .await
+        .unwrap_err();
+    assert!(no_one.is_missing_reference(), "an order for no one: {no_one:?}");
+
+    let held = db.query::<Row>("customers.where { .id == \"c1\" }.delete()", ()).await.unwrap_err();
+    assert!(held.is_still_referenced(), "deleting a customer with orders: {held:?}");
+
+    db.script("schema counters { id: String, n: Integer, check(.n >= 0) }").await.unwrap();
+    let below = db.query::<Row>("counters.insert { id: \"k\", n: -1 }", ()).await.unwrap_err();
+    assert!(below.is_check_failed(), "a row its schema's check refuses: {below:?}");
+
+    // A failure that is not a refusal of a statement has no kind.
+    assert_eq!(Error::TransactionOver.problem_code(), "");
+    let gone = Client::new("http://127.0.0.1:1").health().await.unwrap_err();
+    assert_eq!(gone.problem_code(), "");
+    assert!(!gone.is_not_unique());
+}
+
+const OPEN_ORDERS: &str =
+    "orders.where { .customer == $who && .total > $least }.select { id, total, name: .customer.name, note }";
+
+#[tokio::test]
+async fn checked_says_what_a_statement_takes_and_gives() {
+    let (_server, db) = shop().await;
+    let checked = db.checked(OPEN_ORDERS).await.unwrap();
+    assert!(checked.ok && !checked.writes && !checked.one, "{checked:?}");
+    assert_eq!(checked.collection, "orders");
+    assert_eq!(
+        checked.signature(),
+        "takes(least:Float, who:Ref(customers)) gives(id:String, total:Float, name:String, note:Optional(String))"
+    );
+    let count = db.checked("orders.count()").await.unwrap();
+    assert_eq!(count.signature(), "takes() gives(count:Integer) one");
+    let refused = db.checked("orders.where { .totl > 1 }").await.unwrap();
+    assert!(!refused.ok && refused.reason().contains("totl"), "{refused:?}");
+}
+
+#[tokio::test]
+async fn verify_says_when_the_schema_has_moved_on() {
+    let (_server, db) = shop().await;
+    let rename = "customers.where { .id == $id }.update { name: $name }.select { id, name }";
+    let mut made = Vec::new();
+    for (name, text) in [("open_orders", OPEN_ORDERS), ("customer_rename", rename), ("order_count", "orders.count()")] {
+        made.push((name, text, db.checked(text).await.unwrap().signature()));
+    }
+    let made: Vec<(&str, &str, &str)> = made.iter().map(|(name, text, signature)| (*name, *text, signature.as_str())).collect();
+    owl_client::verify(&db, &made).await.expect("the queries fit the schema they were checked against");
+
+    // A new server, where a field has another name and another a new type.
+    let (_moved, db) = start().await;
+    db.script(
+        "schema customers { id: String, full_name: String, email: String unique }
+         schema orders { id: String, customer: Ref(customers), total: Integer, note: Optional(String) }",
+    )
+    .await
+    .unwrap();
+    let error = owl_client::verify(&db, &made).await.unwrap_err();
+    let Error::QueriesChanged(changed) = &error else { panic!("{error:?}") };
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(changed[0].starts_with("open_orders: the server does not accept it: "), "{changed:?}");
+    assert!(changed[1].starts_with("customer_rename: was takes(id:String, name:String) "), "{changed:?}");
+    let said = error.to_string();
+    assert!(said.contains("run owlgen again") && said.contains("\n  customer_rename: "), "{said}");
+    assert_eq!(error.code(), "queries_changed");
+
+    // A statement still accepted that now gives something else.
+    let total = "orders.select { id, total }";
+    let was = "takes() gives(id:String, total:Float)";
+    let error = owl_client::verify(&db, &[("totals", total, was)]).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("owl: the queries no longer fit the schema; run owlgen again:\n  totals: was {was}; is takes() gives(id:String, total:Integer)")
+    );
+}
+
+#[tokio::test]
+async fn owlgen_writes_the_file_or_says_which_query_the_schema_refuses() {
+    let (server, _db) = shop().await;
+    let folder = tempfile::tempdir().unwrap();
+    let settings = owlgen::Settings {
+        queries: folder.path().join("queries.oql"),
+        out: folder.path().join("shopdb.rs"),
+        url: server.address.clone(),
+        token: TOKEN.into(),
+    };
+
+    let good = "-- name: open_orders\n-- Orders of one customer.\norders.where { .customer == $who }\n\n-- name: order_count\norders.count()\n";
+    std::fs::write(&settings.queries, format!("{good}\n-- name: big_orders\norders.where {{ .totl > 100 }}\n")).unwrap();
+    let error = owlgen::run(&settings).await.unwrap_err().to_string();
+    assert!(error.starts_with("the schema does not accept 1 of the queries in "), "{error}");
+    assert!(error.contains("\n  big_orders: ") && error.contains("totl") && error.contains("total"), "{error}");
+    assert!(!settings.out.exists(), "nothing is written when a query is refused");
+
+    std::fs::write(&settings.queries, good).unwrap();
+    owlgen::run(&settings).await.unwrap();
+    let code = std::fs::read_to_string(&settings.out).unwrap();
+    for want in [
+        "// Code generated by owlgen from queries.oql; DO NOT EDIT.",
+        "pub struct OpenOrdersParams {\n    pub who: String,\n}",
+        "    pub items: Vec<OpenOrdersRowItems>,",
+        "    #[serde(default)]\n    pub note: Option<String>,",
+        "pub struct OpenOrdersRowItems {\n    pub sku: String,\n    pub qty: i64,\n}",
+        "/// Orders of one customer.",
+        "pub async fn order_count(db: &impl Querier) -> Result<OrderCountRow, Error> {",
+        "(\"order_count\", ORDER_COUNT_QUERY, \"takes() gives(count:Integer) one\"),",
+    ] {
+        assert!(code.contains(want), "the code does not have:\n{want}\n\n{code}");
+    }
+
+    // No server to ask, and no query to ask about.
+    let nowhere = owlgen::Settings { url: String::new(), ..settings.clone() };
+    assert!(owlgen::run(&nowhere).await.unwrap_err().to_string().starts_with("no server"));
+    std::fs::write(&settings.queries, "-- nothing here\n").unwrap();
+    assert!(owlgen::run(&settings).await.unwrap_err().to_string().contains("has no query"));
 }

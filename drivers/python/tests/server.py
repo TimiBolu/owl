@@ -37,43 +37,50 @@ def free_address() -> str:
         return "127.0.0.1:%d" % listener.getsockname()[1]
 
 
+def start(case: unittest.TestCase, schema: str = "") -> Client:
+    """A server of its own for `case`, over an empty database that holds
+    `schema`, and a client for it. Both are gone when the test ends."""
+    binary = server_binary()
+    if binary is None:
+        case.skipTest("no owl-server binary: run `cargo build -p owl-server` or set OWL_SERVER_BIN")
+    folder = tempfile.TemporaryDirectory()
+    case.addCleanup(folder.cleanup)
+    address = free_address()
+    server = subprocess.Popen([
+        binary,
+        "--data", os.path.join(folder.name, "db.owl"),
+        "--listen", address,
+        "--token", TOKEN,
+        "--max-gib", "1",
+        "--transaction-idle-seconds", "1",
+        "--backup-dir", os.path.join(folder.name, "backups"),
+    ], stdout=subprocess.DEVNULL)
+    case.addCleanup(server.wait)
+    case.addCleanup(server.kill)
+    db = Client("http://" + address, TOKEN)
+    case.addCleanup(db.close)
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            db.health()
+            break
+        except OwlError:
+            if time.monotonic() > deadline:
+                case.fail("owl-server did not come up")
+            time.sleep(0.02)
+    if schema:
+        db.script(schema)
+    return db
+
+
 class ServerCase(unittest.TestCase):
     """A test with its own server at `self.url` and a client `self.db`."""
 
     SCHEMA = ""
 
     def setUp(self) -> None:
-        binary = server_binary()
-        if binary is None:
-            self.skipTest("no owl-server binary: run `cargo build -p owl-server` or set OWL_SERVER_BIN")
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        address = free_address()
-        server = subprocess.Popen([
-            binary,
-            "--data", os.path.join(folder.name, "db.owl"),
-            "--listen", address,
-            "--token", TOKEN,
-            "--max-gib", "1",
-            "--transaction-idle-seconds", "1",
-            "--backup-dir", os.path.join(folder.name, "backups"),
-        ], stdout=subprocess.DEVNULL)
-        self.addCleanup(server.wait)
-        self.addCleanup(server.kill)
-        self.url = "http://" + address
-        self.db = Client(self.url, TOKEN)
-        self.addCleanup(self.db.close)
-        deadline = time.monotonic() + 15
-        while True:
-            try:
-                self.db.health()
-                break
-            except OwlError:
-                if time.monotonic() > deadline:
-                    self.fail("owl-server did not come up")
-                time.sleep(0.02)
-        if self.SCHEMA:
-            self.db.script(self.SCHEMA)
+        self.db = start(self, self.SCHEMA)
+        self.url = self.db.url
 
 
 class LossyProxy:

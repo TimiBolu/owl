@@ -4,7 +4,12 @@
  * and with a refused `check`.
  */
 export interface Problem {
-  /** `parse_error`, `unknown_collection`, `unknown_name`, `unknown_function`, `type_mismatch`, `read_only`, `over_budget` or `rejected`. */
+  /**
+   * `parse_error`, `unknown_collection`, `unknown_name`, `unknown_function`,
+   * `type_mismatch`, `read_only`, `over_budget`, `rejected`, or the kind of
+   * a refused write: `not_unique`, `missing_reference`, `still_referenced`,
+   * `check_failed`.
+   */
   code: string;
   message: string;
   /** Where the statement stops being OQL, counted from one. */
@@ -53,6 +58,44 @@ export class OwlError extends Error {
   get isStale(): boolean {
     return this.code === "stale_replica";
   }
+
+  /**
+   * The code of the server's `problem` for a statement it refused:
+   * `not_unique`, `still_referenced`, `missing_reference`, `check_failed`,
+   * `type_mismatch`, `unknown_name` and the rest. It is empty when the
+   * failure has no problem.
+   */
+  get problemCode(): string {
+    return this.problem?.code ?? "";
+  }
+
+  /** Whether this is a write refused because a value that must be unique is already there. */
+  get isNotUnique(): boolean {
+    return this.problemCode === "not_unique";
+  }
+
+  /** Whether this is a write refused because it refers to a row that is not there. */
+  get isMissingReference(): boolean {
+    return this.problemCode === "missing_reference";
+  }
+
+  /** Whether this is a delete refused because other rows still refer to the row. */
+  get isStillReferenced(): boolean {
+    return this.problemCode === "still_referenced";
+  }
+
+  /** Whether this is a write refused by a schema's check. */
+  get isCheckFailed(): boolean {
+    return this.problemCode === "check_failed";
+  }
+}
+
+/** Thrown by `one`, and by the functions owlgen writes for a query that gives one row, when there is none. */
+export class OwlNoRowError extends Error {
+  constructor() {
+    super("the statement gave no row");
+    this.name = "OwlNoRowError";
+  }
 }
 
 /**
@@ -77,6 +120,31 @@ export function isConflict(error: unknown): boolean {
 /** Whether `error` is a query refused by a server behind the commit asked for. */
 export function isStale(error: unknown): boolean {
   return error instanceof OwlError && error.isStale;
+}
+
+/** The code of the server's problem for a refused statement, or `""` when `error` is not one. */
+export function problemCode(error: unknown): string {
+  return error instanceof OwlError ? error.problemCode : "";
+}
+
+/** Whether `error` is a write refused because a value that must be unique is already there. */
+export function isNotUnique(error: unknown): boolean {
+  return problemCode(error) === "not_unique";
+}
+
+/** Whether `error` is a write refused because it refers to a row that is not there. */
+export function isMissingReference(error: unknown): boolean {
+  return problemCode(error) === "missing_reference";
+}
+
+/** Whether `error` is a delete refused because other rows still refer to the row. */
+export function isStillReferenced(error: unknown): boolean {
+  return problemCode(error) === "still_referenced";
+}
+
+/** Whether `error` is a write refused by a schema's check. */
+export function isCheckFailed(error: unknown): boolean {
+  return problemCode(error) === "check_failed";
 }
 
 /** fetch says only "fetch failed"; the reason is in the cause beneath it. */

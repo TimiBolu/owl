@@ -16,5 +16,5 @@ owl-client = { path = "../../../../drivers/rust" }
 serde = { version = "1", features = ["derive"] }
 # Objects keep the order they were written in, as Owl's rows do.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }

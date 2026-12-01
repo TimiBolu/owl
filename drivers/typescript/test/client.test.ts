@@ -119,7 +119,17 @@ describe("reads and writes", { skip }, () => {
   test("check, the catalogue and a backup", async () => {
     const { db } = running();
     const good = await db.check(`orders.where { .id == $id }.update { stock: 1 }`);
-    assert.deepEqual(good, { ok: true, collection: "orders", writes: true, parameters: ["id"] });
+    assert.ok(good.ok);
+    const { gives, ...rest } = good;
+    assert.deepEqual(rest, {
+      ok: true,
+      collection: "orders",
+      writes: true,
+      one: true,
+      parameters: ["id"],
+      takes: [{ name: "id", type: "String" }],
+    });
+    assert.deepEqual(gives?.find((field) => field.name === "note"), { name: "note", type: "Optional(String)" });
     const bad = await db.check(`orders.where { .totl > 1 }`);
     assert.ok(!bad.ok);
     assert.equal(bad.problem.code, "unknown_name");

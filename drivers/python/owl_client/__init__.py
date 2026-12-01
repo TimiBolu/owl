@@ -20,17 +20,25 @@ there first.
 from .client import Client, Document, Params, Row, Transaction
 from .errors import OwlError, OwlUnreachable
 from .queries import Queries, UnknownQuery, load_queries, parse_queries
+from .typed import NoRow, Querier, QueriesChanged, many, one, signature, verify_queries
 
 __all__ = [
     "Client",
     "Document",
+    "NoRow",
     "OwlError",
     "OwlUnreachable",
     "Params",
+    "Querier",
     "Queries",
+    "QueriesChanged",
     "Row",
     "Transaction",
     "UnknownQuery",
     "load_queries",
+    "many",
+    "one",
     "parse_queries",
+    "signature",
+    "verify_queries",
 ]

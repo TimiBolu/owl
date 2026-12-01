@@ -331,6 +331,13 @@ async fn a_keyed_write_refused_at_its_commit_says_why_as_data() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["problem"]["code"], "not_unique", "with key {key:?}: {answer}");
     }
+    // The same refusal of an insert sent to /v1/insert.
+    let body = json!({ "collection": "people", "documents": [{ "id": "b", "email": "a@x.org" }] });
+    for key in [None, Some("i")] {
+        let (status, _, answer) = service.post("/v1/insert", body.clone(), key).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"]["problem"]["code"], "not_unique", "insert with key {key:?}: {answer}");
+    }
     // And in a transaction of the client's own, at its commit.
     let (_, _, begun) = service.post("/v1/transactions", json!({}), None).await;
     let id = begun["transaction"].as_u64().unwrap();

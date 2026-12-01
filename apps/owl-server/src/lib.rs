@@ -1094,9 +1094,12 @@ async fn insert(
             .collect::<Result<Vec<_>, Failure>>()?;
         server.once(key, &what, || {
             server.within(request.transaction, || {
-                let inserted = server
-                    .executor()
-                    .insert_documents(&request.collection, documents.clone())?;
+                // Told as a statement's failure is, with its problem: an
+                // insert refused here is refused for the same reasons.
+                let executor = server.executor();
+                let inserted = executor
+                    .insert_documents(&request.collection, documents.clone())
+                    .map_err(|error| Failure::of_statement(error, &executor))?;
                 let ids: Vec<&str> = inserted.iter().map(|document| document.id.as_str()).collect();
                 Ok(json!({ "inserted": inserted.len(), "ids": ids }))
             })

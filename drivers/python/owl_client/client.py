@@ -115,6 +115,7 @@ class Client:
         max_ms: int | None = None,
         max_rows: int | None = None,
         min_lsn: int | None = None,
+        reads: bool = False,
     ) -> list[Row]:
         """Run one OQL statement and return its rows.
 
@@ -128,8 +129,13 @@ class Client:
         `write_retries` more times. The server carries it out once however
         many times it arrives. A statement marked `read_only` is sent once:
         the server does not keep the answers to reads, so sending one again
-        would only run it again."""
-        return self._query(None, text, params, read_only, max_ms, max_rows, min_lsn)
+        would only run it again.
+
+        `reads` says the statement is known not to write, so it too is sent
+        without a key and once. Unlike `read_only` it asks nothing of the
+        server. The functions `owl_client.gen` writes use it for the
+        queries the server said do not write."""
+        return self._query(None, text, params, read_only, max_ms, max_rows, min_lsn, reads)
 
     def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
         """Add documents to a collection in one commit: all of them or, if
@@ -146,9 +152,13 @@ class Client:
 
     def check(self, text: str) -> dict[str, Any]:
         """Say whether a statement would be accepted, without running it:
-        `{ok: True, collection, writes, parameters}` or `{ok: False,
-        problem}`. A statement that would be refused is an answer here, not
-        an exception."""
+        `{ok: True, collection, writes, one, parameters, takes, gives}` or
+        `{ok: False, problem}`. `takes` is each parameter with its type and
+        `gives` each field of a row with its type, both as `{name, type}`
+        with the type written as a schema declares one; `gives` is None
+        when the rows cannot be told. `one` is whether it gives one row at
+        most. A statement that would be refused is an answer here, not an
+        exception."""
         return self._call("POST", "/v1/check", {"query": text})
 
     def catalogue(self) -> dict[str, Any]:
@@ -213,6 +223,7 @@ class Client:
         max_ms: int | None,
         max_rows: int | None,
         min_lsn: int | None = None,
+        reads: bool = False,
     ) -> list[Row]:
         body: dict[str, Any] = {"query": text}
         if params:
@@ -228,8 +239,9 @@ class Client:
         if min_lsn is not None:
             body["min_lsn"] = min_lsn
         # A read is not kept by the server, so a key would not stop it
-        # running again. Without read_only the statement may be a write.
-        keyed = transaction is None and not read_only
+        # running again. Without read_only, and not known to read, the
+        # statement may be a write.
+        keyed = transaction is None and not read_only and not reads
         return self._call("POST", "/v1/query", body, keyed=keyed)["rows"]
 
     def _insert(self, transaction: int | None, collection: str, documents: Sequence[Document]) -> list[str]:
@@ -338,10 +350,11 @@ class Transaction:
         max_ms: int | None = None,
         max_rows: int | None = None,
         min_lsn: int | None = None,
+        reads: bool = False,
     ) -> list[Row]:
         """Run one statement inside the transaction. The options are those
         of the client's `query`."""
-        return self._client._query(self.id, text, params, read_only, max_ms, max_rows, min_lsn)
+        return self._client._query(self.id, text, params, read_only, max_ms, max_rows, min_lsn, reads)
 
     def insert(self, collection: str, documents: Sequence[Document]) -> list[str]:
         """Add documents inside the transaction."""

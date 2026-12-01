@@ -110,8 +110,9 @@ with whether it would write and which `$name` parameters it needs:
   `Any`: the result of a function, or of a division. What is said is
   read off the names and the schema and is never a guess.
 
-This is what a driver's generator reads to write a typed function for a
-query; see `owlgen` in [`drivers/go`](../../drivers/go).
+This is what a driver's generator reads to write a typed function for
+each query in a file of named queries. Every driver has one: see "Queries
+as functions" in the README of each of [`drivers/`](../../drivers).
 
 One that does not pass comes back with a problem:
 

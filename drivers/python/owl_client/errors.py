@@ -40,6 +40,38 @@ class OwlError(Exception):
         Asking again a little later, or asking the writer, is the remedy."""
         return self.code == "stale_replica"
 
+    @property
+    def problem_code(self) -> str:
+        """The code of the server's problem for a statement it refused:
+        "not_unique", "still_referenced", "missing_reference",
+        "check_failed", "type_mismatch", "unknown_name" and the rest. It is
+        "" when this is not such a refusal."""
+        code = self.problem.get("code") if isinstance(self.problem, dict) else None
+        return code if isinstance(code, str) else ""
+
+    @property
+    def is_not_unique(self) -> bool:
+        """Whether this is a write refused because a value that must be
+        unique is already there."""
+        return self.problem_code == "not_unique"
+
+    @property
+    def is_missing_reference(self) -> bool:
+        """Whether this is a write refused because it refers to a row that
+        is not there."""
+        return self.problem_code == "missing_reference"
+
+    @property
+    def is_still_referenced(self) -> bool:
+        """Whether this is a delete refused because other rows still refer
+        to the row."""
+        return self.problem_code == "still_referenced"
+
+    @property
+    def is_check_failed(self) -> bool:
+        """Whether this is a write refused by a schema's check."""
+        return self.problem_code == "check_failed"
+
 
 class OwlUnreachable(OwlError):
     """The server could not be reached, or did not answer in time.

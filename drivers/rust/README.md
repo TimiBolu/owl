@@ -139,7 +139,8 @@ the driver waits a moment and sends the same request again, twice at most,
 and gives the answer of the one time it ran. An answer from the server,
 whatever its status, is never sent for again.
 
-A query marked `read_only` is sent once and carries no key. The server
+A query marked `read_only`, or `reads` (known not to write, and asking
+nothing of the server), is sent once and carries no key. The server
 does not keep reads, so sending one again after it ran out of time would
 only run it again. A query not marked so keeps the key and is sent again,
 since the driver cannot tell whether it writes.
@@ -174,6 +175,98 @@ queries.names(); // in the order the file gives them
 
 A name the file does not hold is an error.
 
+## Queries as functions
+
+`owlgen` reads that file and writes a Rust function for every query in it,
+with what the query takes and what it gives as Rust types:
+
+```bash
+cargo run -p owl-client --bin owlgen -- --queries queries.oql --out src/shopdb.rs
+```
+
+It asks an Owl server that holds the schema (`--url` and `--token`, or
+`OWL_URL` and `OWL_TOKEN`) what each query takes and gives. For a file
+with `open_orders` and `order_count` it writes:
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct OpenOrdersParams {
+    pub who: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct OpenOrdersRow {
+    pub id: String,
+    pub customer: String,
+    pub items: Vec<OpenOrdersRowItems>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub placed: String,
+    pub stock: i64,
+    pub total: f64,
+}
+
+pub struct OpenOrdersRowItems {
+    pub sku: String,
+    pub qty: i64,
+}
+
+/// Orders of one customer, largest first.
+pub async fn open_orders(db: &impl Querier, p: &OpenOrdersParams) -> Result<Vec<OpenOrdersRow>, Error>
+
+pub async fn order_count(db: &impl Querier) -> Result<OrderCountRow, Error>
+```
+
+```rust
+mod shopdb;
+
+let orders = shopdb::open_orders(&db, &shopdb::OpenOrdersParams { who: "c1".into() }).await?;
+for order in &orders {
+    println!("{} {} {}", order.id, order.total, order.placed);
+}
+```
+
+The file is a module of your crate, which needs `owl-client`, `serde`
+with `derive`, and `serde_json`. It is written through `rustfmt` when that
+is installed.
+
+- **The queries stay in OQL**, in the one file every language reads.
+  Nothing here builds a query, and there are no models: the schema is the
+  database's.
+- **A mistake is found when the code is made.** A query the schema does
+  not accept stops `owlgen`, with the server's words: `open_orders:
+  'orders' has no field or relationship 'totl'. Did you mean 'total'?`,
+  and no file is written. A parameter misspelt in Rust does not compile,
+  nor does one left out, unless the rest are asked for with
+  `..Default::default()`.
+- **`db` is the client or a transaction.** Each function takes a
+  `Querier`, which a `Client` and a `Transaction` both are.
+- **One row or many.** A query that gives one row at most (it ends in
+  `first()` or `count()`, inserts or upserts one row, or asks by `id`)
+  returns the row, and `Error::NoRow` when there is none.
+- **A query that reads is sent as one.** The server says which queries
+  write. The others are run with `QueryOptions::new().reads(true)`: they
+  carry no idempotency key and are sent once. Unlike `read_only`, `reads`
+  asks nothing of the server.
+- **Types.** `String` is `String`, `Integer` `i64`, `Float` `f64`,
+  `Boolean` `bool`, `DateTime` a `String` of RFC 3339 text (the driver
+  depends on no time library), a reference the `String` id it points at,
+  `List(T)` a `Vec`, `Optional(T)` an `Option`, a vector `Vec<f32>`, and an
+  object a struct of its own, named after the field it is in. A type the
+  server cannot tell is `serde_json::Value`, and a query whose rows it
+  cannot tell returns them as `Vec<serde_json::Value>`.
+
+The file also has `verify(&db)`. Call it when the program starts: it asks
+the server about every query again and says which ones the schema no
+longer accepts, or now takes or gives something else, as
+`Error::QueriesChanged`. Then the schema has moved on and the file is to
+be made again.
+
+`owl_client::many` and `owl_client::one` are what the functions are
+written with, and do the same for a statement you hold yourself.
+`db.checked(text)` is what `owlgen` asks: the answer of `check` as a
+`Checked`, whose `signature()` is the one line `verify` compares.
+
 ## The rest
 
 `check(text)` says whether a statement would be accepted, without running
@@ -191,11 +284,23 @@ Every call gives `Result<_, owl_client::Error>`:
 | `Unreachable { url, reason }` | No answer came, also after a write was sent again; a query marked `read_only` was sent once. `code()` is `owl_unreachable`. |
 | `Encode`, `Decode` | The request could not be written as JSON, or the answer could not be read into the type asked for. |
 | `TransactionOver` | A commit on a transaction that is already over. |
+| `NoRow` | A statement that gives one row at most gave none: from `one` and the functions `owlgen` writes. |
+| `QueriesChanged` | From `verify`: the queries no longer fit the schema. Each line names a query and what changed. |
 | `UnknownQuery`, `ReadQueries` | From named queries. |
 
 `error.is_conflict()` tells a lost commit from any other failure, and
 `error.is_stale()` a replica that has not reached the commit asked for;
 `status()`, `code()` and `problem()` read the fields whatever the variant.
+
+What Owl refuses in a statement is told by kind. `error.problem_code()` is
+the `code` inside the server's `problem`, and empty for any other failure:
+
+| Method | `problem_code()` | When |
+| --- | --- | --- |
+| `is_not_unique()` | `not_unique` | A write of a value that must be unique and is already there. |
+| `is_missing_reference()` | `missing_reference` | A write that refers to a row that is not there. |
+| `is_still_referenced()` | `still_referenced` | A delete of a row that other rows still refer to. |
+| `is_check_failed()` | `check_failed` | A write refused by a schema's check. |
 
 ## Testing
 

@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::{Error, Transaction};
+use crate::{Checked, Error, Transaction};
 
 /// Talks to one owl-server. Clone it freely: the clones share one pool of
 /// connections.
@@ -64,9 +64,9 @@ impl Builder {
     /// time it ran. An answer from the server, whatever its status, is
     /// never sent for again.
     ///
-    /// A query marked [`QueryOptions::read_only`] carries no key and is
-    /// sent once: the server does not keep reads, so sending one again
-    /// would only run it again.
+    /// A query marked [`QueryOptions::read_only`] or
+    /// [`QueryOptions::reads`] carries no key and is sent once: the server
+    /// does not keep reads, so sending one again would only run it again.
     pub fn write_retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -102,6 +102,7 @@ impl Builder {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueryOptions {
     read_only: bool,
+    reads: bool,
     max_ms: Option<u64>,
     max_rows: Option<u64>,
     min_lsn: Option<u64>,
@@ -117,6 +118,16 @@ impl QueryOptions {
     /// [`Builder::write_retries`].
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Say the statement is known not to write. Outside a transaction it
+    /// is then sent once, with no `Idempotency-Key`, as one marked
+    /// [`QueryOptions::read_only`] is. Unlike that, it asks nothing of the
+    /// server: it changes only what the client does. The functions owlgen
+    /// writes use it for the statements the server said do not write.
+    pub fn reads(mut self, reads: bool) -> Self {
+        self.reads = reads;
         self
     }
 
@@ -261,9 +272,15 @@ impl Client {
     }
 
     /// Ask whether a statement would be accepted, without running it. The
-    /// answer is `{ok: true, collection, writes, parameters}` or
-    /// `{ok: false, problem}`; both are answers, not errors.
+    /// answer is `{ok: true, collection, writes, one, parameters, takes,
+    /// gives}` or `{ok: false, problem}`; both are answers, not errors.
     pub async fn check(&self, text: &str) -> Result<Value, Error> {
+        self.call(Method::POST, "/v1/check", Some(json!({ "query": text }))).await
+    }
+
+    /// The same as [`Client::check`], read into a [`Checked`]: whether the
+    /// statement is accepted and, if so, what it takes and gives.
+    pub async fn checked(&self, text: &str) -> Result<Checked, Error> {
         self.call(Method::POST, "/v1/check", Some(json!({ "query": text }))).await
     }
 
@@ -382,9 +399,10 @@ impl Client {
         }
         let body = Value::Object(body);
         // The server refuses a key on a statement inside a transaction,
-        // and keeps no read: one marked read only is sent once.
+        // and keeps no read: one marked read only, or known to read, is
+        // sent once.
         let answer: Rows<T> = match transaction {
-            None if !options.read_only => self.call_keyed("/v1/query", body).await.0?,
+            None if !options.read_only && !options.reads => self.call_keyed("/v1/query", body).await.0?,
             _ => self.call(Method::POST, "/v1/query", Some(body)).await?,
         };
         self.note_lsn(answer.lsn);
