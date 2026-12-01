@@ -1,0 +1,29 @@
+[package]
+name = "owl-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Owl driver for Rust: an async client for owl-server"
+
+[lib]
+name = "owl_client"
+path = "src/lib.rs"
+
+[features]
+default = []
+# For a server behind https. Off by default: a server on a private network
+# is plain HTTP, and a build that needs no TLS does not pay for it.
+rustls-tls = ["reqwest/rustls-tls"]
+
+[dependencies]
+# The HTTP client and its connection pool. No default features: no TLS, no
+# HTTP/2, no system proxy lookup.
+reqwest = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+# Objects keep the order they were written in, as Owl's rows do.
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

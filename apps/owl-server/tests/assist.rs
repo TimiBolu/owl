@@ -299,3 +299,28 @@ async fn a_model_s_query_is_held_to_its_budget_and_a_page_elsewhere_is_refused()
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_row_comes_back_with_its_fields_in_the_order_they_were_asked_for() {
+    let service = Service::start(Options::default()).await;
+    let asked = service
+        .ok("/v1/query", json!({ "query": r#"people.where { .id == "ada" }.select { name, level, boss: .manager.name, id }"# }))
+        .await;
+    assert_eq!(asked["rows"][0].to_string(), r#"{"name":"Ada","level":1,"boss":"Kim","id":"ada"}"#);
+
+    // A whole row, where no order was asked for, is in the order the
+    // catalogue lists its fields: the id, then the rest by name. An object
+    // inside a row is in the order it was written.
+    let whole = service.ok("/v1/query", json!({ "query": r#"people.where { .id == "ada" }"# })).await;
+    assert_eq!(whole["rows"][0].to_string(), r#"{"id":"ada","level":1,"manager":"kim","name":"Ada"}"#);
+    let nested = service
+        .ok("/v1/query", json!({ "query": r#"people.where { .id == "ada" }.select { who: { z: name, a: level } }"# }))
+        .await;
+    assert_eq!(nested["rows"][0].to_string(), r#"{"who":{"z":"Ada","a":1}}"#);
+
+    // Groups too: the keys, then what was worked out, as written.
+    let grouped = service
+        .ok("/v1/query", json!({ "query": "people.group_by { manager: .manager.name }.select { n: count(), manager }.sort { .n desc }.limit(1)" }))
+        .await;
+    assert_eq!(grouped["rows"][0].to_string(), r#"{"n":2,"manager":"Kim"}"#);
+}

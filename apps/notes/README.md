@@ -16,25 +16,37 @@ the means; the list of [what was found](#what-was-found) is the result.
 
 ## How it is put together
 
-| File | What it is |
+| Where | What it is |
 | --- | --- |
 | `schema.oql` | The five collections and two stored functions. |
 | `queries.oql` | Every question the app asks of Owl, by name. All four backends read this one file. |
 | `seed.json` | Four people, seven notebooks, fourteen notes, eleven links. |
-| `backends/python/server.py` | Standard library only. The reference. |
-| `backends/node/server.mjs` | Built-in modules only. |
-| `backends/go/main.go` | Standard library only. |
-| `backends/rust/src/main.rs` | axum, ureq and serde_json, which the workspace already had. |
-| `web/` | The page: plain HTML, CSS and JavaScript, no build step. Every backend serves it. |
+| `web/` | The page: Vite, React, TypeScript, Tailwind and TanStack Query. Built to `web/dist`, which every backend serves. |
+| `backends/python/` | FastAPI and Pydantic, on the Python driver. |
+| `backends/node/` | Fastify and TypeBox in TypeScript, on the TypeScript driver. |
+| `backends/go/` | Gin, on the Go driver. |
+| `backends/rust/` | axum and tower-http, on the Rust driver. |
 | `conformance.py` | One scenario run against every backend, and their answers compared. |
 
-The backends are thin on purpose. None holds a query of its own: a request
-becomes one or more named queries from `queries.oql`, sent with their values
-as parameters, and nothing is ever pasted into a query. What differs between
-the four is only how each language serves HTTP.
+The drivers are in [`drivers/`](../../drivers): `python`, `typescript`, `go`
+and `rust`. They have one shape: query with parameters and limits, insert,
+script, a transaction that is run again when another commit got there first,
+check, catalogue, backup, one error type that carries the server's failure
+unchanged, and named queries read from a file such as `queries.oql`. Each
+has its own README and tests that start a real server.
+
+A backend holds no query of its own, makes no HTTP call to Owl, has no retry
+loop and does not parse `queries.oql`: the driver does all of that. What is
+left in a backend is its framework's routing, the checks on what a client
+sent, the ids and the embedding.
 
 The Rust backend could link Owl in. It goes over the network like the other
 three, so that all four test the same thing.
+
+An earlier version of this app had no drivers and no frameworks: four
+single-file backends on each language's standard library and a hand-written
+page. It passed the same conformance run. This version exists because that
+one left too much for each backend to do.
 
 ## Running it
 
@@ -48,19 +60,35 @@ cargo run -p owl-server -- --data notes.owl --listen 127.0.0.1:7979 --token note
 python3 apps/notes/load_schema.py
 ```
 
-Then any or all of the backends, each in its own terminal:
+Build the page once (and again after changing it):
 
 ```bash
-python3 apps/notes/backends/python/server.py
+cd apps/notes/web && pnpm install && pnpm build
 ```
 
-```bash
-node apps/notes/backends/node/server.mjs
-```
+Then any or all of the backends, each in its own terminal. Each backend's
+own README has the detail.
+
+Python (3.10 or later), from `apps/notes/backends/python`:
 
 ```bash
-cd apps/notes/backends/go && go run .
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m notes_backend
 ```
+
+Node, after building the driver in `drivers/typescript` with
+`pnpm install && pnpm build`, from `apps/notes/backends/node`:
+
+```bash
+pnpm install && pnpm build && pnpm start
+```
+
+Go, from `apps/notes/backends/go`:
+
+```bash
+go run .
+```
+
+Rust, from the repository root:
 
 ```bash
 cargo run -p notes-rust
@@ -68,9 +96,10 @@ cargo run -p notes-rust
 
 Open any of them, for example <http://127.0.0.1:8711>. The page seeds the
 database the first time, and its Backend menu switches between the four
-without reloading. Each backend reads `PORT`, `OWL_URL` and `OWL_TOKEN`, and
-`NOTES_APP` for where this folder is. The token above is a made-up value for
-a server on your own machine.
+without reloading. Each backend reads `PORT` (8711 to 8714 by default, in
+the order above), `OWL_URL` and `OWL_TOKEN`, and `NOTES_APP` for where this
+folder is. The token above is a made-up value for a server on your own
+machine.
 
 To hold the four to one another:
 
@@ -78,7 +107,7 @@ To hold the four to one another:
 python3 apps/notes/conformance.py http://127.0.0.1:8711 http://127.0.0.1:8712 http://127.0.0.1:8713 http://127.0.0.1:8714
 ```
 
-It checks 72 answers on each, including six writers changing one note at
+It checks 73 answers on each, including six writers changing one note at
 once, and then compares the backends answer by answer. It expects the notes
 as they were seeded and leaves them so; run it before changing notes by hand.
 
@@ -193,24 +222,43 @@ A note's text is its title, body and tags, joined by spaces.
 | --- | --- | --- |
 | 1 | A walk from a single referenced row (`.notebook.walk(.parent)`) gave one object instead of a list. | Bug in the engine. Fixed here, with a test. |
 | 2 | A query naming a function that does not exist came back from the server as `500 internal` with "Generic error:" in front. It is the caller's mistake. | Fixed here: `422 rejected`, with a test. |
-| 3 | Rows come back with their fields in alphabetical order, not the order of the `select`. The console's table cannot show columns as they were asked for. | Open. |
+| 3 | Rows came back with their fields in alphabetical order, not the order of the `select`, so the console's table could not show columns as they were asked for. | Fixed after the app was built: a row is written in the order asked for, with a test. A whole row, where no order is asked for, is its id and then the rest by name. |
 | 4 | Two `now()` defaults in one insert differ by microseconds, so a new note's `created` and `updated` are not equal. | Open. |
 | 5 | `nearest` with a null query vector is a type error, not an empty answer. The backends carry a `has_vector` check to avoid asking. | Open; arguably right, but every caller must know. |
 | 6 | Owl makes no embeddings, so four backends had to agree on one to the last bit. | By design. This is the largest cost in the app, and the conformance run is what holds it together. |
 | 7 | `.explain()` on a query with a walk says only "scan notebooks and apply 1 operation(s) in order". | Open; thin, not wrong. |
 | 8 | There is no way to say "load this schema unless it is there". `load_schema.py` is run once by hand on a new database. Running it twice was not tried. | Not tested. |
+| 9 | A failure's `message` carries an engine prefix ("Reference error: ", "Schema validation error: ") while `problem.message` is the clean sentence. A client that shows `message` to a person shows the prefix. | Open. |
+| 10 | A type error names neither the field nor the parameter: "Expected Reference, got Integer". A refused delete's `problem` only repeats the message, with nothing a program can act on. | Open. |
+| 11 | A write has no idempotency key. If the connection drops after a statement was sent, a client cannot tell whether it ran, so no driver retries a write. | Open. |
+| 12 | A transaction whose client goes away stays open until the server's idle expiry, 60 seconds by default. | Open; by design, but worth knowing. |
+| 13 | Through a JavaScript backend a whole float loses its `.0` and an integer past 2^53 would lose digits, because JSON numbers become one JavaScript type. | A limit of JSON in JavaScript, not of Owl. |
+| 14 | `check`, `catalogue`, `backup`, `health` and the report `script` gives back have no written, stable shape, so the drivers return most of them as plain JSON. | Open. |
+| 15 | The server prints a summary with emoji on every `/v1/script`, which fills a test run's output. | Open; cosmetic. |
 
-Two things that looked like Owl and were not: the Rust HTTP client failed now
-and then on macOS when it reused a connection, and is told not to; and the
-conformance run at first left a trace on a seeded note, which made the
-backends seem to disagree.
+Findings 9 to 15 came from writing the four drivers. None of them stopped
+the work: every driver's tests and every backend's conformance run passed
+against the server as it is.
+
+Two things that looked like Owl and were not, both in the first version: its
+Rust HTTP client failed about once in ninety concurrent writes on macOS,
+because it set a socket timeout on a connection the server had finished
+with; and the conformance run at first left a trace on a seeded note, which
+made the backends seem to disagree.
 
 ### What was not checked
 
-- The page was used by hand in the browser through the Python and Rust
-  backends. Served by Node and by Go it loads and lists the notes, and both
-  were held to the same answers by the conformance run, but they were not
-  clicked through.
-- Fourteen notes say nothing about speed. Every request answered in well
-  under 50 ms on this laptop, and that is all that can be said.
+- The page was used by hand in the browser at desktop and phone width: read
+  through the Python backend, a note written, ticked and untagged through
+  Node, searched through Go, and the insights, console, backup, a refused
+  notebook delete and the note's delete through Rust. Not every action was
+  tried on every backend; the conformance run is what holds them to one
+  another.
+- The four backends do not treat a malformed request identically. A field
+  of the wrong kind (`"title": 5`) is a 400 in all four, but the message
+  differs, and Python and Go read it as an empty title where Node and Rust
+  name the field. A trailing slash on a path is accepted by some and not by
+  others. The conformance run does not cover these.
+- The drivers were tested over plain HTTP only; none was tried over TLS.
+- Fourteen notes say nothing about speed.
 - `/mcp` was not used.

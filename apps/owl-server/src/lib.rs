@@ -22,6 +22,10 @@
 //! `conflict` applied nothing: another commit changed a document the
 //! transaction wrote, and the client runs the transaction again.
 //!
+//! A row is a JSON object with its fields in the order the statement asked
+//! for them. A whole row, where none was asked for, is its id and then the
+//! rest by name.
+//!
 //! Every failure is `{"error": {"code": .., "message": ..}}`. One of a
 //! statement also carries `"problem"`: the same failure as data a program
 //! can act on, with where it is and which names do exist.

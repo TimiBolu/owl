@@ -1,0 +1,28 @@
+{
+  "name": "notes-node",
+  "version": "0.2.0",
+  "private": true,
+  "description": "The notes backend in Node.js: Fastify and TypeScript over the Owl driver.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/server.js",
+    "dev": "tsc && node dist/server.js"
+  },
+  "dependencies": {
+    "@fastify/cors": "11.4.3",
+    "@fastify/static": "11.0.0",
+    "@fastify/type-provider-typebox": "6.3.0",
+    "fastify": "5.12.8",
+    "owl-client": "link:../../../../drivers/typescript",
+    "typebox": "1.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "25.9.12",
+    "typescript": "7.0.2"
+  }
+}

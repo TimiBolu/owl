@@ -49,6 +49,7 @@ func start(t testing.TB) *owl.Client {
 		"--listen", address,
 		"--token", token,
 		"--max-gib", "1",
+		"--backup-dir", filepath.Join(t.TempDir(), "backups"),
 		"--transaction-idle-seconds", "1")
 	server.Stdout, server.Stderr = os.Stderr, os.Stderr
 	if err := server.Start(); err != nil {

@@ -1,0 +1,149 @@
+# Owl driver for TypeScript
+
+A client for [owl-server](../../apps/owl-server), for Node.js 22.18 or later.
+It uses the built-in `fetch` and has no dependencies.
+
+The package is not published. Build it here and depend on the folder:
+
+```bash
+pnpm install && pnpm build
+```
+
+```json
+{ "dependencies": { "owl-client": "link:../path/to/drivers/typescript" } }
+```
+
+```ts
+import { Client } from "owl-client";
+
+const db = new Client("http://127.0.0.1:7878", { token: process.env.OWL_TOKEN });
+
+// Declare the schema once.
+await db.script(`
+  schema customers { id: String, name: String }
+  schema orders { id: String, customer: Ref(customers), total: Float, stock: Integer = 0 }
+`);
+
+// Insert plain objects. A reference is the id it points at.
+const ids = await db.insert("orders", [{ id: "o1", customer: "c1", total: 12.5 }]);
+
+// Name the shape of a row to have the rows typed. Values go in parameters.
+interface Order { id: string; customer: string; total: number; stock: number }
+const orders = await db.query<Order>(
+  `orders.where { .customer == $who && .total >= $least }.sort { .id.asc }`,
+  { who: "c1", least: 10 },
+);
+
+// Or leave it out: a row is then a Record<string, unknown>.
+const rows = await db.query(`orders.select { id, who: .customer.name }`);
+```
+
+The shape given to `query<Row>` is taken on trust; nothing checks the rows
+against it. A row's fields are in the order the query asked for them, and a
+row passed on with `JSON.stringify` keeps that order.
+
+A query can be held to reading, and to a budget of time and rows:
+
+```ts
+await db.query(typed, undefined, { readOnly: true, maxMs: 2000, maxRows: 5000 });
+```
+
+`check(text)` says whether a statement would be accepted without running it,
+`catalogue()` says what is in the database, `backup()` takes a backup into
+the server's backup directory, and `health()` says the server is up.
+
+## Writes that must not be lost
+
+One statement is atomic by itself, so most updates need no transaction:
+
+```ts
+// Takes one from stock only if there is one. rows.length says whether it did.
+const rows = await db.query(
+  `orders.where { .id == $id && .stock > 0 }.update { stock: .stock - 1 }`,
+  { id: "o1" },
+);
+```
+
+To make several statements one step, hand the work to `transaction`. It
+commits what the function did, rolls back if the function throws, and runs
+the function again if another commit got there first:
+
+```ts
+await db.transaction(async (tx) => {
+  const [a, b] = await tx.query<Account>(
+    `accounts.where { .id == $a || .id == $b }.sort { .id.asc }`, { a: from, b: to });
+  await tx.query(`accounts.where { .id == $id }.update { balance: $v }`, { id: from, v: a.balance - amount });
+  await tx.query(`accounts.where { .id == $id }.update { balance: $v }`, { id: to, v: b.balance + amount });
+});
+```
+
+Because the function may run more than once, it must read what it needs
+afresh each time and must not send an email or charge a card inside it. It
+runs up to three times; `new Client(url, { transactionAttempts: n })` changes
+that. When every attempt loses, the conflict is thrown. `transaction` gives
+back what the function returned.
+
+`begin()`, `tx.commit()` and `tx.rollback()` are there for when you need to
+hold the transaction yourself.
+
+## Failures
+
+A failure reported by the server is thrown as an `OwlError`, unchanged: the
+HTTP `status`, the server's `code` (`conflict`, `rejected`, `parse_error`,
+`invalid_request`, `read_only`, `over_budget`, `no_such_transaction`,
+`unauthorized`, `not_found`, `internal`), its `message`, and for a statement
+its `problem`: where the mistake is, the name that was probably meant, and
+the names that do exist.
+
+`isConflict(error)`, or `error.isConflict`, tells a lost commit from any
+other failure.
+
+When the server cannot be reached, or `timeoutMs` passes without an answer,
+the error is an `OwlUnreachableError`: an `OwlError` with the code
+`owl_unreachable` and the status 0. Whether a write that was on its way was
+applied is then not known.
+
+## Queries kept in a file
+
+`loadQueries(path)` reads queries by name from a file, so that an
+application holds no query text of its own:
+
+```
+-- name: recent_orders
+-- Other lines that start with two dashes are comments.
+orders.sort { .placed.desc }.limit($n)
+
+-- name: orders_of
+orders.where { .customer == $who }
+```
+
+```ts
+import { loadQueries } from "owl-client";
+
+const queries = loadQueries("queries.oql");
+const rows = await db.query(queries.get("recent_orders"), { n: 10 });
+queries.names; // ["recent_orders", "orders_of"], in file order
+```
+
+A query starts at its `-- name:` line and runs to the next one, trimmed.
+`get` throws an `UnknownQueryError` for a name the file does not have.
+`Queries.parse(text)` does the same from text already in hand.
+
+## What to know about numbers
+
+Rows are read with `JSON.parse`, so every number is a JavaScript `number`: a
+whole number beyond 2^53 loses its last digits, and a float that happens to
+be whole (`40.0`) is written back out as `40`.
+
+## Testing
+
+The tests start a real server. Build it first, or name one with
+`OWL_SERVER_BIN`:
+
+```bash
+cargo build -p owl-server
+```
+
+```bash
+pnpm typecheck && pnpm test
+```
