@@ -19,7 +19,7 @@ use owl_db::schema::{FieldType, Schema};
 use owl_db::simulation::SimulatedFileSystem;
 use owl_db::storage::DocumentStore;
 use owl_db::storage_engine::{
-    AutoCheckpointPolicy, MemoryObjectStore, ObjectFileSystem, ObjectStore, RustStore, S3Config, S3Faults,
+    AutoCheckpointPolicy, MemoryObjectStore, ObjectFileSystem, ObjectStore, Published, RustStore, S3Config, S3Faults,
     S3ObjectStore, SimulatedS3, WriteOperation,
 };
 use owl_db::{Document, Value};
@@ -248,6 +248,11 @@ struct Run {
     /// a publication was cut off, of either that one or the one before.
     /// `None` is a database never published.
     published: Vec<Option<Rows>>,
+    /// A reader kept open for the whole run, where the writer ships its
+    /// log, which catches up from that log between publications. And how
+    /// many readers there have been, for a new machine each time.
+    live: Option<RustStore>,
+    readers: u64,
 }
 
 /// What may go wrong with the disk, besides losing power.
@@ -335,6 +340,8 @@ impl Run {
             },
             layer: None,
             published: vec![None],
+            live: None,
+            readers: 0,
         }
     }
 
@@ -525,6 +532,64 @@ impl Run {
             return Err(self.fail(message));
         }
         self.published = vec![found];
+        self.check_live_reader()
+    }
+
+    /// Where the writer ships its log, a reader that stays open follows
+    /// it: caught up, it holds everything acknowledged, published or not.
+    ///
+    /// It is the same reader from one check to the next, through the
+    /// writer's crashes and through take-overs, so anything it once
+    /// applied that was not to count, such as a piece of log a replaced
+    /// writer put, shows as rows that differ. It is opened afresh only
+    /// when it is behind the newest publication, whose log has been
+    /// deleted from the object store by then.
+    fn check_live_reader(&mut self) -> Result<(), String> {
+        if !self.ships_its_log() {
+            return Ok(());
+        }
+        let Some(objects) = self.objects.clone() else {
+            return Ok(());
+        };
+        for attempt in 0..2 {
+            if self.live.is_none() {
+                self.readers += 1;
+                let machine = Arc::new(SimulatedFileSystem::new(
+                    self.seed ^ 0x11fe_7ead ^ self.readers.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                ));
+                let filesystem = match ObjectFileSystem::reader(machine, objects.clone(), "", DATABASE, 1 << 20) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(self.fail(format!("a live reader cannot fetch the publication: {error}"))),
+                    Ok((filesystem, _)) => filesystem,
+                };
+                let reader = RustStore::new_with_fs(Path::new(DATABASE), 1 << 30, filesystem)
+                    .map_err(|error| self.fail(format!("a live reader cannot open the publication: {error}")))?;
+                reader.set_read_only(true);
+                self.live = Some(reader);
+            }
+            let reader = self.live.as_ref().expect("opened above");
+            let caught_up = ObjectFileSystem::catch_up_reader(objects.as_ref(), DATABASE, reader)
+                .map_err(|error| error.to_string());
+            let found = read(reader);
+            let at = reader.committed_lsn();
+            let behind = Published::newest(objects.as_ref(), DATABASE)
+                .ok()
+                .flatten()
+                .is_some_and(|published| at < published.committed_lsn);
+            match (caught_up, found) {
+                (Ok(_), Ok(found)) if found == self.rows => return Ok(()),
+                // Behind the publication: its log is gone, so open again.
+                _ if behind && attempt == 0 => self.live = None,
+                (Err(error), _) => return Err(self.fail(format!("a live reader cannot catch up: {error}"))),
+                (_, Err(error)) => return Err(self.fail(format!("a live reader: {error}"))),
+                (Ok(_), Ok(found)) => {
+                    return Err(self.fail(format!(
+                        "a live reader, caught up to commit {at}, does not hold what was acknowledged: {}",
+                        difference(&self.rows, &found)
+                    )))
+                }
+            }
+        }
         Ok(())
     }
 

@@ -13,8 +13,8 @@ pub enum Error {
         status: u16,
         /// What kind of failure it is: `conflict`, `rejected`,
         /// `parse_error`, `invalid_request`, `read_only`, `over_budget`,
-        /// `no_such_transaction`, `unauthorized`, `not_found` or
-        /// `internal`.
+        /// `no_such_transaction`, `stale_replica`, `unauthorized`,
+        /// `not_found` or `internal`.
         code: String,
         /// The server's account of it.
         message: String,
@@ -24,10 +24,10 @@ pub enum Error {
     },
 
     /// No answer came: the server is not there, the connection broke, or
-    /// the request ran out of time. A write outside a transaction, or a
-    /// commit, has by then been sent again as often as
+    /// the request ran out of time. A statement or insert outside a
+    /// transaction, or a commit, has by then been sent again as often as
     /// [`crate::Builder::write_retries`] allows; it may or may not have
-    /// been applied.
+    /// been applied. A query marked read only was sent once.
     #[error("the Owl server at {url} did not answer: {reason}")]
     Unreachable { url: String, reason: String },
 
@@ -63,6 +63,14 @@ impl Error {
     /// the transaction again from the start is the remedy.
     pub fn is_conflict(&self) -> bool {
         matches!(self, Error::Server { code, .. } if code == "conflict")
+    }
+
+    /// Whether the server has not reached the commit the query asked for
+    /// with [`crate::QueryOptions::min_lsn`]: a replica still behind the
+    /// writer. Nothing ran. Asking again a moment later, or asking the
+    /// writer, is the remedy.
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Error::Server { code, .. } if code == "stale_replica")
     }
 
     /// Whether the server could not be reached at all.

@@ -20,7 +20,8 @@ export interface ClientOptions {
   transactionAttempts?: number;
   /**
    * How many more times a write is sent when the server gave no answer.
-   * The default is 2; 0 sends it once. See `Client.query`.
+   * The default is 2; 0 sends it once. A query marked `readOnly` is always
+   * sent once. See `Client.query`.
    */
   writeRetries?: number;
   /** Give up on a request after this long. The default is to wait. */
@@ -30,8 +31,17 @@ export interface ClientOptions {
 }
 
 export interface QueryOptions {
-  /** Refuse the statement if it would write. */
+  /**
+   * Refuse the statement if it would write. Outside a transaction, a
+   * statement so marked is sent once, with no idempotency key.
+   */
   readOnly?: boolean;
+  /**
+   * Answer only from a server that has reached this commit number, such as
+   * another client's `lastLsn`. A server that has not refuses with
+   * `stale_replica` (see `isStale`), and the query is not sent again.
+   */
+  minLsn?: number;
   /** Stop the statement if it runs longer than this. */
   maxMs?: number;
   /** Stop the statement if it reads more rows than this. */
@@ -82,6 +92,8 @@ class Transport {
   readonly #timeoutMs: number | undefined;
   readonly #fetch: typeof globalThis.fetch;
   readonly #retries: number;
+  /** The highest `lsn` in any answer so far. */
+  lastLsn = 0;
 
   constructor(url: string, options: ClientOptions) {
     this.base = url.replace(/\/+$/, "");
@@ -96,8 +108,9 @@ class Transport {
    * With `safeToRepeat`, the request carries a new idempotency key, and is
    * sent again with the same key when the server gives no answer: the
    * server runs a write once however many times it arrives. Only a query
-   * or insert outside a transaction, and a commit, may carry a key. An
-   * answer from the server, whatever its status, is never sent again.
+   * not marked read-only or an insert, outside a transaction, and a commit,
+   * may carry a key. An answer from the server, whatever its status, is
+   * never sent again.
    */
   async call<Answer>(method: "GET" | "POST", path: string, body?: unknown, safeToRepeat = false): Promise<Answer> {
     const headers: Record<string, string> = {};
@@ -130,11 +143,15 @@ class Transport {
       if (sent > 0) answeredOnRetry.add(failure);
       throw failure;
     }
+    let answer: Answer;
     try {
-      return JSON.parse(text) as Answer;
+      answer = JSON.parse(text) as Answer;
     } catch (cause) {
       throw new OwlError(response.status, "internal", `the server's answer is not JSON: ${text.slice(0, 200)}`, undefined, { cause });
     }
+    const lsn = (answer as { lsn?: unknown } | null)?.lsn;
+    if (typeof lsn === "number" && lsn > this.lastLsn) this.lastLsn = lsn;
+    return answer;
   }
 
   query<R>(transaction: number | undefined, text: string, params?: Params, options?: QueryOptions): Promise<R[]> {
@@ -144,7 +161,10 @@ class Transport {
     if (options?.readOnly !== undefined) body["read_only"] = options.readOnly;
     if (options?.maxMs !== undefined) body["max_ms"] = options.maxMs;
     if (options?.maxRows !== undefined) body["max_rows"] = options.maxRows;
-    return this.call<{ rows: R[] }>("POST", "/v1/query", body, transaction === undefined).then((answer) => answer.rows);
+    if (options?.minLsn !== undefined) body["min_lsn"] = options.minLsn;
+    // The server does not keep a read, so one sent again would only run again.
+    const safeToRepeat = transaction === undefined && options?.readOnly !== true;
+    return this.call<{ rows: R[] }>("POST", "/v1/query", body, safeToRepeat).then((answer) => answer.rows);
   }
 
   insert(transaction: number | undefined, collection: string, documents: readonly object[]): Promise<string[]> {
@@ -244,6 +264,17 @@ export class Client {
     return this.#transport.base;
   }
 
+  /**
+   * The number of the database's last commit, as of the latest answer this
+   * client has had to a statement or insert outside a transaction, or to a
+   * commit: the highest seen, and 0 before any. A write this client made
+   * is that commit or an earlier one, so a query sent to another server
+   * with `minLsn` set to this is answered with the write in it.
+   */
+  get lastLsn(): number {
+    return this.#transport.lastLsn;
+  }
+
   /** Whether the server is up, and its version. Needs no token. */
   health(): Promise<Health> {
     return this.#transport.call<Health>("GET", "/v1/health");
@@ -258,7 +289,8 @@ export class Client {
    * `writeRetries` more times. The server runs a write once however many
    * times it arrives, and gives the first answer again. The same holds for
    * `insert` and for a commit, but not for a statement inside a
-   * transaction.
+   * transaction, nor for one marked `readOnly`: the server does not keep
+   * a read, so that is sent once, with no key.
    */
   query<R = Row>(text: string, params?: Params, options?: QueryOptions): Promise<R[]> {
     return this.#transport.query<R>(undefined, text, params, options);

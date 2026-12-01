@@ -65,6 +65,29 @@ let limits = QueryOptions::new().read_only(true).max_ms(2000).max_rows(5000);
 let rows: Vec<Row> = db.query_with(typed_by_a_person, (), limits).await?;
 ```
 
+## Reading your own write from a replica
+
+Every answer to a query or insert outside a transaction, and to a commit,
+carries the number of the database's last commit. The client keeps the
+highest it has seen, and `last_lsn()` gives it: nought before any, and
+after a write a number at or past that write's own commit.
+
+A query can ask for a server that has reached a commit, with `min_lsn`. A
+replica that has not yet reached it refuses, and `error.is_stale()` holds.
+The driver does not ask again by itself: wait a moment, or ask the writer.
+
+```rust
+let writer = Client::builder("http://writer:7878").token(token).build();
+let replica = Client::builder("http://replica:7878").token(token).build();
+
+writer.insert("orders", [order]).await?;
+let after = QueryOptions::new().read_only(true).min_lsn(writer.last_lsn());
+let rows: Vec<Row> = match replica.query_with("orders.count()", (), after).await {
+    Err(error) if error.is_stale() => writer.query("orders.count()", ()).await?,
+    answer => answer?,
+};
+```
+
 ## Writes that must not be lost
 
 One statement is atomic by itself, so most updates need no transaction:
@@ -116,6 +139,11 @@ the driver waits a moment and sends the same request again, twice at most,
 and gives the answer of the one time it ran. An answer from the server,
 whatever its status, is never sent for again.
 
+A query marked `read_only` is sent once and carries no key. The server
+does not keep reads, so sending one again after it ran out of time would
+only run it again. A query not marked so keeps the key and is sent again,
+since the driver cannot tell whether it writes.
+
 ```rust
 // Send a write once only; nought turns the retry off.
 let db = Client::builder(url).write_retries(0).build();
@@ -125,7 +153,7 @@ A commit sent again may be answered `no_such_transaction`. The commit was
 then not made and nothing was applied; `transaction` runs the closure
 again, as it does after a conflict, and a `commit` of your own returns the
 error. Statements inside a transaction, `begin`, `rollback` and `script`
-are sent once, as before.
+are sent once.
 
 ## Named queries
 
@@ -159,13 +187,14 @@ Every call gives `Result<_, owl_client::Error>`:
 
 | Variant | When |
 | --- | --- |
-| `Server { status, code, message, problem }` | The server answered with a failure. The fields are the server's, unchanged. `code` is one of `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `unauthorized`, `not_found`, `internal`. `problem` is the failure as data, when it is one of a statement; `error.problem()` reads it. |
-| `Unreachable { url, reason }` | No answer came, also after a write was sent again. `code()` is `owl_unreachable`. |
+| `Server { status, code, message, problem }` | The server answered with a failure. The fields are the server's, unchanged. `code` is one of `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `unauthorized`, `not_found`, `internal`. `problem` is the failure as data, when it is one of a statement; `error.problem()` reads it. |
+| `Unreachable { url, reason }` | No answer came, also after a write was sent again; a query marked `read_only` was sent once. `code()` is `owl_unreachable`. |
 | `Encode`, `Decode` | The request could not be written as JSON, or the answer could not be read into the type asked for. |
 | `TransactionOver` | A commit on a transaction that is already over. |
 | `UnknownQuery`, `ReadQueries` | From named queries. |
 
-`error.is_conflict()` tells a lost commit from any other failure;
+`error.is_conflict()` tells a lost commit from any other failure, and
+`error.is_stale()` a replica that has not reached the commit asked for;
 `status()`, `code()` and `problem()` read the fields whatever the variant.
 
 ## Testing

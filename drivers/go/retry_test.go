@@ -403,3 +403,38 @@ func TestRetriesAgainstNothing(t *testing.T) {
 		t.Fatalf("requests: %v", w.to(""))
 	}
 }
+
+func TestAReadOnlyQueryIsSentOnce(t *testing.T) {
+	db, ctx := shop(t)
+
+	// Its answer lost, it is not sent again and carries no key.
+	w := &wire{lose: firstAnswerTo("/v1/query")}
+	lossy := over(db, w)
+	_, err := lossy.Query(ctx, `orders.count()`, nil, owl.ReadOnly())
+	if !owl.IsUnreachable(err) || !errors.Is(err, errLost) {
+		t.Fatalf("got %v", err)
+	}
+	if tries := w.to("/v1/query"); len(tries) != 1 || tries[0].key != "" {
+		t.Fatalf("tries: %v", tries)
+	}
+
+	// One that arrives is answered as any other, by each way of asking.
+	if rows, err := lossy.Query(ctx, `orders.count()`, nil, owl.ReadOnly()); err != nil || len(rows) != 1 {
+		t.Fatalf("read only: %v %v", rows, err)
+	}
+	if rows, err := lossy.QueryRaw(ctx, `orders.count()`, nil, owl.ReadOnly()); err != nil || len(rows) != 1 {
+		t.Fatalf("read only: %v %v", rows, err)
+	}
+	var counts []map[string]any
+	if err := lossy.QueryInto(ctx, &counts, `orders.count()`, nil, owl.ReadOnly()); err != nil || len(counts) != 1 {
+		t.Fatalf("read only: %v %v", counts, err)
+	}
+	// The same query without the mark carries a key.
+	if _, err := lossy.Query(ctx, `orders.count()`, nil); err != nil {
+		t.Fatal(err)
+	}
+	tries := w.to("/v1/query")
+	if len(tries) != 5 || tries[1].key != "" || tries[2].key != "" || tries[3].key != "" || tries[4].key == "" {
+		t.Fatalf("tries: %v", tries)
+	}
+}

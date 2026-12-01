@@ -31,11 +31,11 @@ you do not trust.
 | Request | Body | Answer |
 |---|---|---|
 | `GET /v1/health` | | `{"status": "ok", "version": ..}` |
-| `POST /v1/query` | `{"query": "..", "params": {..}, "transaction": id}` | `{"rows": [..]}` |
-| `POST /v1/insert` | `{"collection": "..", "documents": [..], "transaction": id}` | `{"inserted": n, "ids": [..]}` |
+| `POST /v1/query` | `{"query": "..", "params": {..}, "transaction": id}` | `{"rows": [..], "lsn": n}` |
+| `POST /v1/insert` | `{"collection": "..", "documents": [..], "transaction": id}` | `{"inserted": n, "ids": [..], "lsn": n}` |
 | `POST /v1/script` | `{"source": ".."}` | counts of what ran |
 | `POST /v1/transactions` | `{}` | `{"transaction": id}` |
-| `POST /v1/transactions/{id}/commit` | `{}` | `{"committed": true}` |
+| `POST /v1/transactions/{id}/commit` | `{}` | `{"committed": true, "lsn": n}` |
 | `POST /v1/transactions/{id}/rollback` | `{}` | `{"rolled_back": true}` |
 | `POST /v1/backups` | `{}` | `{"name": .., "committed_lsn": n, "files": n, "bytes": n}` |
 | `GET /v1/catalogue` | | what is in the database; see below |
@@ -54,6 +54,10 @@ you do not trust.
   its target.
 - **`/v1/script`** runs schema declarations, functions and statements in
   order. It is how a schema is created or changed.
+- **`lsn`** is the number of the database's last commit when the answer
+  was given. A write's own commit is that one or an earlier one. An answer
+  inside a transaction has none: nothing is committed until the commit,
+  whose answer carries it.
 - **A write can be sent again.** With an `Idempotency-Key` header it is
   made once however many times it arrives; see
   [Sending a write again](#sending-a-write-again).
@@ -218,6 +222,11 @@ for each write. A random one is enough.
 
 Each keyed write stores one small document more, in a collection of the
 server's own that the catalogue does not list, until it is forgotten.
+Forgetting looks at every answer kept, a chunk at a time, twenty-four
+times in the time one is kept: hourly, by default. It holds only the ids
+of the old ones and deletes them a few thousand to a commit. Thirty
+thousand old answers took two seconds to forget on a laptop, in a debug
+build.
 
 The Go, Python, TypeScript and Rust drivers send a key with every write
 made outside a transaction and with every commit, and send it again
@@ -307,17 +316,23 @@ only once it is there. Two things follow.
 - A reader started with the flag applies the shipped log each time it
   looks, so it follows the writer commit by commit between publications.
 
-The price is that every commit waits for a put to the object store. A
+The price is that every commit waits for a put to the object store, and
+for a look at the pointer after it, which is how a writer that has been
+replaced finds out before it acknowledges. With a directory as the object
+store, on a laptop, one update at a time took about 15 ms with the flag
+and 5 ms without: the put there is two more syncs to disk. Against S3 it
+is two requests to the bucket for each commit, or for each group of
+commits made at once, and has not been measured. A
 writer that has been replaced may still put a piece of its log before it
 finds out; the new writer records in the pointer where it began, and
 nothing a replaced writer put after that is ever applied. Shipped log that
 a publication has covered is deleted when it is published.
 
 `/v1/query` takes `"min_lsn": n`. A server that has not reached commit `n`
-answers `503` with the code `stale_replica`. No answer yet tells a client
-the number of the commit its write made, so this is of use only to a
-program that learns the number some other way, such as from a backup's
-`committed_lsn`.
+answers `503` with the code `stale_replica`. Every answer to a write
+carries `"lsn"`, the commit number to ask for: a client that wrote to the
+writer sends it as `min_lsn` to a reader, and is either given an answer
+that holds its write or told to ask again.
 
 ```bash
 owl-server --data /var/owl/shop.owl --s3-bucket my-bucket --s3-prefix shop/ --checkpoint-seconds 10

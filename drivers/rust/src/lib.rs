@@ -1,7 +1,8 @@
 //! A client for owl-server.
 //!
 //! A [`Client`] is cheap to clone and safe to share between tasks. It holds
-//! a pool of connections and no other state: every call is one HTTP request.
+//! a pool of connections and the number of the last commit it has seen:
+//! every call is one HTTP request, or the same one sent again.
 //!
 //! ```no_run
 //! use owl_client::Client;

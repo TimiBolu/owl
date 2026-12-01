@@ -48,6 +48,33 @@ A query can be held to reading, and to a budget of time and rows:
 await db.query(typed, undefined, { readOnly: true, maxMs: 2000, maxRows: 5000 });
 ```
 
+## Reading your own write from another server
+
+Every answer to a statement or insert outside a transaction, and to a
+commit, says the number of the database's last commit. The client keeps the
+highest it has seen in `db.lastLsn`, which is 0 before any. A write the
+client made is that commit or an earlier one.
+
+A read-only replica may be a little behind the server that takes the
+writes. To read from it what was just written, give the query the writer's
+number as `minLsn`:
+
+```ts
+const writer = new Client("http://writer:7878", { token });
+const replica = new Client("http://replica:7878", { token });
+
+await writer.insert("orders", [{ id: "o2", customer: "c1", total: 40 }]);
+const rows = await replica.query(`orders.where { .id == "o2" }`, undefined, {
+  readOnly: true,
+  minLsn: writer.lastLsn,
+});
+```
+
+A server that has not reached that commit refuses with the code
+`stale_replica`, and `isStale(error)`, or `error.isStale`, says so. The
+driver does not ask again by itself: wait a moment and retry, or ask the
+writer.
+
 `check(text)` says whether a statement would be accepted without running it,
 `catalogue()` says what is in the database, `backup()` takes a backup into
 the server's backup directory, and `health()` says the server is up.
@@ -101,6 +128,11 @@ It is sent up to two more times; `new Client(url, { writeRetries: n })`
 changes that, and `writeRetries: 0` turns it off. Statements inside a
 transaction, `begin`, `rollback` and `script` are sent once.
 
+A query marked `readOnly` is also sent once, with no key. The server does
+not keep the answer to a read, so sending one again after `timeoutMs`
+passed would only run it again. A query not so marked keeps the key and
+the resend, since the driver cannot tell whether it writes.
+
 If a commit gets no answer and, sent again, is answered with
 `no_such_transaction`, the commit was not made and nothing was applied.
 `transaction` then runs the function again, as it does for a conflict, and
@@ -111,18 +143,19 @@ If a commit gets no answer and, sent again, is answered with
 A failure reported by the server is thrown as an `OwlError`, unchanged: the
 HTTP `status`, the server's `code` (`conflict`, `rejected`, `parse_error`,
 `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`,
-`unauthorized`, `not_found`, `internal`), its `message`, and for a statement
+`stale_replica`, `unauthorized`, `not_found`, `internal`), its `message`, and for a statement
 its `problem`: where the mistake is, the name that was probably meant, and
 the names that do exist.
 
 `isConflict(error)`, or `error.isConflict`, tells a lost commit from any
-other failure.
+other failure. `isStale(error)`, or `error.isStale`, tells a query refused
+by a server that is behind the `minLsn` asked for.
 
 When the server cannot be reached, or `timeoutMs` passes without an answer,
 the error is an `OwlUnreachableError`: an `OwlError` with the code
 `owl_unreachable` and the status 0. For a write this comes only after the
 write was sent again as often as `writeRetries` allows; whether it was
-applied is then not known.
+applied is then not known. A query marked `readOnly` is sent once.
 
 ## Queries kept in a file
 

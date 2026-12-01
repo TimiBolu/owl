@@ -746,3 +746,72 @@ async fn a_key_goes_only_where_the_server_takes_one() {
     assert!(seen.iter().all(|seen| seen.key.is_some()), "{seen:?}");
     assert_ne!(seen[0].key, seen[1].key);
 }
+
+#[tokio::test]
+async fn the_last_commit_is_remembered_and_can_be_asked_for() {
+    let (_server, db) = start().await;
+    assert_eq!(db.last_lsn(), 0, "nothing has been answered yet");
+    db.script("schema notes { id: String, text: String }").await.unwrap();
+
+    db.insert("notes", json!([{ "id": "n1", "text": "one" }])).await.unwrap();
+    let inserted = db.last_lsn();
+    assert!(inserted > 0);
+
+    db.query::<Row>("notes.where { .id == \"n1\" }.update { text: \"two\" }", ()).await.unwrap();
+    let updated = db.last_lsn();
+    assert!(updated > inserted, "{updated} after {inserted}");
+    assert_eq!(db.clone().last_lsn(), updated, "the clones share it");
+
+    // A statement inside a transaction carries none; the commit does.
+    let tx = db.begin().await.unwrap();
+    tx.insert("notes", json!([{ "id": "n2", "text": "three" }])).await.unwrap();
+    tx.query::<Row>("notes.where { .id == \"n1\" }.update { text: \"four\" }", ()).await.unwrap();
+    assert_eq!(db.last_lsn(), updated);
+    tx.commit().await.unwrap();
+    let committed = db.last_lsn();
+    assert!(committed > updated, "{committed} after {updated}");
+
+    // A read moves it nowhere, and this server has reached its own commit.
+    let reached = QueryOptions::new().read_only(true).min_lsn(committed);
+    let rows: Vec<Row> = db.query_with("notes.count()", (), reached).await.unwrap();
+    assert_eq!(rows[0]["count"], 2);
+    assert_eq!(db.last_lsn(), committed);
+
+    // It has not reached the one after.
+    let stale = db.query_with::<Row>("notes.count()", (), QueryOptions::new().min_lsn(committed + 1)).await.unwrap_err();
+    assert!(stale.is_stale(), "{stale:?}");
+    assert_eq!((stale.status(), stale.code()), (Some(503), "stale_replica"));
+    assert!(!stale.is_conflict() && !stale.is_unreachable());
+    let parse = db.query::<Row>("notes.where {", ()).await.unwrap_err();
+    assert!(!parse.is_stale(), "{parse:?}");
+}
+
+#[tokio::test]
+async fn a_read_marked_read_only_is_sent_once() {
+    let (server, _direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let db = proxy.client();
+    let reading = QueryOptions::new().read_only(true);
+
+    let rows: Vec<Row> = db.query_with("orders.count()", (), reading).await.unwrap();
+    assert_eq!(rows[0]["count"], 2);
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].key, None, "a read carries no key");
+
+    // Its answer lost, it is not sent again.
+    proxy.lose_next("/v1/query", Lose::Answer);
+    let error = db.query_with::<Row>("orders.count()", (), reading).await.unwrap_err();
+    assert!(error.is_unreachable(), "{error:?}");
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].key, None);
+
+    // A query not marked so may write: it keeps its key and is sent again.
+    proxy.lose_next("/v1/query", Lose::Answer);
+    assert_eq!(count(&db, "orders").await, 2);
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].key.is_some());
+    assert_eq!(seen[0].key, seen[1].key);
+}

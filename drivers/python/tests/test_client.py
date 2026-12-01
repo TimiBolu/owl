@@ -308,6 +308,57 @@ class Transactions(Shop):
         self.assertEqual(self.count("orders"), 2)
 
 
+class CommitNumbers(Shop):
+    def test_the_last_commit_number_is_remembered(self):
+        fresh = self.client()
+        self.assertEqual(fresh.last_lsn, 0)
+        with self.assertRaises(AttributeError):
+            fresh.last_lsn = 5
+
+        rows = fresh.query('orders.where { .id == "o1" }.update { stock: .stock - 1 }')
+        self.assertEqual(len(rows), 1)
+        after_write = fresh.last_lsn
+        self.assertGreater(after_write, 0)
+
+        self.assertEqual(fresh.insert("customers", [{"id": "c3", "name": "Cy", "email": "cy@x.org"}]), ["c3"])
+        after_insert = fresh.last_lsn
+        self.assertGreater(after_insert, after_write)
+
+        tx = fresh.begin()
+        tx.query('orders.where { .id == "o1" }.update { total: 1.0 }')
+        tx.insert("customers", [{"id": "c4", "name": "Di", "email": "di@x.org"}])
+        self.assertEqual(fresh.last_lsn, after_insert)
+        self.assertIsNone(tx.commit())
+        self.assertGreater(fresh.last_lsn, after_insert)
+
+        # A read gives the number too, and it never goes back.
+        reader = self.client()
+        reader.query("orders.count()", read_only=True)
+        self.assertEqual(reader.last_lsn, fresh.last_lsn)
+
+    def test_a_query_can_ask_for_a_commit(self):
+        self.db.query('orders.where { .id == "o1" }.update { stock: 3 }')
+        written = self.db.last_lsn
+        reader = self.client()
+        rows = reader.query('orders.where { .id == "o1" }.select { stock }', read_only=True, min_lsn=written)
+        self.assertEqual(rows, [{"stock": 3}])
+
+        with self.assertRaises(OwlError) as raised:
+            reader.query("orders.count()", read_only=True, min_lsn=written + 1)
+        error = raised.exception
+        self.assertTrue(error.is_stale)
+        self.assertFalse(error.is_conflict)
+        self.assertEqual((error.status, error.code), (503, "stale_replica"))
+
+        # Inside a transaction it is asked the same way.
+        tx = reader.begin()
+        self.assertEqual(tx.query("orders.count()", min_lsn=written), [{"count": 2}])
+        with self.assertRaises(OwlError) as raised:
+            tx.query("orders.count()", min_lsn=written + 1)
+        self.assertTrue(raised.exception.is_stale)
+        tx.rollback()
+
+
 class SafeRetries(Shop):
     """Writes sent through a proxy that loses answers."""
 
@@ -437,6 +488,26 @@ class SafeRetries(Shop):
         self.assertEqual(len(set(keys)), 3)
         for key in keys:
             self.assertRegex(key, r"^[0-9a-f]{32}$")
+
+    def test_a_read_marked_read_only_is_sent_once(self):
+        self.assertEqual(self.lossy.query("orders.count()", read_only=True), [{"count": 2}])
+        self.lossy.query("orders.count()")
+        marked, plain = self.sent("/v1/query")
+        self.assertIsNone(marked)
+        self.assertTrue(plain)
+
+        self.proxy.requests.clear()
+        self.proxy.lose("/v1/query")
+        with self.assertRaises(OwlUnreachable):
+            self.lossy.query("orders.count()", read_only=True)
+        self.assertEqual(self.sent("/v1/query"), [None])
+
+        # Asking for a commit is refused once, with no second request.
+        self.proxy.requests.clear()
+        with self.assertRaises(OwlError) as raised:
+            self.lossy.query("orders.count()", min_lsn=self.lossy.last_lsn + 1)
+        self.assertTrue(raised.exception.is_stale)
+        self.assertEqual(len(self.sent("/v1/query")), 1)
 
     def test_a_statement_in_a_transaction_is_not_sent_again(self):
         self.proxy.lose("/v1/query")

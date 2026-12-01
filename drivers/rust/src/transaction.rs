@@ -72,7 +72,7 @@ impl Transaction {
         }
         let path = format!("/v1/transactions/{}/commit", self.id);
         let (answer, resent) = self.client.call_keyed::<Value>(&path, json!({})).await;
-        (answer.map(|_| ()), resent)
+        (answer.map(|answer| self.client.note_lsn(answer["lsn"].as_u64())), resent)
     }
 
     /// Abandon the transaction. After a commit, or a second time, it does

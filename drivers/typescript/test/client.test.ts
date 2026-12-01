@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { Client, OwlError, OwlUnreachableError, isConflict } from "../dist/index.js";
+import { Client, OwlError, OwlUnreachableError, isConflict, isStale } from "../dist/index.js";
 import { TOKEN, serverBinary, startProxy, startServer, type Proxy, type Running, type Seen } from "./server.ts";
 
 interface Order {
@@ -323,6 +323,53 @@ describe("transactions", { skip }, () => {
   });
 });
 
+describe("the commit number", { skip }, () => {
+  const running = shop();
+
+  test("it rises with a write, an insert and a commit, and not inside a transaction", async () => {
+    const db = new Client(running().url, { token: TOKEN });
+    assert.equal(db.lastLsn, 0);
+
+    await db.query(`orders.where { .id == "o1" }.update { stock: 9 }`);
+    const written = db.lastLsn;
+    assert.ok(written > 0);
+
+    await db.insert("customers", [{ id: "c7", name: "Gus", email: "gus@x.org" }]);
+    const inserted = db.lastLsn;
+    assert.ok(inserted > written);
+
+    // A read gives the number too, and it does not go back.
+    await db.query(`orders.count()`, undefined, { readOnly: true });
+    assert.equal(db.lastLsn, inserted);
+
+    const tx = await db.begin();
+    await tx.query(`orders.where { .id == "o1" }.update { stock: 8 }`);
+    await tx.insert("customers", [{ id: "c8", name: "Hal", email: "hal@x.org" }]);
+    assert.equal(db.lastLsn, inserted);
+    await tx.commit();
+    assert.ok(db.lastLsn > inserted);
+  });
+
+  test("a query can ask for a commit, and a server behind it is told apart", async () => {
+    const { url } = running();
+    const writer = new Client(url, { token: TOKEN });
+    const reader = new Client(url, { token: TOKEN });
+    await writer.query(`orders.where { .id == "o2" }.update { stock: 7 }`);
+
+    const rows = await reader.query(`orders.where { .id == "o2" }.select { stock }`, undefined, { readOnly: true, minLsn: writer.lastLsn });
+    assert.deepEqual(rows, [{ stock: 7 }]);
+    assert.equal(reader.lastLsn, writer.lastLsn);
+
+    const stale = await failureOf(reader.query(`orders.count()`, undefined, { minLsn: writer.lastLsn + 1 }));
+    assert.deepEqual([stale.status, stale.code], [503, "stale_replica"]);
+    assert.ok(stale.isStale);
+    assert.ok(isStale(stale));
+    assert.ok(!stale.isConflict);
+    assert.ok(!isStale(new Error("stale_replica")));
+    assert.equal(reader.lastLsn, writer.lastLsn);
+  });
+});
+
 describe("writes sent again", { skip }, () => {
   const running = shop();
   let proxy: Proxy | undefined;
@@ -502,6 +549,25 @@ describe("writes sent again", { skip }, () => {
     );
     assert.equal(runs, 1);
     assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
+  });
+
+  test("a query marked read-only carries no key and is sent once", async () => {
+    const { lossy, far } = through();
+    lossy.loseAnswer = (request) => request.path === "/v1/query";
+    await assert.rejects(far.query(`orders.count()`, undefined, { readOnly: true }), OwlUnreachableError);
+    assert.deepEqual(lossy.seen.map((request) => [request.path, request.key]), [["/v1/query", undefined]]);
+
+    // One not so marked may write, so it keeps its key and is sent again.
+    lossy.seen.length = 0;
+    lossy.loseAnswer = once((request) => request.path === "/v1/query");
+    assert.deepEqual(await far.query(`orders.count()`), [{ count: 2 }]);
+    assert.equal(lossy.seen.length, 2);
+    assert.notEqual(lossy.seen[0]?.key, undefined);
+    assert.equal(lossy.seen[1]?.key, lossy.seen[0]?.key);
+
+    lossy.seen.length = 0;
+    await far.query(`orders.count()`, undefined, { readOnly: false });
+    assert.notEqual(lossy.seen[0]?.key, undefined);
   });
 
   test("only a write outside a transaction, and a commit, carry a key", async () => {
