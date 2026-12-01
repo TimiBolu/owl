@@ -41,6 +41,10 @@ struct Arguments {
     /// Roll back a transaction left untouched for this many seconds.
     #[arg(long, default_value_t = 60)]
     transaction_idle_seconds: u64,
+    /// Keep the answer to a write sent with an Idempotency-Key for this
+    /// many hours, so that the same key sent again is not a second write.
+    #[arg(long, default_value_t = 24)]
+    idempotency_hours: u64,
     /// Stop any statement sent to /v1/query once it has run this many
     /// milliseconds. A request may ask for less.
     #[arg(long)]
@@ -227,6 +231,7 @@ async fn main() -> Result<()> {
                 time: Some(Duration::from_millis(arguments.assistant_ms.max(1))),
                 rows: Some(arguments.assistant_rows.max(1)),
             },
+            request_memory: Duration::from_secs(arguments.idempotency_hours.max(1) * 60 * 60),
         },
     );
     let slot = janitor.store();

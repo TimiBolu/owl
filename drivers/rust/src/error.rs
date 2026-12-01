@@ -24,8 +24,10 @@ pub enum Error {
     },
 
     /// No answer came: the server is not there, the connection broke, or
-    /// the request ran out of time. A write that fails this way may or may
-    /// not have been applied.
+    /// the request ran out of time. A write outside a transaction, or a
+    /// commit, has by then been sent again as often as
+    /// [`crate::Builder::write_retries`] allows; it may or may not have
+    /// been applied.
     #[error("the Owl server at {url} did not answer: {reason}")]
     Unreachable { url: String, reason: String },
 

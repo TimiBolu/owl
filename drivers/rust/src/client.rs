@@ -22,6 +22,7 @@ struct Inner {
     token: Option<String>,
     http: reqwest::Client,
     attempts: u32,
+    retries: u32,
 }
 
 /// Sets up a [`Client`]. Made by [`Client::builder`].
@@ -31,6 +32,7 @@ pub struct Builder {
     token: Option<String>,
     http: Option<reqwest::Client>,
     attempts: u32,
+    retries: u32,
     timeout: Duration,
 }
 
@@ -45,6 +47,21 @@ impl Builder {
     /// up on a conflict. The default is 3; nought is taken as one.
     pub fn transaction_attempts(mut self, attempts: u32) -> Self {
         self.attempts = attempts.max(1);
+        self
+    }
+
+    /// How many more times a write is sent when no answer came to it. The
+    /// default is 2; nought turns it off.
+    ///
+    /// A query or insert outside a transaction, and a commit, carry an
+    /// `Idempotency-Key` of the driver's making, and the server applies a
+    /// write once however many times it arrives with the same key. So when
+    /// the connection fails before an answer comes, the same request is
+    /// sent again after a short pause, and the answer is that of the one
+    /// time it ran. An answer from the server, whatever its status, is
+    /// never sent for again.
+    pub fn write_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
         self
     }
 
@@ -70,7 +87,7 @@ impl Builder {
                 .build()
                 .expect("an HTTP client with these settings can always be made")
         });
-        Client { inner: Arc::new(Inner { base: self.base, token: self.token, http, attempts: self.attempts }) }
+        Client { inner: Arc::new(Inner { base: self.base, token: self.token, http, attempts: self.attempts, retries: self.retries }) }
     }
 }
 
@@ -151,6 +168,7 @@ impl Client {
             token: None,
             http: None,
             attempts: 3,
+            retries: 2,
             timeout: Duration::from_secs(30),
         }
     }
@@ -255,6 +273,9 @@ impl Client {
     /// the database that cannot be repeated. After the configured number of
     /// attempts the conflict is returned.
     ///
+    /// The same is done when no answer came to the commit and, sent again,
+    /// it is answered `no_such_transaction`: the commit was not made.
+    ///
     /// If the returned future is dropped part way, nothing is committed and
     /// the server rolls the transaction back when its idle time is up.
     pub async fn transaction<T, E, F, Fut>(&self, mut work: F) -> Result<T, E>
@@ -274,9 +295,16 @@ impl Client {
                     return Err(error);
                 }
             };
-            match tx.commit().await {
+            let (committed, resent) = tx.commit_once().await;
+            match committed {
                 Ok(()) => return Ok(done),
-                Err(error) if error.is_conflict() && attempt < self.inner.attempts => attempt += 1,
+                // Sent again and not known: the commit was not made.
+                Err(error)
+                    if (error.is_conflict() || (resent && error.code() == "no_such_transaction"))
+                        && attempt < self.inner.attempts =>
+                {
+                    attempt += 1
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -310,7 +338,12 @@ impl Client {
         if let Some(max_rows) = options.max_rows {
             body.insert("max_rows".into(), json!(max_rows));
         }
-        let answer: Rows<T> = self.call(Method::POST, "/v1/query", Some(Value::Object(body))).await?;
+        let body = Value::Object(body);
+        // The server refuses a key on a statement inside a transaction.
+        let answer: Rows<T> = match transaction {
+            Some(_) => self.call(Method::POST, "/v1/query", Some(body)).await?,
+            None => self.call_keyed("/v1/query", body).await.0?,
+        };
         Ok(answer.rows)
     }
 
@@ -325,7 +358,10 @@ impl Client {
         if let Some(transaction) = transaction {
             body["transaction"] = json!(transaction);
         }
-        let answer: Inserted = self.call(Method::POST, "/v1/insert", Some(body)).await?;
+        let answer: Inserted = match transaction {
+            Some(_) => self.call(Method::POST, "/v1/insert", Some(body)).await?,
+            None => self.call_keyed("/v1/insert", body).await.0?,
+        };
         Ok(answer.ids)
     }
 
@@ -336,12 +372,44 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<A, Error> {
+        self.send(method, path, body.as_ref(), None).await
+    }
+
+    /// A write the server applies once however often it is sent: it goes
+    /// with a key made for this call, and is sent again with the same key
+    /// for as long as no answer comes and tries are left. Also says
+    /// whether it was sent more than once.
+    pub(crate) async fn call_keyed<A: DeserializeOwned>(&self, path: &str, body: Value) -> (Result<A, Error>, bool) {
+        let key = idempotency_key();
+        let mut resent = 0;
+        loop {
+            match self.send(Method::POST, path, Some(&body), Some(&key)).await {
+                Err(Error::Unreachable { .. }) if resent < self.inner.retries => {
+                    // 50 ms, then 200 ms, and no longer than 3.2 seconds.
+                    tokio::time::sleep(Duration::from_millis(50 << (2 * resent.min(3)))).await;
+                    resent += 1;
+                }
+                answer => return (answer, resent > 0),
+            }
+        }
+    }
+
+    async fn send<A: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        key: Option<&str>,
+    ) -> Result<A, Error> {
         let mut request = self.inner.http.request(method, format!("{}{path}", self.inner.base));
         if let Some(token) = &self.inner.token {
             request = request.bearer_auth(token);
         }
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
         if let Some(body) = body {
-            let encoded = serde_json::to_vec(&body).map_err(Error::Encode)?;
+            let encoded = serde_json::to_vec(body).map_err(Error::Encode)?;
             request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(encoded);
         }
         let response = request.send().await.map_err(|error| self.unreachable(error))?;
@@ -366,6 +434,14 @@ impl Client {
         }
         Error::Unreachable { url: self.inner.base.clone(), reason }
     }
+}
+
+/// A key no other call has: 128 bits as hex. The bits are the standard
+/// library's, which seeds each hasher from the system's random numbers.
+fn idempotency_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", half(), half())
 }
 
 /// The server's failure, unchanged, from an answer that is not a success.

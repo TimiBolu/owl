@@ -13,8 +13,11 @@ class OwlError(Exception):
     "read_only", "over_budget", "no_such_transaction", "unauthorized",
     "not_found" or "internal". `message` is the server's account of it.
     `problem` is the same failure as data a program can act on, when the
-    server sent one, and None otherwise.
+    server sent one, and None otherwise. `resent` is whether the request
+    was sent more than once before this answer came.
     """
+
+    resent = False
 
     def __init__(self, status: int, code: str, message: str, problem: Any = None) -> None:
         super().__init__(f"owl: {message} ({code})")

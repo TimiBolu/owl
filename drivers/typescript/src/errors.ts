@@ -48,8 +48,9 @@ export class OwlError extends Error {
 
 /**
  * The server could not be reached, or did not answer in time. There is no
- * HTTP response, so `status` is 0; `code` is `owl_unreachable`. Whether a
- * write that was being sent was applied is not known.
+ * HTTP response, so `status` is 0; `code` is `owl_unreachable`. A write outside a
+ * transaction, and a commit, are sent again before this is thrown; if it
+ * still is, whether the write was applied is not known.
  */
 export class OwlUnreachableError extends OwlError {
   constructor(url: string, cause: unknown) {

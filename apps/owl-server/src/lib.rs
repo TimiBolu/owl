@@ -46,6 +46,11 @@
 //!
 //! `query` takes `"read_only": true`, which refuses a statement that would
 //! write, and `"max_ms"` and `"max_rows"`, which stop one that costs more.
+//!
+//! A write sent with an `Idempotency-Key` header is made once however many
+//! times it is sent: its answer is kept in the same commit as the write,
+//! and the same key again is given that answer. A client that heard no
+//! answer can so send the write again. See `Server::once`.
 
 use axum::extract::{Path, Request, State};
 use axum::http::{header, StatusCode};
@@ -56,11 +61,14 @@ use axum::Router;
 use owl_db::error::OQLError;
 use owl_db::storage::RustStore;
 use owl_db::assist::{self, Problem};
-use owl_db::{bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_file, Budget, QueryExecutor, Value};
+use owl_db::{
+    bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_file, Budget, DocumentStore, QueryExecutor, Value,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where a database's parts are kept besides the server's own disk.
@@ -287,6 +295,10 @@ pub struct Options {
     /// writes a query to see what it gives, and one that pairs every row
     /// with every row should come back as an error, not as a wait.
     pub assistant_budget: Budget,
+    /// How long the answer to a write sent with an `Idempotency-Key` is
+    /// kept, so that the same key sent again gets that answer and the
+    /// write is not made twice. A day by default.
+    pub request_memory: Duration,
 }
 
 impl Default for Options {
@@ -300,6 +312,7 @@ impl Default for Options {
                 time: Some(Duration::from_secs(5)),
                 rows: Some(100_000),
             },
+            request_memory: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -312,6 +325,9 @@ struct Server {
     options: Arc<Options>,
     /// Open transactions and when each was last used.
     transactions: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// The keys of the keyed writes being made now. A second request with
+    /// one of them waits for the first, and is then given its answer.
+    keys_in_hand: Arc<(Mutex<HashSet<String>>, Condvar)>,
 }
 
 /// Where the server keeps the database it serves, so that it can be
@@ -338,6 +354,7 @@ pub fn router(store: Arc<RustStore>, options: Options) -> (Router, Janitor) {
         store: StoreSlot(Arc::new(std::sync::RwLock::new(store))),
         options: Arc::new(options),
         transactions: Arc::new(Mutex::new(HashMap::new())),
+        keys_in_hand: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
     };
     let janitor = Janitor {
         server: server.clone(),
@@ -389,6 +406,32 @@ impl Janitor {
         idle.len()
     }
 
+    /// Forget the answers to keyed writes kept for longer than the
+    /// configured time, and return how many there were. It reads every
+    /// answer kept, so it is run now and then, not on every tick.
+    pub fn forget_old_requests(&self) -> usize {
+        let store = self.server.store.get();
+        let oldest = now_seconds() - self.server.options.request_memory.as_secs() as i64;
+        let Ok(kept) = store.scan_documents(REQUESTS) else {
+            return 0;
+        };
+        let old: Vec<_> = kept
+            .into_iter()
+            .filter(|record| !matches!(record.fields.get("at"), Some(Value::Integer(at)) if *at > oldest))
+            .map(|record| record.id)
+            .collect();
+        if old.is_empty() {
+            return 0;
+        }
+        let forgotten = store.in_transaction(1, || {
+            for id in &old {
+                store.delete_document(REQUESTS, id)?;
+            }
+            Ok(old.len())
+        });
+        forgotten.unwrap_or(0)
+    }
+
     /// The slot the served database is kept in.
     pub fn store(&self) -> StoreSlot {
         self.server.store.clone()
@@ -398,9 +441,18 @@ impl Janitor {
     pub async fn run(self) {
         let every = (self.server.options.transaction_idle / 4).max(Duration::from_millis(50));
         let mut tick = tokio::time::interval(every);
+        // Old answers are forgotten twenty-four times in the time one is
+        // kept: hourly, where they are kept a day.
+        let forget_every = (self.server.options.request_memory / 24).max(Duration::from_secs(1));
+        let mut forgot = Instant::now();
         loop {
             tick.tick().await;
             self.expire_idle_transactions();
+            if forgot.elapsed() >= forget_every {
+                forgot = Instant::now();
+                let janitor = Janitor { server: self.server.clone() };
+                let _ = tokio::task::spawn_blocking(move || janitor.forget_old_requests()).await;
+            }
         }
     }
 }
@@ -533,6 +585,90 @@ async fn health() -> axum::Json<Json> {
     axum::Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
+/// The collection the answers to keyed writes are kept in. Its name begins
+/// with an underscore, so it is not in the catalogue.
+const REQUESTS: &str = "_owl_requests";
+
+/// The header a client names a write with, so that it can send it again.
+const KEY_HEADER: &str = "idempotency-key";
+
+/// The header on an answer that was kept from the first time.
+const REPLAYED_HEADER: &str = "idempotent-replayed";
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// The key a request was sent with, if it was sent with one.
+fn key_of(headers: &header::HeaderMap) -> Result<Option<String>, Failure> {
+    let Some(value) = headers.get(KEY_HEADER) else {
+        return Ok(None);
+    };
+    let key = value.to_str().unwrap_or("");
+    let fits = (1..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic());
+    if !fits {
+        return Err(Failure::invalid(
+            "an Idempotency-Key is 1 to 128 visible ASCII characters without spaces",
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// A request that takes no key was sent with one. It is refused, not run
+/// as though the key had been heeded.
+fn takes_no_key(headers: &header::HeaderMap, why: &str) -> Result<(), Failure> {
+    match headers.contains_key(KEY_HEADER) {
+        true => Err(Failure::invalid(why)),
+        false => Ok(()),
+    }
+}
+
+/// What a keyed request asked, in few enough bytes to keep beside its
+/// answer: the same key sent with a different request is a mistake.
+fn asked(what: &Json) -> String {
+    Sha256::digest(what.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A key held while its write is made. Dropping it lets the next request
+/// with the same key go on.
+struct KeyInHand {
+    keys: Arc<(Mutex<HashSet<String>>, Condvar)>,
+    key: String,
+}
+
+impl Drop for KeyInHand {
+    fn drop(&mut self) {
+        let (held, freed) = &*self.keys;
+        held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        freed.notify_all();
+    }
+}
+
+/// An answer, and whether it was kept from the first time the request was
+/// made.
+type Kept = Result<(Json, bool), Failure>;
+
+/// Run database work off the async threads and shape its outcome, saying
+/// when the answer is one kept from before.
+async fn blocking_keyed(work: impl FnOnce() -> Kept + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok((body, false))) => axum::Json(body).into_response(),
+        Ok(Ok((body, true))) => ([(REPLAYED_HEADER, "true")], axum::Json(body)).into_response(),
+        Ok(Err(failure)) => failure.into_response(),
+        Err(error) => Failure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("the request did not finish: {error}"),
+        )
+        .into_response(),
+    }
+}
+
 /// Run database work off the async threads and shape its outcome.
 async fn blocking(work: impl FnOnce() -> Answer + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(work).await {
@@ -575,6 +711,98 @@ impl Server {
 
     fn executor(&self) -> QueryExecutor<RustStore> {
         QueryExecutor::new_with_real_clock(self.store.get())
+    }
+
+    /// Hold `key` until the guard is dropped, waiting for a request that
+    /// holds it now.
+    fn hold(&self, key: &str) -> KeyInHand {
+        let (held, freed) = &*self.keys_in_hand;
+        let mut keys = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while keys.contains(key) {
+            keys = freed.wait(keys).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        keys.insert(key.to_string());
+        KeyInHand {
+            keys: self.keys_in_hand.clone(),
+            key: key.to_string(),
+        }
+    }
+
+    /// The answer kept for `key`, if a write was made with it. The same
+    /// key with a different request is refused.
+    fn kept(&self, key: &str, asked: &str) -> Result<Option<Json>, Failure> {
+        let Some(record) = self.store.get().get_document(REQUESTS, &key.to_string())? else {
+            return Ok(None);
+        };
+        if !matches!(record.fields.get("asked"), Some(Value::String(was)) if was == asked) {
+            return Err(Failure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "key_reused",
+                "this Idempotency-Key was used for a different request; a key names one write",
+            ));
+        }
+        let answer = match record.fields.get("answer") {
+            Some(Value::String(answer)) => serde_json::from_str(answer).unwrap_or(Json::Null),
+            _ => Json::Null,
+        };
+        Ok(Some(answer))
+    }
+
+    /// Keep `answer` for `key`. Called with a transaction bound, so that
+    /// it is kept if and only if the write it answers is.
+    fn keep(&self, key: &str, asked: &str, answer: &Json) -> Result<(), Failure> {
+        let mut fields = owl_db::Fields::default();
+        fields.insert("asked".to_string(), Value::String(asked.to_string()));
+        fields.insert("answer".to_string(), Value::String(answer.to_string()));
+        fields.insert("at".to_string(), Value::Integer(now_seconds()));
+        let mut record = owl_db::Document::new(REQUESTS.to_string(), fields);
+        record.id = key.to_string();
+        Ok(self.store.get().put_document(&record)?)
+    }
+
+    /// Make a write once however many times it is asked for.
+    ///
+    /// Without a key, `work` is simply run. With one, `work` and the
+    /// keeping of its answer are one transaction: both commit or neither
+    /// does, so a server that stops between the two has done neither. The
+    /// same key again is given the kept answer and `work` is not run. A
+    /// failure keeps nothing, since a write that failed changed nothing
+    /// and can be made again.
+    fn once(&self, key: Option<String>, what: &Json, work: impl Fn() -> Answer) -> Kept {
+        let Some(key) = key else {
+            return Ok((work()?, false));
+        };
+        let asked = asked(what);
+        let _held = self.hold(&key);
+        if let Some(answer) = self.kept(&key, &asked)? {
+            return Ok((answer, true));
+        }
+        let store = self.store.get();
+        // The transaction is the server's own, so a commit that loses to
+        // another is the server's to run again, as often as it loses: a
+        // statement sent alone is never answered with a conflict, with a
+        // key or without. Each loss is another commit made, so of any
+        // number of writers to one document one gets through each time.
+        loop {
+            let id = store.begin_transaction()?;
+            let outcome = store.bind_transaction(id).map_err(Failure::from).and_then(|_bound| {
+                let answer = work()?;
+                self.keep(&key, &asked, &answer)?;
+                Ok(answer)
+            });
+            let answer = match outcome {
+                Ok(answer) => answer,
+                Err(failure) => {
+                    let _ = store.rollback_transaction(id);
+                    return Err(failure);
+                }
+            };
+            match store.commit_transaction(id) {
+                Ok(()) => return Ok((answer, false)),
+                Err(error) if error.is_transaction_conflict() => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Run a statement that must not change the database, within `budget`.
@@ -646,8 +874,18 @@ fn bound_statement(text: &str, params: &Map<String, Json>) -> Result<owl_db::OQL
     bind_parameters(&parsed, &params).map_err(Failure::invalid)
 }
 
-async fn query(State(server): State<Server>, axum::Json(request): axum::Json<QueryRequest>) -> Response {
-    blocking(move || {
+async fn query(
+    State(server): State<Server>,
+    headers: header::HeaderMap,
+    axum::Json(request): axum::Json<QueryRequest>,
+) -> Response {
+    blocking_keyed(move || {
+        let key = key_of(&headers)?;
+        if key.is_some() && request.transaction.is_some() {
+            return Err(Failure::invalid(
+                "a statement in a transaction takes no Idempotency-Key; send the key with the commit",
+            ));
+        }
         let bound = bound_statement(&request.query, &request.params)?;
         let budget = Budget {
             time: lesser(server.options.budget.time, request.max_ms.map(Duration::from_millis)),
@@ -659,16 +897,24 @@ async fn query(State(server): State<Server>, axum::Json(request): axum::Json<Que
         // write, and the transaction stays the client's to end.
         if request.read_only && request.transaction.is_none() {
             let rows = server.read(&executor, &bound, budget)?;
-            return Ok(json!({ "rows": rows_to_json(&executor, &rows)? }));
+            return Ok((json!({ "rows": rows_to_json(&executor, &rows)? }), false));
         }
         if request.read_only && QueryExecutor::<RustStore>::writes(&bound) {
             return Err(Failure::would_write());
         }
-        server.within(request.transaction, || {
+        let run = || {
             let rows = owl_db::with_budget(budget, || executor.execute_query(&bound))
                 .map_err(|error| Failure::of_statement(error, &executor))?;
             Ok(json!({ "rows": rows_to_json(&executor, &rows)? }))
-        })
+        };
+        // A read may be asked again as it is, so only a write is kept. A
+        // client can then send a key with every statement without knowing
+        // which of them write.
+        if !QueryExecutor::<RustStore>::writes(&bound) {
+            return Ok((server.within(request.transaction, run)?, false));
+        }
+        let what = json!({ "query": request.query, "params": request.params });
+        server.once(key, &what, || server.within(request.transaction, run))
     })
     .await
 }
@@ -716,8 +962,19 @@ struct InsertRequest {
     transaction: Option<u64>,
 }
 
-async fn insert(State(server): State<Server>, axum::Json(request): axum::Json<InsertRequest>) -> Response {
-    blocking(move || {
+async fn insert(
+    State(server): State<Server>,
+    headers: header::HeaderMap,
+    axum::Json(request): axum::Json<InsertRequest>,
+) -> Response {
+    blocking_keyed(move || {
+        let key = key_of(&headers)?;
+        if key.is_some() && request.transaction.is_some() {
+            return Err(Failure::invalid(
+                "an insert in a transaction takes no Idempotency-Key; send the key with the commit",
+            ));
+        }
+        let what = json!({ "insert": request.collection, "documents": request.documents });
         let documents = request
             .documents
             .iter()
@@ -728,12 +985,14 @@ async fn insert(State(server): State<Server>, axum::Json(request): axum::Json<In
                     .collect::<Result<owl_db::Fields, Failure>>()
             })
             .collect::<Result<Vec<_>, Failure>>()?;
-        server.within(request.transaction, || {
-            let inserted = server
-                .executor()
-                .insert_documents(&request.collection, documents)?;
-            let ids: Vec<&str> = inserted.iter().map(|document| document.id.as_str()).collect();
-            Ok(json!({ "inserted": inserted.len(), "ids": ids }))
+        server.once(key, &what, || {
+            server.within(request.transaction, || {
+                let inserted = server
+                    .executor()
+                    .insert_documents(&request.collection, documents.clone())?;
+                let ids: Vec<&str> = inserted.iter().map(|document| document.id.as_str()).collect();
+                Ok(json!({ "inserted": inserted.len(), "ids": ids }))
+            })
         })
     })
     .await
@@ -745,8 +1004,13 @@ struct ScriptRequest {
     source: String,
 }
 
-async fn script(State(server): State<Server>, axum::Json(request): axum::Json<ScriptRequest>) -> Response {
+async fn script(
+    State(server): State<Server>,
+    headers: header::HeaderMap,
+    axum::Json(request): axum::Json<ScriptRequest>,
+) -> Response {
     blocking(move || {
+        takes_no_key(&headers, "a script takes no Idempotency-Key: it is not one write, and is not kept as one")?;
         let file = parse_oql_file(&request.source)
             .map_err(|error| Failure::new(StatusCode::BAD_REQUEST, "parse_error", error.to_string()))?;
         let report = execute_oql_file_quietly(&file, &server.executor()).map_err(|error| {
@@ -785,16 +1049,40 @@ async fn begin(State(server): State<Server>) -> Response {
     .await
 }
 
-async fn commit(State(server): State<Server>, Path(id): Path<u64>) -> Response {
-    blocking(move || {
+/// A commit sent with a key keeps its answer in the transaction it
+/// commits. Sent again, it is answered `committed` if that commit was
+/// made, and `no_such_transaction` if it was not: then nothing of the
+/// transaction was applied, and it is to be run again from the start.
+async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: header::HeaderMap) -> Response {
+    blocking_keyed(move || {
+        let key = key_of(&headers)?;
+        let asked = asked(&json!({ "commit": id }));
+        let _held = key.as_deref().map(|key| server.hold(key));
+        if let Some(key) = &key {
+            if let Some(answer) = server.kept(key, &asked)? {
+                return Ok((answer, true));
+            }
+        }
         if !server.forget(id) {
             return Err(OQLError::TransactionError {
                 message: format!("transaction {id} is not open"),
             }
             .into());
         }
-        server.store.get().commit_transaction(id)?;
-        Ok(json!({ "committed": true }))
+        let store = server.store.get();
+        let answer = json!({ "committed": true });
+        if let Some(key) = &key {
+            let kept = store
+                .bind_transaction(id)
+                .map_err(Failure::from)
+                .and_then(|_bound| server.keep(key, &asked, &answer));
+            if let Err(failure) = kept {
+                let _ = store.rollback_transaction(id);
+                return Err(failure);
+            }
+        }
+        store.commit_transaction(id)?;
+        Ok((answer, false))
     })
     .await
 }

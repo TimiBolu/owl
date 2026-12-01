@@ -23,7 +23,10 @@ serde = { version = "1", features = ["derive"] }
 # Objects keep the order they were written in, as Owl's rows do.
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "1"
+# The pause before a write is sent again. reqwest already builds tokio with
+# its timer, so this adds nothing to the build.
+tokio = { version = "1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

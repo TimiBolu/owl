@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -78,4 +79,72 @@ export async function startServer(binary: string): Promise<Running> {
       await sleep(20);
     }
   }
+}
+
+/** One request the proxy was sent. */
+export interface Seen {
+  method: string;
+  path: string;
+  /** Its `Idempotency-Key` header, if it had one. */
+  key: string | undefined;
+  body: string;
+}
+
+export interface Proxy {
+  url: string;
+  /** Every request sent to the proxy, in order, lost or not. */
+  seen: Seen[];
+  /** Called before a request is passed on. True closes the connection without passing it on. */
+  loseRequest: (request: Seen) => boolean | Promise<boolean>;
+  /** Called after the server answered. True closes the connection without giving the answer. */
+  loseAnswer: (request: Seen) => boolean;
+  stop(): Promise<void>;
+}
+
+/** Stand in front of the server at `target`, to lose requests and answers on the way. */
+export async function startProxy(target: string): Promise<Proxy> {
+  const proxy: Proxy = { url: "", seen: [], loseRequest: () => false, loseAnswer: () => false, stop: async () => undefined };
+  const server = createHttpServer(async (request, response) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const key = request.headers["idempotency-key"];
+      const seen: Seen = {
+        method: request.method ?? "",
+        path: request.url ?? "",
+        key: typeof key === "string" ? key : undefined,
+        body: Buffer.concat(chunks).toString(),
+      };
+      proxy.seen.push(seen);
+      if (await proxy.loseRequest(seen)) {
+        request.socket.destroy();
+        return;
+      }
+      const headers: Record<string, string> = {};
+      for (const name of ["authorization", "content-type", "idempotency-key"]) {
+        const value = request.headers[name];
+        if (typeof value === "string") headers[name] = value;
+      }
+      const init: RequestInit = { method: seen.method, headers };
+      if (seen.method !== "GET") init.body = seen.body;
+      const answer = await fetch(target + seen.path, init);
+      const text = await answer.text();
+      if (proxy.loseAnswer(seen)) {
+        request.socket.destroy();
+        return;
+      }
+      response.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" });
+      response.end(text);
+    } catch {
+      request.socket.destroy();
+    }
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  proxy.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  proxy.stop = () =>
+    new Promise((done) => {
+      server.close(() => done());
+      server.closeAllConnections();
+    });
+  return proxy;
 }

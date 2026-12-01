@@ -135,6 +135,30 @@ afresh each time and must not send an email or charge a card inside it.
 transaction yourself. `owl.IsConflict(err)` tells a lost commit from any
 other failure.
 
+## Writes that are sent again
+
+A request can be cut off after the server has made the write and before
+the answer arrives. So that sending it again is safe, a statement or insert
+outside a transaction, and a commit, goes with an `Idempotency-Key` header
+that the driver makes anew for each call. The server makes a write with a
+key once and gives the first answer again.
+
+When such a request gets no answer (connection refused, reset or closed
+early, or the HTTP client's timeout) the driver sends it again with the
+same key, up to 2 more times, after pauses of about 50 and 200
+milliseconds. An answer from the server, whatever its status, is never sent
+again, and nothing is once the context is done.
+
+```go
+db := owl.New(address, owl.WithWriteRetries(0)) // off; any other number sets how many
+```
+
+Statements inside a transaction, `Script` and the rest are sent once, as
+before. If a commit got no answer and the server then says it was never
+made, `Transaction` runs the function again, as it does on a conflict. A
+`Commit` you call yourself returns that as `no_such_transaction`: nothing
+was applied, so run the work again in a new transaction.
+
 ## Failures
 
 Every failure is an `*owl.Error`:
@@ -156,8 +180,8 @@ applied; `Transaction` has already tried again the configured number of
 times.
 
 `owl.IsUnreachable(err)` is a server that did not answer: nothing
-listening, a dropped connection, a timeout. Whether the request was applied
-is then not known. A context that was cancelled or ran out is returned as
+listening, a dropped connection, a timeout, after the tries described
+above. Whether the request was applied is then not known. A context that was cancelled or ran out is returned as
 the context's own error, not as this.
 
 ## Testing
