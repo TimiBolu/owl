@@ -19,3 +19,6 @@ js-sys = "0.3"
 # size it saves is for when this ships, not for showing that it runs.
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
+
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = false

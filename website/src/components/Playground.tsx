@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent } from "react";
 import { Engine } from "../lib/owl";
-import type { About, Answer } from "../lib/owl";
+import type { About, Answer, Loading, Stopped } from "../lib/owl";
 import { SAMPLES, SHOP, SHOP_VECTORS } from "../lib/playShop";
 import { GITHUB_URL } from "../lib/seo";
 import { usePerch } from "../lib/usePerch";
@@ -21,6 +21,10 @@ type Asked = { code: string; rows: number; ms: number; refused: boolean };
 
 const size = (bytes: number) =>
   bytes < 1024 ? `${bytes} bytes` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+
+/** How much of the engine has come: "2.1 of 7.2 MB", or what came when the whole is not known. */
+const fetched = ({ got, of }: { got: number; of: number }) =>
+  of > got ? `${(got / 1048576).toFixed(1)} of ${(of / 1048576).toFixed(1)} MB` : size(got);
 
 const took = (ms: number) => (ms < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`);
 
@@ -129,6 +133,11 @@ export function Playground() {
   const [asked, setAsked] = useState<Asked[]>([]);
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState<string | null>(null);
+  // How much of the engine has been fetched, and why there is none if there is none.
+  const [loading, setLoading] = useState<Loading | null>(null);
+  const [stopped, setStopped] = useState<Stopped | null>(null);
+  // Each try at waking the engine is a new worker.
+  const [attempt, setAttempt] = useState(0);
   const [run, setRun] = useState(0);
   const [found, setFound] = useState<"new" | "kept" | null>(null);
   // Keep the last words in the bubble while it shrinks away.
@@ -199,6 +208,8 @@ export function Playground() {
     const owl = new Engine();
     engine.current = owl;
     owl.onFailure = (message) => alive && setFailed(message);
+    owl.onLoading = (loading) => alive && setLoading(loading);
+    owl.onStopped = (stopped) => alive && setStopped(stopped);
     setAsked(remembered());
     begin()
       .then(async (which) => {
@@ -224,7 +235,16 @@ export function Playground() {
       alive = false;
       owl.close();
     };
-  }, [ask, begin, say]);
+  }, [ask, begin, say, attempt]);
+
+  /** Wake the engine again, after it was not fetched whole. */
+  const again = () => {
+    setFailed(null);
+    setStopped(null);
+    setLoading(null);
+    setBusy(true);
+    setAttempt((n) => n + 1);
+  };
 
   const take = (index: number) => {
     setTour(index);
@@ -345,8 +365,8 @@ export function Playground() {
                     rows={Math.max(6, source.split("\n").length + 1)}
                   />
                   <div className="play-bar">
-                    <button className="run strong" onClick={() => ask(source)} disabled={busy || !!failed}>
-                      {busy ? "Running" : "Run"}
+                    <button className="run strong" onClick={() => ask(source)} disabled={busy || !!failed || !!stopped}>
+                      {stopped || failed ? "Run" : !ready ? "Waking" : busy ? "Running" : "Run"}
                     </button>
                     <span className="play-hint">
                       <kbd>⌘</kbd>
@@ -362,10 +382,35 @@ export function Playground() {
                       {last.current}
                     </span>
                   </div>
-                  {failed ? (
+                  {stopped?.stage === "fetch" ? (
                     <div className="verdict refused play-verdict">
                       <span className="stamp-mark">Asleep</span>
-                      <p>The engine did not start in this browser: {failed}</p>
+                      <p>
+                        {stopped.got > 0
+                          ? `The engine was not fetched whole: ${fetched(stopped)} came before the connection stopped.`
+                          : `The engine could not be fetched: ${stopped.why}.`}{" "}
+                        It is a large file, and a slow or broken connection does this. Nothing is wrong with your
+                        browser.
+                      </p>
+                      <button className="btn solid play-again" onClick={again}>
+                        Try again
+                      </button>
+                    </div>
+                  ) : stopped || failed ? (
+                    <div className="verdict refused play-verdict">
+                      <span className="stamp-mark">Asleep</span>
+                      <p>The engine did not start in this browser: {stopped?.why ?? failed}</p>
+                    </div>
+                  ) : !ready && loading ? (
+                    <div className="verdict waiting play-verdict" role="status">
+                      <p>
+                        {loading.got < loading.of
+                          ? `Fetching the engine: ${fetched(loading)}.`
+                          : "The engine is here, and waking up."}
+                      </p>
+                      <div className="fetch-bar" aria-hidden="true">
+                        <i style={{ width: `${loading.of ? Math.min(100, (loading.got / loading.of) * 100) : 0}%` }} />
+                      </div>
                     </div>
                   ) : (
                     <AnswerCard answer={answer} run={run} />

@@ -52,16 +52,37 @@ export type About = {
 
 type Reply = { id: number; result?: Answer; about: About };
 
+/** How much of the engine has been fetched, in bytes, and how much there is. */
+export type Loading = { got: number; of: number };
+
+/**
+ * Why there is no engine: fetching it stopped short, or it was fetched and
+ * did not start. `got` and `of` are how far the fetching had come.
+ */
+export type Stopped = { stage: "fetch" | "start"; got: number; of: number; why: string };
+
+type Told = { loading?: Loading; stopped?: Stopped };
+
 export class Engine {
   private worker: Worker;
   private waiting = new Map<number, (reply: Reply) => void>();
   private asked = 0;
-  /** Called if the worker itself fails, as when the engine cannot be fetched. */
+  /** Called if the worker itself fails, as when its own script cannot be fetched. */
   onFailure: (message: string) => void = () => {};
+  /** Called as the engine is fetched, with how much has come. */
+  onLoading: (loading: Loading) => void = () => {};
+  /** Called once if the engine was not fetched whole, or did not start. */
+  onStopped: (stopped: Stopped) => void = () => {};
 
   constructor() {
     this.worker = new Worker("/owl/worker.js", { type: "module" });
-    this.worker.onmessage = ({ data }: MessageEvent<Reply>) => {
+    this.worker.onmessage = ({ data }: MessageEvent<Reply | Told>) => {
+      // What the worker says of its own accord, about fetching the engine.
+      if (!("id" in data)) {
+        if (data.loading) this.onLoading(data.loading);
+        if (data.stopped) this.onStopped(data.stopped);
+        return;
+      }
       this.waiting.get(data.id)?.(data);
       this.waiting.delete(data.id);
     };
