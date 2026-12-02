@@ -72,7 +72,60 @@ function about() {
   };
 }
 
-const ready = init().then(start);
+// The engine is a large file, and it is fetched here, not by its loader,
+// so that the page can be told how much of it has come: on a slow
+// connection that is most of the wait. The page is told as well when the
+// fetching stops short, which it could otherwise only take for the engine
+// failing to start.
+async function fetchEngine() {
+  let got = 0, of = 0;
+  try {
+    // How many bytes the engine is. The response's own length is of the
+    // file as it was packed to be sent, which is not what is counted here.
+    of = (await (await fetch(new URL("build.json", import.meta.url))).json()).bytes ?? 0;
+  } catch {}
+  try {
+    const response = await fetch(new URL("owl_wasm_bg.wasm", import.meta.url));
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    const reader = response.body.getReader();
+    const parts = [];
+    let told = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      got += value.length;
+      if (performance.now() - told > 120) {
+        told = performance.now();
+        self.postMessage({ loading: { got, of: Math.max(of, got) } });
+      }
+    }
+    self.postMessage({ loading: { got, of: got } });
+    const bytes = new Uint8Array(got);
+    let at = 0;
+    for (const part of parts) {
+      bytes.set(part, at);
+      at += part.length;
+    }
+    return bytes;
+  } catch (error) {
+    self.postMessage({ stopped: { stage: "fetch", got, of, why: String(error?.message ?? error) } });
+    throw error;
+  }
+}
+
+const ready = fetchEngine().then(async (bytes) => {
+  try {
+    await init({ module_or_path: bytes });
+    await start();
+  } catch (error) {
+    self.postMessage({ stopped: { stage: "start", got: bytes.length, of: bytes.length, why: String(error?.message ?? error) } });
+    throw error;
+  }
+});
+// A request waits on this itself; without this line a failure would also
+// be reported as one nothing was waiting for.
+ready.catch(() => {});
 
 self.onmessage = async ({ data: { id, kind, source } }) => {
   let answer;

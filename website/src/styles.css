@@ -684,6 +684,10 @@ h3 { margin: 0 0 10px; font: 800 21px/1.2 var(--body); }
 .verdict.waiting { border-style: dashed; }
 .verdict.waiting p, .verdict.done p { font: 300 17px/1.5 var(--body); color: var(--ink); }
 .verdict b { font-weight: 600; }
+/* How much of the engine has been fetched. */
+.fetch-bar { height: 12px; margin-top: 14px; border: 3px solid var(--ink); border-radius: 999px; overflow: hidden; background: var(--paper-2); }
+.fetch-bar i { display: block; height: 100%; background: var(--tape); transition: width .15s linear; }
+.play-again { margin-top: 14px; }
 .stamp-mark {
   position: absolute; top: -17px; right: 18px; transform: rotate(3deg);
   font: 400 18px/1 var(--display); letter-spacing: .06em; text-transform: uppercase;
