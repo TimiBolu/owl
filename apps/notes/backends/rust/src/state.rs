@@ -2,8 +2,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use owl_client::{Client, Queries, Transaction};
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tower_http::services::ServeDir;
 
 use crate::config::Config;
@@ -45,52 +43,27 @@ impl AppState {
     }
 }
 
-/// The Owl server and the app's named queries: the only way a handler
-/// reaches the database.
+/// The Owl server: the only way a handler reaches the database. The
+/// functions in `notesdb` run the app's named queries on `owl()`, or on
+/// the transaction that `transaction` hands to the work.
 pub struct Notes {
     owl: Client,
+    /// `queries.oql` as it is written, kept only for the route that shows
+    /// the page the queries by name. No query is run from it.
     queries: Queries,
 }
 
 impl Notes {
-    /// The driver, for what is not a named query: health, the catalogue,
+    /// The driver: what the functions in `notesdb` run a named query on,
+    /// and the way to what is not a named query: health, the catalogue,
     /// backups, bulk inserts and the console.
     pub fn owl(&self) -> &Client {
         &self.owl
     }
 
+    /// The named queries and their text, to show and not to run.
     pub fn queries(&self) -> &Queries {
         &self.queries
-    }
-
-    /// Run a named query with its parameters, and give its rows.
-    pub async fn run<T: DeserializeOwned>(&self, name: &str, params: Value) -> Result<Vec<T>, ApiError> {
-        Ok(self.owl.query(self.queries.get(name)?, params).await?)
-    }
-
-    /// Run a named query that gives one row or none.
-    pub async fn one<T: DeserializeOwned>(&self, name: &str, params: Value) -> Result<Option<T>, ApiError> {
-        Ok(self.run(name, params).await?.into_iter().next())
-    }
-
-    /// Run a named query inside a transaction.
-    pub async fn run_in<T: DeserializeOwned>(
-        &self,
-        tx: &Transaction,
-        name: &str,
-        params: Value,
-    ) -> Result<Vec<T>, ApiError> {
-        Ok(tx.query(self.queries.get(name)?, params).await?)
-    }
-
-    /// Run a named query that gives one row or none, inside a transaction.
-    pub async fn one_in<T: DeserializeOwned>(
-        &self,
-        tx: &Transaction,
-        name: &str,
-        params: Value,
-    ) -> Result<Option<T>, ApiError> {
-        Ok(self.run_in(tx, name, params).await?.into_iter().next())
     }
 
     /// Do the work in one transaction. The driver commits it, and does the

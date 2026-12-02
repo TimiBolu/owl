@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
 
+from .. import notesdb
 from ..database import Db
 from ..embedding import embed
 from ..errors import invalid
@@ -24,8 +25,8 @@ def search(db: Db, asked: Annotated[Search, Query()]) -> dict[str, Any]:
     # to search by meaning for.
     if vector is not None:
         if asked.notebook:
-            meaning = db.run("search_in_notebook", {"q": vector, "k": asked.k, "notebook": asked.notebook})
+            meaning = notesdb.search_in_notebook(db.client, q=vector, k=asked.k, notebook=asked.notebook)
         else:
-            meaning = db.run("search_all", {"q": vector, "k": asked.k})
-    words = db.run("search_words", {"pattern": "%" + asked.q + "%", "k": asked.k})
+            meaning = notesdb.search_all(db.client, q=vector, k=asked.k)
+    words = notesdb.search_words(db.client, pattern="%" + asked.q + "%", k=asked.k)
     return {"query": asked.q, "meaning": meaning, "words": words}

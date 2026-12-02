@@ -11,6 +11,7 @@ use crate::error::ApiError;
 use crate::extract::{Body, Id, User};
 use crate::ids::new_id;
 use crate::input::trimmed;
+use crate::notesdb::{self, LinkDeleteParams, LinkInsertParams};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -38,23 +39,21 @@ async fn create(
     if source.is_empty() || target.is_empty() || source == target {
         return Err(ApiError::invalid("a link runs from one note to another"));
     }
-    let id = new_id("l");
-    let notes = state.notes();
-    let (id_ref, source, target, kind, user) = (&id, &source, &target, &kind, &user);
-    notes
+    let link = LinkInsertParams { id: new_id("l"), source, target, kind };
+    let (link, user) = (&link, &user);
+    state
+        .notes()
         .transaction(|tx| async move {
-            let link = json!({ "id": id_ref, "source": source, "target": target, "kind": kind });
-            notes.run_in::<Row>(&tx, "link_insert", link).await?;
-            record(notes, &tx, user, &format!("linked to {target}"), Some(source)).await
+            notesdb::link_insert(&tx, link).await?;
+            record(&tx, user, &format!("linked to {}", link.target), Some(&link.source)).await
         })
         .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "row": { "id": id } }))))
+    Ok((StatusCode::CREATED, Json(json!({ "row": { "id": link.id } }))))
 }
 
 async fn remove(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, ApiError> {
-    let gone: Option<Row> = state.notes().one("link_delete", json!({ "id": id })).await?;
-    if gone.is_none() {
-        return Err(ApiError::missing("link", &id));
-    }
+    notesdb::link_delete_as::<Row>(state.notes().owl(), &LinkDeleteParams { id: id.clone() })
+        .await
+        .map_err(ApiError::or_missing("link", &id))?;
     Ok(Json(json!({ "deleted": id })))
 }

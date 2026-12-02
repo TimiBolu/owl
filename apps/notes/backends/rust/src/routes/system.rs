@@ -5,14 +5,14 @@
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use owl_client::Row;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::embedding::{embed, note_vector};
-use crate::error::ApiError;
+use crate::error::{found, ApiError};
 use crate::extract::Params;
 use crate::input::{count_words, trimmed};
+use crate::notesdb;
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -44,8 +44,8 @@ struct SeedNote {
 /// it is left alone.
 async fn seed(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let notes = state.notes();
-    let counted: Option<Row> = notes.one("seeded", json!({})).await?;
-    if counted.and_then(|row| row["count"].as_i64()).unwrap_or(0) > 0 {
+    let counted = found(notesdb::seeded(notes.owl()).await)?;
+    if counted.is_some_and(|row| row.count > 0) {
         return Ok(Json(json!({ "seeded": false })));
     }
     let text = tokio::fs::read_to_string(state.config().seed_file()).await.map_err(ApiError::internal)?;
@@ -72,7 +72,8 @@ async fn backup(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     Ok(Json(state.notes().owl().backup().await?))
 }
 
-/// The app's own queries by name, so the page can show what it asked.
+/// The app's own queries by name, so the page can show what it asked. This
+/// is the one use of `queries.oql` as text: nothing is run from it.
 async fn queries(State(state): State<AppState>) -> Json<Value> {
     let mut rows: Vec<(&str, &str)> = state.notes().queries().iter().collect();
     rows.sort();

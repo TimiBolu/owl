@@ -28,6 +28,15 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", format!("no {what} has the id {id}"))
     }
 
+    /// How the failure of a query that gives one row is answered: no row
+    /// means nothing has that id, and anything else is Owl's own failure.
+    pub fn or_missing<'a>(what: &'a str, id: &'a str) -> impl FnOnce(owl_client::Error) -> ApiError + 'a {
+        move |error| match error {
+            owl_client::Error::NoRow => Self::missing(what, id),
+            other => other.into(),
+        }
+    }
+
     /// No route or file is there. `place` is the path, with the method
     /// before it for a route.
     pub fn nothing_at(place: &str) -> Self {
@@ -37,6 +46,15 @@ impl ApiError {
     /// Something of the backend's own went wrong.
     pub fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
+    }
+}
+
+/// The row of a query that gives one, or none where Owl had no row to give.
+pub fn found<T>(answer: Result<T, owl_client::Error>) -> Result<Option<T>, ApiError> {
+    match answer {
+        Ok(row) => Ok(Some(row)),
+        Err(owl_client::Error::NoRow) => Ok(None),
+        Err(other) => Err(other.into()),
     }
 }
 

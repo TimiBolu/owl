@@ -3,6 +3,7 @@ import type { Row } from "owl-client";
 
 import { embed } from "../embedding.js";
 import { invalid } from "../errors.js";
+import { searchAll, searchInNotebook, searchWords } from "../notesdb.js";
 import { queryValue, textOf, whole } from "../values.js";
 import type { RouteOptions } from "./context.js";
 
@@ -18,10 +19,10 @@ export const searchRoutes: FastifyPluginAsyncTypebox<RouteOptions> = async (app,
     let meaning: Row[] = [];
     if (vector !== null) {
       meaning = notebook
-        ? await store.run("search_in_notebook", { q: vector, k, notebook })
-        : await store.run("search_all", { q: vector, k });
+        ? await searchInNotebook(store.db, { q: vector, k, notebook })
+        : await searchAll(store.db, { q: vector, k });
     }
-    const words = await store.run("search_words", { pattern: `%${q}%`, k });
+    const words = await searchWords(store.db, { pattern: `%${q}%`, k });
     return { query: q, meaning, words };
   });
 

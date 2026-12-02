@@ -9,9 +9,10 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
-from owl_client import Row
+from owl_client import NoRow, Querier, Row, Transaction
 
-from ..database import Database, Db, Step
+from .. import notesdb
+from ..database import Db
 from ..embedding import embed_note
 from ..errors import invalid, missing
 from ..ids import new_id
@@ -24,22 +25,23 @@ def count_words(text: str) -> int:
     return len(text.split())
 
 
-def record(step: Step, who: str, what: str, note: str | None) -> None:
-    step.run("activity_insert", {"id": new_id("a"), "note": note, "who": who, "what": what})
+def record(tx: Transaction, who: str, what: str, note: str | None) -> None:
+    notesdb.activity_insert(tx, id=new_id("a"), note=note, who=who, what=what)
 
 
-def note_row(db: Database, ident: str) -> Row:
-    rows = db.run("note_get", {"id": ident})
-    if not rows:
-        raise missing("note", ident)
-    return rows[0]
+def note_row(db: Querier, ident: str) -> notesdb.NoteGetRow:
+    try:
+        return notesdb.note_get(db, id=ident)
+    except NoRow:
+        raise missing("note", ident) from None
 
 
 @router.get("/notes")
 def list_notes(db: Db, asked: Annotated[NoteFilters, Query()]) -> dict[str, Any]:
-    filters = {"notebook": asked.notebook, "tag": asked.tag, "author": asked.author, "pinned": asked.pinned}
-    rows = db.run("notes_list", {**filters, "offset": asked.offset, "limit": asked.limit})
-    total = db.run("notes_count", filters)[0]["count"]
+    rows = notesdb.notes_list(
+        db.client, notebook=asked.notebook, tag=asked.tag, author=asked.author, pinned=asked.pinned, offset=asked.offset, limit=asked.limit
+    )
+    total = notesdb.notes_count(db.client, notebook=asked.notebook, tag=asked.tag, author=asked.author, pinned=asked.pinned)["count"]
     return {"rows": rows, "total": total, "offset": asked.offset, "limit": asked.limit}
 
 
@@ -51,31 +53,37 @@ def create_note(db: Db, user: User, body: Annotated[NewNote, Depends(body_as(New
         raise invalid("a note needs a notebook")
     ident = new_id("n")
 
-    def work(step: Step) -> None:
-        step.run("note_insert", {
-            "id": ident,
-            "title": body.title,
-            "body": body.body,
-            "notebook": body.notebook,
-            "author": user,
-            "tags": body.tags,
-            "words": count_words(body.body),
-            "checklist": [{"text": item, "done": False} for item in body.checklist],
-            "embedding": embed_note(body.title, body.body, body.tags),
-        })
-        record(step, user, "created", ident)
+    def work(tx: Transaction) -> None:
+        notesdb.note_insert(
+            tx,
+            id=ident,
+            title=body.title,
+            body=body.body,
+            notebook=body.notebook,
+            author=user,
+            tags=body.tags,
+            words=count_words(body.body),
+            checklist=[{"text": item, "done": False} for item in body.checklist],
+            embedding=embed_note(body.title, body.body, body.tags),
+        )
+        record(tx, user, "created", ident)
 
-    db.transaction(work)
-    return {"row": note_row(db, ident)}
+    db.client.transaction(work)
+    return {"row": note_row(db.client, ident)}
 
 
 @router.get("/notes/{ident}")
 def get_note(db: Db, ident: str) -> dict[str, Any]:
-    row = note_row(db, ident)
+    row = note_row(db.client, ident)
     # A note with no words to speak of has no vector, and nothing is like
     # it. Owl refuses a search for the nearest to no vector, so do not ask.
-    similar = db.run("note_similar", {"id": ident, "k": 4}) if row["has_vector"] else []
-    return {"row": row, "similar": similar[0]["similar"] if similar else []}
+    similar: Any = []
+    if row["has_vector"]:
+        try:
+            similar = notesdb.note_similar(db.client, id=ident, k=4)["similar"]
+        except NoRow:
+            pass  # The note went between the two queries.
+    return {"row": row, "similar": similar}
 
 
 @router.put("/notes/{ident}")
@@ -83,50 +91,53 @@ def edit_note(db: Db, user: User, ident: str, body: Annotated[NoteChanges, Depen
     if body.title == "":
         raise invalid("a note needs a title")
 
-    def work(step: Step) -> None:
-        rows = step.run("note_text", {"id": ident})
-        if not rows:
-            raise missing("note", ident)
-        now = rows[0]
+    def work(tx: Transaction) -> None:
+        try:
+            now = notesdb.note_text(tx, id=ident)
+        except NoRow:
+            raise missing("note", ident) from None
         title = now["title"] if body.title is None else body.title
         text = now["body"] if body.body is None else body.body
-        step.run("note_update", {
-            "id": ident,
-            "title": title,
-            "body": text,
-            "notebook": body.notebook or None,
-            "words": count_words(text),
-            "embedding": embed_note(title, text, now["tags"]),
-        })
-        record(step, user, "edited", ident)
+        notesdb.note_update(
+            tx,
+            id=ident,
+            title=title,
+            body=text,
+            notebook=body.notebook or None,
+            words=count_words(text),
+            embedding=embed_note(title, text, now["tags"]),
+        )
+        record(tx, user, "edited", ident)
 
-    db.transaction(work)
-    return {"row": note_row(db, ident)}
+    db.client.transaction(work)
+    return {"row": note_row(db.client, ident)}
 
 
 @router.delete("/notes/{ident}")
 def delete_note(db: Db, user: User, ident: str) -> dict[str, Any]:
-    def work(step: Step) -> None:
-        rows = step.run("note_delete", {"id": ident})
-        if not rows:
-            raise missing("note", ident)
+    def work(tx: Transaction) -> None:
+        try:
+            gone = notesdb.note_delete(tx, id=ident)
+        except NoRow:
+            raise missing("note", ident) from None
         # The note is gone, so the record of it names it by its title.
-        record(step, user, "deleted " + rows[0]["title"], None)
+        record(tx, user, "deleted " + gone["title"], None)
 
-    db.transaction(work)
+    db.client.transaction(work)
     return {"deleted": ident}
 
 
 @router.post("/notes/{ident}/pin")
 def pin_note(db: Db, user: User, ident: str) -> dict[str, Any]:
-    def work(step: Step) -> Row:
-        rows = step.run("note_pin", {"id": ident})
-        if not rows:
-            raise missing("note", ident)
-        record(step, user, "pinned" if rows[0]["pinned"] else "unpinned", ident)
-        return rows[0]
+    def work(tx: Transaction) -> Row:
+        try:
+            row = notesdb.note_pin(tx, id=ident)
+        except NoRow:
+            raise missing("note", ident) from None
+        record(tx, user, "pinned" if row["pinned"] else "unpinned", ident)
+        return row
 
-    return {"row": db.transaction(work)}
+    return {"row": db.client.transaction(work)}
 
 
 @router.post("/notes/{ident}/tags")
@@ -134,17 +145,21 @@ def change_tags(db: Db, user: User, ident: str, body: Annotated[TagChange, Depen
     if bool(body.add) == bool(body.remove):
         raise invalid("give a tag to add or a tag to remove")
 
-    def work(step: Step) -> Row:
-        rows = step.run("tag_add" if body.add else "tag_remove", {"id": ident, "tag": body.add or body.remove})
-        if not rows:
-            raise missing("note", ident)
+    def work(tx: Transaction) -> Row:
+        try:
+            if body.add:
+                row = notesdb.tag_add(tx, id=ident, tag=body.add)
+            else:
+                row = notesdb.tag_remove(tx, id=ident, tag=body.remove)
+        except NoRow:
+            raise missing("note", ident) from None
         # The tags are part of what a note is about.
-        now = step.run("note_text", {"id": ident})[0]
-        step.run("note_embedding", {"id": ident, "embedding": embed_note(now["title"], now["body"], now["tags"])})
-        record(step, user, "tagged " + body.add if body.add else "untagged " + body.remove, ident)
-        return rows[0]
+        now = notesdb.note_text(tx, id=ident)
+        notesdb.note_embedding(tx, id=ident, embedding=embed_note(now["title"], now["body"], now["tags"]))
+        record(tx, user, "tagged " + body.add if body.add else "untagged " + body.remove, ident)
+        return row
 
-    return {"row": db.transaction(work)}
+    return {"row": db.client.transaction(work)}
 
 
 @router.post("/notes/{ident}/checklist")
@@ -154,20 +169,21 @@ def change_checklist(
     if bool(body.add) == (body.toggle is not None):
         raise invalid("give an item to add or the place of one to toggle")
 
-    def work(step: Step) -> Row:
-        if body.add:
-            rows = step.run("checklist_add", {"id": ident, "text": body.add})
-        else:
-            rows = step.run("checklist_toggle", {"id": ident, "place": body.toggle})
-        if not rows:
-            raise missing("note", ident)
-        record(step, user, "added an item" if body.add else "ticked an item", ident)
-        return rows[0]
+    def work(tx: Transaction) -> Row:
+        try:
+            if body.add:
+                row = notesdb.checklist_add(tx, id=ident, text=body.add)
+            else:
+                row = notesdb.checklist_toggle(tx, id=ident, place=body.toggle)
+        except NoRow:
+            raise missing("note", ident) from None
+        record(tx, user, "added an item" if body.add else "ticked an item", ident)
+        return row
 
-    return {"row": db.transaction(work)}
+    return {"row": db.client.transaction(work)}
 
 
 @router.get("/notes/{ident}/graph")
 def note_graph(db: Db, ident: str, asked: Annotated[GraphDepth, Query()]) -> dict[str, Any]:
-    note_row(db, ident)
-    return {"rows": db.run("note_graph", {"id": ident, "depth": asked.depth})}
+    note_row(db.client, ident)
+    return {"rows": notesdb.note_graph(db.client, id=ident, depth=asked.depth)}

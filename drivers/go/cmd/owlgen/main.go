@@ -240,12 +240,27 @@ func renderQuery(out *bytes.Buffer, imports map[string]bool, one query) {
 	if !checked.Writes {
 		options = ", owl.Reads()"
 	}
+	pass := "ctx, db"
+	if params != "" {
+		pass += ", p"
+	}
 	if checked.One {
 		fmt.Fprintf(out, "func %s(%s) (%s, error) {\n", name, signature, row)
-		fmt.Fprintf(out, "\treturn owl.One[%s](ctx, db, %s, %s%s)\n}\n\n", row, constant, arguments, options)
+		fmt.Fprintf(out, "\treturn %sAs[%s](%s)\n}\n\n", name, row, pass)
 	} else {
 		fmt.Fprintf(out, "func %s(%s) ([]%s, error) {\n", name, signature, row)
-		fmt.Fprintf(out, "\treturn owl.Many[%s](ctx, db, %s, %s%s)\n}\n\n", row, constant, arguments, options)
+		fmt.Fprintf(out, "\treturn %sAs[%s](%s)\n}\n\n", name, row, pass)
+	}
+
+	// The same, with the row's type the caller's to choose.
+	fmt.Fprintf(out, "// %sAs is %s with each row decoded as T: json.RawMessage for the row as\n", name, name)
+	fmt.Fprintf(out, "// the server wrote it, to pass on unchanged, or a type of your own.\n")
+	if checked.One {
+		fmt.Fprintf(out, "func %sAs[T any](%s) (T, error) {\n", name, signature)
+		fmt.Fprintf(out, "\treturn owl.One[T](ctx, db, %s, %s%s)\n}\n\n", constant, arguments, options)
+	} else {
+		fmt.Fprintf(out, "func %sAs[T any](%s) ([]T, error) {\n", name, signature)
+		fmt.Fprintf(out, "\treturn owl.Many[T](ctx, db, %s, %s%s)\n}\n\n", constant, arguments, options)
 	}
 }
 

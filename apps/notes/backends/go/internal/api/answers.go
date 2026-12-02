@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 
-	owl "github.com/TimiBolu/owl/drivers/go"
 	"github.com/gin-gonic/gin"
 )
 
@@ -38,10 +37,9 @@ func sendDeleted(c *gin.Context, id string) {
 	c.PureJSON(http.StatusOK, deletedAnswer{Deleted: id})
 }
 
-// sendNamed runs a query that takes the given parameters and answers with
-// its rows.
-func (api *API) sendNamed(c *gin.Context, query string, params owl.Params) error {
-	rows, err := api.store.Run(c.Request.Context(), query, params)
+// sendAll answers with the rows a query gave, or with the error it ended
+// with.
+func sendAll(c *gin.Context, rows []json.RawMessage, err error) error {
 	if err != nil {
 		return err
 	}

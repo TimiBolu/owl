@@ -1,7 +1,22 @@
 # The notes backend in Rust
 
-axum on tokio, over the Owl driver in `drivers/rust`. It holds no query
+axum on tokio, over the Owl driver in `drivers/rust`. It writes no query
 text and makes no HTTP calls to Owl of its own.
+
+Every named query in `queries.oql` is a function in `src/notesdb.rs`,
+written by owlgen. A handler calls the function and fills in its `Params`
+struct, so a query that is not there, or a parameter misspelt or left
+out, does not compile. Nothing is looked up by name while a request runs.
+
+A row goes to the client as Owl wrote it. Handlers call the form named
+with `_as` and ask for `owl_client::Row`, so no field is added, dropped
+or reordered on the way, and the four backends answer byte for byte the
+same. Where a handler only reads a field, such as a count or a deleted
+note's title, it calls the typed form. A query that gives one row says
+`Error::NoRow` when there is none, and the handler answers 404.
+
+`queries.oql` is still read at startup, for one route: `GET /api/queries`
+shows the page the queries by name. No query is run from that text.
 
 ```bash
 cargo run -p notes-rust
@@ -15,12 +30,12 @@ folder). The built page is served from `web/dist` when it is there.
 | --- | --- |
 | `src/main.rs` | Starts the server. |
 | `src/config.rs` | The environment. |
-| `src/state.rs` | What handlers share: the Owl client and the named queries. |
-| `src/error.rs` | The one error type, and how Owl's failures become it. |
+| `src/state.rs` | What handlers share: the Owl client, and the queries' text for `/api/queries`. |
+| `src/error.rs` | The one error type, and how Owl's failures become it, "no row" among them. |
 | `src/extract.rs` | Bodies, query values, ids and the user, refused in the app's error shape. |
 | `src/embedding.rs`, `src/ids.rs`, `src/input.rs` | The rules every backend shares. |
 | `src/notesdb.rs` | The named queries as typed functions, written by owlgen and not edited. `main.rs` checks them against Owl's schema at startup. |
-| `src/routes/` | The routes, by area. |
+| `src/routes/` | The routes, by area. Each runs its queries through `notesdb`. |
 | `src/static_files.rs` | The built page, and the 404 for everything else. |
 
 ```bash

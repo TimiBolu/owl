@@ -30,8 +30,8 @@ It reads `PORT` (8711), `OWL_URL` (`http://127.0.0.1:7979`), `OWL_TOKEN`
 | --- | --- |
 | `notes_backend/app.py` | Puts the app together. |
 | `notes_backend/config.py` | The settings, from the environment. |
-| `notes_backend/database.py` | The driver's client and the named queries from `queries.oql`. |
-| `notes_backend/notesdb.py` | The queries as typed functions, written by the driver's generator; `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `.venv/bin/python -m owl_client.gen --queries ../../queries.oql --out notes_backend/notesdb.py`. |
+| `notes_backend/database.py` | The driver's client, and the text of `queries.oql` for `GET /api/queries` to show. |
+| `notes_backend/notesdb.py` | The queries as typed functions, written by the driver's generator. Every route runs its queries through these. `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `.venv/bin/python -m owl_client.gen --queries ../../queries.oql --out notes_backend/notesdb.py`. |
 | `notes_backend/inputs.py` | The typed bodies and query parameters, and who is asking. |
 | `notes_backend/errors.py` | Every failure as `{"error": {code, message, problem?}}`. |
 | `notes_backend/embedding.py`, `ids.py` | The embedding and the ids, as the app's README specifies them. |
@@ -39,9 +39,25 @@ It reads `PORT` (8711), `OWL_URL` (`http://127.0.0.1:7979`), `OWL_TOKEN`
 | `notes_backend/static.py` | The built page, from `web/dist`. |
 | `notes_backend/routes/` | The routes: `service`, `notebooks`, `notes`, `links`, `search`, `insights`, `console`. |
 
-There is no query text here except what a person types into the console,
-and no HTTP to Owl, no retry loop and no reading of `queries.oql`: those
-are the driver's.
+A route runs a query by calling its function in `notesdb.py`:
+`notesdb.note_get(db.client, id=ident)`. The values go in by name, so one
+left out or misspelt is a `TypeError`, and a type checker finds it first.
+A filter that was not asked for is passed as `None` and sent as null. The
+rows are the dicts Owl sent and are passed on as they are. Inside a
+transaction the same function is given the transaction in place of the
+client.
+
+A query that gives one row at most returns the row, and raises the
+driver's `NoRow` when there is none. Where that means the note, notebook
+or link asked for is not there, the route answers 404 `not_found`.
+
+No route looks a query up by name. `queries.oql` is still read once, when
+the backend starts, for `GET /api/queries` alone: the page shows the text
+of the app's queries, and the functions do not give it. Nothing is run
+from that copy.
+
+There is no query text written here except what a person types into the
+console, and no HTTP to Owl and no retry loop: those are the driver's.
 
 Three things are done differently from a plain FastAPI app, so that the
 four backends answer alike:

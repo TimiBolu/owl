@@ -46,22 +46,35 @@ python3 apps/notes/conformance.py http://127.0.0.1:8713
 
 | Where | What |
 | --- | --- |
-| `main.go` | Reads the settings, opens the store, starts Gin. |
+| `main.go` | Reads the settings, opens the store, checks the queries against Owl's schema, starts Gin. |
 | `internal/config` | `PORT`, `OWL_URL`, `OWL_TOKEN`, `NOTES_APP`. |
-| `internal/store` | The driver's client and the named queries of `queries.oql`. A handler names a query; no query text is in this backend. |
-| `internal/notesdb` | Every query of `queries.oql` as a Go function with typed parameters and rows, written by `owlgen`. `main.go` calls its `Verify` when the backend starts, which says in the log if the queries no longer fit Owl's schema. To write it again, start Owl with the schema, set `OWL_URL` and `OWL_TOKEN`, and run `go generate ./internal/notesdb`. The handlers do not use it yet: they pass rows on as Owl wrote them, as below. |
+| `internal/store` | The driver's client. It also reads `queries.oql` as text, only for `GET /api/queries`, which shows the page what the app asks. No query is run from that text. |
+| `internal/notesdb` | Every query of `queries.oql` as a Go function with typed parameters and rows, written by `owlgen`. This is how the handlers run every query. `queries.go` is not edited by hand. `main.go` calls its `Verify` when the backend starts, which says in the log if the queries no longer fit Owl's schema. To write it again after `queries.oql` or the schema has changed, start Owl with the schema, set `OWL_URL` and `OWL_TOKEN`, and run `go generate ./internal/notesdb`. |
 | `internal/embedding` | A note's text as a vector, the rule every backend shares. |
 | `internal/ids` | Ids for new rows. |
 | `internal/apierror` | The one shape of a refusal, and how Owl's failures map to it. |
 | `internal/api` | `api.go` the routes; `middleware.go` CORS, panics, the JSON-object rule; `requests.go` the request bodies and their rules; `params.go` the query string; `answers.go` response shapes; then the handlers by area: `notes.go`, `notebooks.go`, `links.go`, `search.go`, `insights.go`, `console.go`, `system.go`, `static.go`. |
 
-Three things to know before changing it:
+Four things to know before changing it:
 
-- **Rows are passed on as Owl wrote them.** The driver's `QueryRaw` gives
-  each row as JSON, and the handlers send that on, so a row's fields stay in
-  the order the query asked for. A handler that must look at a field decodes
-  just that field (`readRow`). Do not decode a row into a map and send the
-  map.
+- **A query is a function call.** For the query `note_pin` there is
+  `notesdb.NotePin(ctx, db, notesdb.NotePinParams{ID: id})`. `db` is the
+  client, or the `*owl.Tx` inside a transaction. A parameter with the wrong
+  name or type does not compile. An optional parameter is a pointer, and nil
+  reaches Owl as null, which the list queries read as "any". A query that
+  gives one row at most returns `owl.ErrNoRow` when there is none; the
+  handler turns that into the 404 (`noSuchNote`, `sendDeletedOr`). A change
+  whose row nobody reads passes its error through `written`, which lets
+  "no row" go.
+- **Rows are passed on as Owl wrote them.** A handler that sends rows to the
+  client calls the `As[json.RawMessage]` form, such as
+  `notesdb.NotesListAs[json.RawMessage]`, which gives each row as the JSON
+  Owl wrote, so a row's fields stay in the order the query asked for. The
+  conformance run compares the backends byte for byte, so do not send a
+  typed row or a map in its place. A handler that must also look at a field
+  of a row it sends decodes just that field (`readRow`). The typed form
+  (`notesdb.NotesCount`, `notesdb.NoteText`) is for rows the handler reads
+  and does not send.
 - **A change and its activity line are one transaction**, through the
   driver's `Transaction`, which runs the work again when another change to
   the same note commits first. After three attempts the client gets Owl's

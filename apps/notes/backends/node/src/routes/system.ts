@@ -2,8 +2,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
+import { loadQueries } from "owl-client";
 
 import { noteVector } from "../embedding.js";
+import { seeded } from "../notesdb.js";
 import { countWords } from "../values.js";
 import type { RouteOptions } from "./context.js";
 
@@ -33,8 +35,8 @@ export const systemRoutes: FastifyPluginAsyncTypebox<RouteOptions> = async (app,
 
   // Fill an empty database from seed.json. A database with users in it is left alone.
   app.post("/seed", async () => {
-    const users = await store.run<{ count: number }>("seeded");
-    if ((users[0]?.count ?? 0) > 0) return { seeded: false };
+    const users = await seeded(store.db);
+    if ((users.count ?? 0) > 0) return { seeded: false };
     const seed = JSON.parse(await readFile(join(config.notesApp, "seed.json"), "utf8")) as Seed;
     for (const note of seed.notes) {
       note["words"] = countWords(note.body);
@@ -47,8 +49,12 @@ export const systemRoutes: FastifyPluginAsyncTypebox<RouteOptions> = async (app,
     return { seeded: true, inserted };
   });
 
-  // The app's own queries, so the page can show what it asked.
+  // The app's own queries, so the page can show what it asked. This is the
+  // one use of queries.oql when the backend runs: the page is shown each
+  // query's name and text as the file has them, and the functions in
+  // notesdb.ts keep their text to themselves.
+  const queries = loadQueries(join(config.notesApp, "queries.oql"));
   app.get("/queries", async () => ({
-    rows: [...store.queries.names].sort().map((name) => ({ name, query: store.queries.get(name) })),
+    rows: [...queries.names].sort().map((name) => ({ name, query: queries.get(name) })),
   }));
 };

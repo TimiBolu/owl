@@ -20,9 +20,9 @@ func queryText(c *gin.Context, name string) string {
 
 // queryOptional gives a query-string value, or nil when it is absent or
 // empty. A nil reaches Owl as null, which the queries read as "any".
-func queryOptional(c *gin.Context, name string) any {
+func queryOptional(c *gin.Context, name string) *string {
 	if value := queryText(c, name); value != "" {
-		return value
+		return &value
 	}
 	return nil
 }

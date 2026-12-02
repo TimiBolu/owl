@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use owl_client::{Client, Error, Querier, QueryOptions};
+use serde::de::DeserializeOwned;
 
 /// The text of the query users.
 const USERS_QUERY: &str = r"users.sort { .name }.select {
@@ -30,6 +31,12 @@ pub struct UsersRow {
 /// Runs the query users, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn users(db: &impl Querier) -> Result<Vec<UsersRow>, Error> {
+    users_as(db).await
+}
+
+/// users with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn users_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<Vec<T>, Error> {
     owl_client::many(db, USERS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -59,6 +66,15 @@ pub struct UserUpsertRow {
 /// Runs the query user_upsert, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn user_upsert(db: &impl Querier, p: &UserUpsertParams) -> Result<UserUpsertRow, Error> {
+    user_upsert_as(db, p).await
+}
+
+/// user_upsert with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn user_upsert_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &UserUpsertParams,
+) -> Result<T, Error> {
     owl_client::one(db, USER_UPSERT_QUERY, p, QueryOptions::new()).await
 }
 
@@ -91,6 +107,12 @@ pub struct NotebooksRow {
 /// Runs the query notebooks, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn notebooks(db: &impl Querier) -> Result<Vec<NotebooksRow>, Error> {
+    notebooks_as(db).await
+}
+
+/// notebooks with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn notebooks_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<Vec<T>, Error> {
     owl_client::many(db, NOTEBOOKS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -124,6 +146,15 @@ pub async fn notebook_insert(
     db: &impl Querier,
     p: &NotebookInsertParams,
 ) -> Result<NotebookInsertRow, Error> {
+    notebook_insert_as(db, p).await
+}
+
+/// notebook_insert with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn notebook_insert_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NotebookInsertParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTEBOOK_INSERT_QUERY, p, QueryOptions::new()).await
 }
 
@@ -151,6 +182,15 @@ pub async fn notebook_delete(
     db: &impl Querier,
     p: &NotebookDeleteParams,
 ) -> Result<NotebookDeleteRow, Error> {
+    notebook_delete_as(db, p).await
+}
+
+/// notebook_delete with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn notebook_delete_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NotebookDeleteParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTEBOOK_DELETE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -217,6 +257,15 @@ pub async fn notes_list(
     db: &impl Querier,
     p: &NotesListParams,
 ) -> Result<Vec<NotesListRow>, Error> {
+    notes_list_as(db, p).await
+}
+
+/// notes_list with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn notes_list_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NotesListParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, NOTES_LIST_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -248,6 +297,15 @@ pub struct NotesCountRow {
 /// Runs the query notes_count, which reads and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn notes_count(db: &impl Querier, p: &NotesCountParams) -> Result<NotesCountRow, Error> {
+    notes_count_as(db, p).await
+}
+
+/// notes_count with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn notes_count_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NotesCountParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTES_COUNT_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -316,6 +374,15 @@ pub struct NoteGetRowChecklist {
 /// Runs the query note_get, which reads and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_get(db: &impl Querier, p: &NoteGetParams) -> Result<NoteGetRow, Error> {
+    note_get_as(db, p).await
+}
+
+/// note_get with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_get_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteGetParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_GET_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -351,6 +418,15 @@ pub async fn note_similar(
     db: &impl Querier,
     p: &NoteSimilarParams,
 ) -> Result<NoteSimilarRow, Error> {
+    note_similar_as(db, p).await
+}
+
+/// note_similar with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_similar_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteSimilarParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_SIMILAR_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -373,6 +449,15 @@ pub async fn note_graph(
     db: &impl Querier,
     p: &NoteGraphParams,
 ) -> Result<Vec<serde_json::Value>, Error> {
+    note_graph_as(db, p).await
+}
+
+/// note_graph with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn note_graph_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteGraphParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, NOTE_GRAPH_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -415,6 +500,15 @@ pub struct NoteInsertRow {
 /// Runs the query note_insert, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_insert(db: &impl Querier, p: &NoteInsertParams) -> Result<NoteInsertRow, Error> {
+    note_insert_as(db, p).await
+}
+
+/// note_insert with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_insert_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteInsertParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_INSERT_QUERY, p, QueryOptions::new()).await
 }
 
@@ -450,6 +544,15 @@ pub struct NoteUpdateRow {
 /// Runs the query note_update, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_update(db: &impl Querier, p: &NoteUpdateParams) -> Result<NoteUpdateRow, Error> {
+    note_update_as(db, p).await
+}
+
+/// note_update with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_update_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteUpdateParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_UPDATE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -476,6 +579,15 @@ pub struct NoteTextRow {
 /// Runs the query note_text, which reads and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_text(db: &impl Querier, p: &NoteTextParams) -> Result<NoteTextRow, Error> {
+    note_text_as(db, p).await
+}
+
+/// note_text with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_text_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteTextParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_TEXT_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -505,6 +617,15 @@ pub async fn note_embedding(
     db: &impl Querier,
     p: &NoteEmbeddingParams,
 ) -> Result<NoteEmbeddingRow, Error> {
+    note_embedding_as(db, p).await
+}
+
+/// note_embedding with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_embedding_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteEmbeddingParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_EMBEDDING_QUERY, p, QueryOptions::new()).await
 }
 
@@ -530,6 +651,15 @@ pub struct NoteDeleteRow {
 /// Runs the query note_delete, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_delete(db: &impl Querier, p: &NoteDeleteParams) -> Result<NoteDeleteRow, Error> {
+    note_delete_as(db, p).await
+}
+
+/// note_delete with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_delete_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NoteDeleteParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_DELETE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -555,6 +685,15 @@ pub struct NotePinRow {
 /// Runs the query note_pin, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_pin(db: &impl Querier, p: &NotePinParams) -> Result<NotePinRow, Error> {
+    note_pin_as(db, p).await
+}
+
+/// note_pin with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn note_pin_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &NotePinParams,
+) -> Result<T, Error> {
     owl_client::one(db, NOTE_PIN_QUERY, p, QueryOptions::new()).await
 }
 
@@ -581,6 +720,15 @@ pub struct TagAddRow {
 /// Runs the query tag_add, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn tag_add(db: &impl Querier, p: &TagAddParams) -> Result<TagAddRow, Error> {
+    tag_add_as(db, p).await
+}
+
+/// tag_add with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn tag_add_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &TagAddParams,
+) -> Result<T, Error> {
     owl_client::one(db, TAG_ADD_QUERY, p, QueryOptions::new()).await
 }
 
@@ -605,6 +753,15 @@ pub struct TagRemoveRow {
 /// Runs the query tag_remove, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn tag_remove(db: &impl Querier, p: &TagRemoveParams) -> Result<TagRemoveRow, Error> {
+    tag_remove_as(db, p).await
+}
+
+/// tag_remove with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn tag_remove_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &TagRemoveParams,
+) -> Result<T, Error> {
     owl_client::one(db, TAG_REMOVE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -640,6 +797,15 @@ pub async fn checklist_add(
     db: &impl Querier,
     p: &ChecklistAddParams,
 ) -> Result<ChecklistAddRow, Error> {
+    checklist_add_as(db, p).await
+}
+
+/// checklist_add with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn checklist_add_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &ChecklistAddParams,
+) -> Result<T, Error> {
     owl_client::one(db, CHECKLIST_ADD_QUERY, p, QueryOptions::new()).await
 }
 
@@ -678,6 +844,15 @@ pub async fn checklist_toggle(
     db: &impl Querier,
     p: &ChecklistToggleParams,
 ) -> Result<ChecklistToggleRow, Error> {
+    checklist_toggle_as(db, p).await
+}
+
+/// checklist_toggle with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn checklist_toggle_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &ChecklistToggleParams,
+) -> Result<T, Error> {
     owl_client::one(db, CHECKLIST_TOGGLE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -703,6 +878,15 @@ pub struct LinkInsertRow {
 /// Runs the query link_insert, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn link_insert(db: &impl Querier, p: &LinkInsertParams) -> Result<LinkInsertRow, Error> {
+    link_insert_as(db, p).await
+}
+
+/// link_insert with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn link_insert_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &LinkInsertParams,
+) -> Result<T, Error> {
     owl_client::one(db, LINK_INSERT_QUERY, p, QueryOptions::new()).await
 }
 
@@ -724,6 +908,15 @@ pub struct LinkDeleteRow {
 /// Runs the query link_delete, which writes and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn link_delete(db: &impl Querier, p: &LinkDeleteParams) -> Result<LinkDeleteRow, Error> {
+    link_delete_as(db, p).await
+}
+
+/// link_delete with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn link_delete_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &LinkDeleteParams,
+) -> Result<T, Error> {
     owl_client::one(db, LINK_DELETE_QUERY, p, QueryOptions::new()).await
 }
 
@@ -753,6 +946,15 @@ pub async fn activity_insert(
     db: &impl Querier,
     p: &ActivityInsertParams,
 ) -> Result<ActivityInsertRow, Error> {
+    activity_insert_as(db, p).await
+}
+
+/// activity_insert with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn activity_insert_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &ActivityInsertParams,
+) -> Result<T, Error> {
     owl_client::one(db, ACTIVITY_INSERT_QUERY, p, QueryOptions::new()).await
 }
 
@@ -787,6 +989,15 @@ pub async fn activity_feed(
     db: &impl Querier,
     p: &ActivityFeedParams,
 ) -> Result<Vec<ActivityFeedRow>, Error> {
+    activity_feed_as(db, p).await
+}
+
+/// activity_feed with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn activity_feed_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &ActivityFeedParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, ACTIVITY_FEED_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -811,6 +1022,15 @@ pub async fn search_all(
     db: &impl Querier,
     p: &SearchAllParams,
 ) -> Result<Vec<serde_json::Value>, Error> {
+    search_all_as(db, p).await
+}
+
+/// search_all with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn search_all_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &SearchAllParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, SEARCH_ALL_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -836,6 +1056,15 @@ pub async fn search_in_notebook(
     db: &impl Querier,
     p: &SearchInNotebookParams,
 ) -> Result<Vec<serde_json::Value>, Error> {
+    search_in_notebook_as(db, p).await
+}
+
+/// search_in_notebook with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn search_in_notebook_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &SearchInNotebookParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(
         db,
         SEARCH_IN_NOTEBOOK_QUERY,
@@ -876,6 +1105,15 @@ pub async fn search_words(
     db: &impl Querier,
     p: &SearchWordsParams,
 ) -> Result<Vec<SearchWordsRow>, Error> {
+    search_words_as(db, p).await
+}
+
+/// search_words with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn search_words_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+    p: &SearchWordsParams,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, SEARCH_WORDS_QUERY, p, QueryOptions::new().reads(true)).await
 }
 
@@ -888,6 +1126,12 @@ const TAGS_QUERY: &str =
 /// Runs the query tags, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn tags(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    tags_as(db).await
+}
+
+/// tags with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn tags_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<Vec<T>, Error> {
     owl_client::many(db, TAGS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -901,6 +1145,14 @@ const STATS_NOTEBOOKS_QUERY: &str = r"notes.group_by { notebook: .notebook.name 
 /// Runs the query stats_notebooks, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_notebooks(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_notebooks_as(db).await
+}
+
+/// stats_notebooks with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_notebooks_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(
         db,
         STATS_NOTEBOOKS_QUERY,
@@ -921,6 +1173,14 @@ const STATS_MONTHS_QUERY: &str = r#"notes.group_by { month: format_date(.created
 /// Runs the query stats_months, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_months(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_months_as(db).await
+}
+
+/// stats_months with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_months_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_MONTHS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -949,6 +1209,14 @@ pub struct StatsAuthorsRow {
 /// Runs the query stats_authors, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_authors(db: &impl Querier) -> Result<Vec<StatsAuthorsRow>, Error> {
+    stats_authors_as(db).await
+}
+
+/// stats_authors with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_authors_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_AUTHORS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -973,6 +1241,14 @@ pub struct StatsLongestRow {
 /// Runs the query stats_longest, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_longest(db: &impl Querier) -> Result<Vec<StatsLongestRow>, Error> {
+    stats_longest_as(db).await
+}
+
+/// stats_longest with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_longest_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_LONGEST_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -990,6 +1266,14 @@ const STATS_SHARED_TAGS_QUERY: &str = r"notes {
 /// Runs the query stats_shared_tags, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_shared_tags(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_shared_tags_as(db).await
+}
+
+/// stats_shared_tags with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_shared_tags_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(
         db,
         STATS_SHARED_TAGS_QUERY,
@@ -1021,6 +1305,14 @@ pub struct StatsThemesRow {
 /// Runs the query stats_themes, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_themes(db: &impl Querier) -> Result<Vec<StatsThemesRow>, Error> {
+    stats_themes_as(db).await
+}
+
+/// stats_themes with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_themes_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_THEMES_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -1036,6 +1328,14 @@ const STATS_TODOS_QUERY: &str = r"notes {
 /// Runs the query stats_todos, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_todos(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_todos_as(db).await
+}
+
+/// stats_todos with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_todos_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_TODOS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -1046,6 +1346,14 @@ const STATS_PROGRESS_QUERY: &str =
 /// Runs the query stats_progress, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_progress(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_progress_as(db).await
+}
+
+/// stats_progress with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_progress_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(
         db,
         STATS_PROGRESS_QUERY,
@@ -1066,6 +1374,14 @@ const STATS_ATTENTION_QUERY: &str = r"notes.where { .pinned }.union(notes.where 
 /// Runs the query stats_attention, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_attention(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_attention_as(db).await
+}
+
+/// stats_attention with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_attention_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(
         db,
         STATS_ATTENTION_QUERY,
@@ -1085,6 +1401,14 @@ const STATS_SIZES_QUERY: &str = r#"notes.group_by { size: case { .words > 28 -> 
 /// Runs the query stats_sizes, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_sizes(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_sizes_as(db).await
+}
+
+/// stats_sizes with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_sizes_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_SIZES_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -1099,6 +1423,14 @@ const STATS_OWNERS_QUERY: &str = r"users {
 /// Runs the query stats_owners, which reads. Its rows are given as the server wrote them.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn stats_owners(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+    stats_owners_as(db).await
+}
+
+/// stats_owners with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own.
+pub async fn stats_owners_as<T: DeserializeOwned + Send>(
+    db: &impl Querier,
+) -> Result<Vec<T>, Error> {
     owl_client::many(db, STATS_OWNERS_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
@@ -1114,6 +1446,12 @@ pub struct SeededRow {
 /// Runs the query seeded, which reads and gives one row, or `Error::NoRow`.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn seeded(db: &impl Querier) -> Result<SeededRow, Error> {
+    seeded_as(db).await
+}
+
+/// seeded with each row decoded as `T`: the row as the server wrote it, to pass on
+/// unchanged, or a type of your own. With no row the error is `Error::NoRow`.
+pub async fn seeded_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<T, Error> {
     owl_client::one(db, SEEDED_QUERY, (), QueryOptions::new().reads(true)).await
 }
 

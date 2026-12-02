@@ -1,8 +1,9 @@
 // The notes backend in Go, on Gin.
 //
 // It keeps nothing itself: every request becomes one or more of the named
-// queries in ../../queries.oql, sent to an Owl server through the Owl
-// driver in drivers/go with their values as parameters. See README.md here
+// queries in ../../queries.oql, each run as the Go function internal/notesdb
+// has for it, on an Owl server through the Owl driver in drivers/go. See
+// README.md here
 // for how to run it and ../../README.md for the routes, which are the same
 // in every backend.
 package main

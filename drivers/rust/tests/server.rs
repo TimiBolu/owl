@@ -1012,7 +1012,9 @@ async fn owlgen_writes_the_file_or_says_which_query_the_schema_refuses() {
         "    #[serde(default)]\n    pub note: Option<String>,",
         "pub struct OpenOrdersRowItems {\n    pub sku: String,\n    pub qty: i64,\n}",
         "/// Orders of one customer.",
-        "pub async fn order_count(db: &impl Querier) -> Result<OrderCountRow, Error> {",
+        "pub async fn order_count(db: &impl Querier) -> Result<OrderCountRow, Error> {\n    order_count_as(db).await\n}",
+        "pub async fn order_count_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<T, Error> {",
+        "pub async fn open_orders_as<T: DeserializeOwned + Send>(",
         "(\"order_count\", ORDER_COUNT_QUERY, \"takes() gives(count:Integer) one\"),",
     ] {
         assert!(code.contains(want), "the code does not have:\n{want}\n\n{code}");

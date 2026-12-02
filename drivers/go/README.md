@@ -141,6 +141,10 @@ for _, order := range orders {
 - **One row or many.** A query that gives one row at most (it ends in
   `first()` or `count()`, inserts or upserts one row, or asks by `id`)
   returns the row, and `owl.ErrNoRow` when there is none.
+- **The row's type can be yours.** Beside each function is one named
+  with `As`, which takes the same parameters and decodes each row as the
+  type you name: `OpenOrdersAs[json.RawMessage](ctx, db, p)` gives the
+  rows as the server wrote them, to pass on unchanged.
 - **A query that reads is sent as one.** The server says which queries
   write. The others carry no idempotency key and are sent once.
 - **Types.** `String` is `string`, `Integer` `int64`, `Float` `float64`,
