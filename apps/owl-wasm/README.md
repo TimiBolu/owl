@@ -7,7 +7,7 @@ so it is still there when the page is loaded again.
 ## Try it
 
 ```sh
-wasm-pack build apps/owl-wasm --target web --release --out-dir pkg
+wasm-pack build apps/owl-wasm --target web --profile browser --out-dir pkg
 node apps/owl-wasm/demo/serve.mjs
 ```
 
@@ -79,4 +79,37 @@ gives it back, and renaming a file rewrites a header, none of which waits.
 - **Thirty-two bits.** A database is at most 4 GB, and so is memory.
 - **The clock and randomness come from the browser.**
 
-The build is about 6.4 MB, 1.7 MB compressed, and has not been made smaller.
+## How big it is
+
+The engine is fetched before the first query, so its size is a wait. Built
+with the `browser` profile it is 3.8 MB, and 0.90 MB as a server sends it
+compressed:
+
+```bash
+wasm-pack build apps/owl-wasm --target web --profile browser --out-dir pkg
+```
+
+A plain `--release` build is 7.6 MB, 1.37 MB as sent. What each step saves,
+each measured on a build of its own, as sent:
+
+| Build | As sent |
+| --- | --- |
+| `--release` | 1.37 MB |
+| as one unit and across crates, no names kept | 1.26 MB |
+| and optimised for size (`opt-level = "s"`) | 1.06 MB |
+| and for size above all (`"z"`): the `browser` profile | 0.95 MB |
+| and regex without the parts that only make it faster | 0.90 MB |
+
+- **The names** of the functions are 1.7 MB of the plain build and nearly
+  nothing of what is sent, because they compress well.
+- **Timed** on six thousand inserts and five kinds of query, no build was
+  slower than the plain one. The timings varied too much on the machine
+  they were made on to say more than that.
+- **Regex without Unicode** would be 0.85 MB, and `ilike` then fails, so
+  it keeps Unicode.
+- **Not tried:** `wasm-opt`, which this build does not run, and leaving
+  out of the engine what a browser never uses.
+
+Of the code, Owl's own is two thirds: the executor, the parser and the
+store are the largest parts. Regex is a seventh, and sorting, made once
+for each place that sorts, a twelfth.
