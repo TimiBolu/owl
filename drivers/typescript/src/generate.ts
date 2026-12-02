@@ -21,42 +21,92 @@ export interface CheckedQuery extends NamedQuery {
 
 /**
  * The queries of a file in the order they are written. The text of each
- * is what `Queries.parse` gives for it.
+ * is what `Queries.parse` gives for it. A name given to two queries is an
+ * error that says where both are.
  */
 export function readQueries(source: string): NamedQuery[] {
   const texts = Queries.parse(source);
   const found = new Map<string, NamedQuery>();
+  const lineOf = new Map<string, number>();
   let current: NamedQuery | undefined;
   let inComment = false;
-  for (const line of source.split(/\r?\n/)) {
+  source.split(/\r?\n/).forEach((line, index) => {
     if (line.startsWith(NAME)) {
       const name = line.slice(NAME.length).trim();
-      // A name written twice is one query: the first comment, the last text.
+      const first = lineOf.get(name);
+      if (name && first !== undefined) {
+        throw new Error(`the name ${name} is given to two queries, at lines ${first} and ${index + 1}: rename one`);
+      }
       current = { name, doc: [], text: texts.has(name) ? texts.get(name) : "" };
-      if (name && !found.has(name)) found.set(name, current);
+      if (name) {
+        found.set(name, current);
+        lineOf.set(name, index + 1);
+      }
       inComment = true;
     } else if (current && inComment && line.startsWith("--")) {
       current.doc.push(line.slice(2).trim());
     } else {
       inComment = false;
     }
-  }
+  });
   return [...found.values()];
 }
 
-/** The words a function cannot be named, and the names the file written uses itself. */
-const TAKEN = new Set(
+/**
+ * The words the language keeps, which a function cannot be named. No query
+ * can be named into one of these, so the function for such a query has
+ * `Query` after its name.
+ */
+const RESERVED = new Set(
   ("break case catch class const continue debugger default delete do else enum export extends false finally for " +
     "function if import in instanceof new null return super switch this throw true try typeof var void while with " +
     "yield let static implements interface package private protected public await async " +
-    "verify made many one signature").split(" "),
+    "undefined arguments eval").split(" "),
 );
+
+/** The names the file written declares or imports for itself, which no query may take. */
+const OWN = new Set(["queries", "verify", "many", "one", "signature"]);
 
 /** Turns `notes_list` into `notesList`, the name of its function. */
 export function functionName(name: string): string {
   const pascal = typeName(name);
   const camel = pascal.charAt(0).toLowerCase() + pascal.slice(1);
-  return TAKEN.has(camel) ? `${camel}Query` : camel;
+  return RESERVED.has(camel) ? `${camel}Query` : camel;
+}
+
+/**
+ * The names the file written declares for a query: its function, the
+ * constant that holds its text, and the interfaces of its parameters and
+ * its rows.
+ */
+export function identifiers(name: string): string[] {
+  const func = functionName(name);
+  const type = typeName(name);
+  return [func, `${func}Query`, `${type}Params`, `${type}Row`];
+}
+
+/**
+ * Throws if the file for these queries would declare a name twice: a name
+ * given to two queries, two queries whose names come to the same
+ * identifier, or a query whose identifier the file uses itself. Nothing is
+ * renamed to make room; the error names the queries, and one is to be
+ * renamed in the queries file.
+ */
+export function checkNames(queries: readonly { name: string }[]): void {
+  const declaredBy = new Map<string, string>();
+  for (const { name } of queries) {
+    for (const identifier of identifiers(name)) {
+      if (OWN.has(identifier)) {
+        throw new Error(`the query ${name} would declare ${identifier}, a name the file written uses itself: rename it`);
+      }
+      const other = declaredBy.get(identifier);
+      if (other === name) throw new Error(`the name ${name} is given to two queries: rename one`);
+      if (other !== undefined) {
+        throw new Error(`the queries ${other} and ${name} would both declare ${identifier}: rename one`);
+      }
+      declaredBy.set(identifier, name);
+    }
+  }
 }
 
 /** Turns `notes_list` into `NotesList`, which its types are named after. */
@@ -92,11 +142,15 @@ export function tsType(declared: string): string {
   const optional = inside("Optional");
   if (optional !== undefined) {
     const of = tsType(optional);
-    return of === "unknown" ? of : `${of} | null`;
+    // Unknown already takes null, and an optional of an optional is null once.
+    return of === "unknown" || of.endsWith(" | null") ? of : `${of} | null`;
   }
   const list = inside("List");
   if (list !== undefined) {
     const of = tsType(list);
+    // A union is put in brackets, or `[]` would bind to its last member only.
+    // The only union written here is `T | null`; one inside an object's
+    // braces is closed off by them.
     return of.endsWith(" | null") ? `(${of})[]` : `${of}[]`;
   }
   if (declared.startsWith("{") && declared.endsWith("}")) {
@@ -198,13 +252,23 @@ function renderQuery(query: CheckedQuery): string {
   return out;
 }
 
-/** The check a program makes when it starts: that the server still takes and gives what the file was made for. */
-function renderVerify(queries: CheckedQuery[]): string {
+/**
+ * The queries as a value a program can read, and the check it makes when
+ * it starts: that the server still takes and gives what the file was made
+ * for.
+ */
+function renderVerify(file: string, queries: CheckedQuery[]): string {
   const rows = queries.map(
-    (query) => `  [${JSON.stringify(query.name)}, ${functionName(query.name)}Query, ${JSON.stringify(signature(query.checked))}],\n`,
+    (query) =>
+      `  { name: ${JSON.stringify(query.name)}, text: ${functionName(query.name)}Query, signature: ${JSON.stringify(signature(query.checked))} },\n`,
   );
-  return `/** What each query took and gave when this file was written. */
-const made: ReadonlyArray<readonly [name: string, text: string, signature: string]> = [
+  return `/**
+ * The queries of this file, in the order ${file.replace(/\*\//g, "*\\/")} has them: the name of
+ * each, its text, and what it took and gave when this file was written, on
+ * one line as \`signature\` writes it. A program that lists its queries reads
+ * them here, and needs no queries file when it runs.
+ */
+export const queries: ReadonlyArray<{ readonly name: string; readonly text: string; readonly signature: string }> = [
 ${rows.join("")}];
 
 /**
@@ -215,10 +279,10 @@ ${rows.join("")}];
  * it once when the program starts.
  */
 export async function verify(db: Client): Promise<void> {
-  const answers = await Promise.all(made.map(([, text]) => db.check(text)));
+  const answers = await Promise.all(queries.map((query) => db.check(query.text)));
   const changed: string[] = [];
   answers.forEach((checked, index) => {
-    const [name, , was] = made[index]!;
+    const { name, signature: was } = queries[index]!;
     if (!checked.ok) changed.push(\`\${name}: the server does not accept it: \${checked.problem.message}\`);
     else if (signature(checked) !== was) changed.push(\`\${name}: was \${was}; is \${signature(checked)}\`);
   });
@@ -231,9 +295,11 @@ export async function verify(db: Client): Promise<void> {
 
 /**
  * The file owlgen writes for `queries`, read from a file named `file`.
- * `driver` is the name the file imports the driver by.
+ * `driver` is the name the file imports the driver by. It throws if two of
+ * the queries would declare the same name: see `checkNames`.
  */
 export function render(file: string, queries: CheckedQuery[], driver = "owl-client"): string {
+  checkNames(queries);
   const imports = ["signature", "type Client", "type Querier"];
   if (queries.some((query) => !query.checked.one)) imports.push("many");
   if (queries.some((query) => query.checked.one)) imports.push("one");
@@ -248,29 +314,24 @@ export function render(file: string, queries: CheckedQuery[], driver = "owl-clie
     `// A reference is the id of the row it points at.\n\n` +
     `import { ${imports.join(", ")} } from ${JSON.stringify(driver)};\n\n` +
     queries.map(renderQuery).join("") +
-    renderVerify(queries)
+    renderVerify(file, queries)
   );
 }
 
 /**
  * Ask the server behind `db` what each query in the file at `path` takes
  * and gives, and give the TypeScript file for them. It throws, naming each
- * one, if the schema does not accept a query.
+ * one, if the schema does not accept a query, and before asking if two
+ * queries would declare the same name.
  */
 export async function generate(db: Client, path: string, driver?: string): Promise<string> {
   const found = readQueries(readFileSync(path, "utf8"));
   if (found.length === 0) throw new Error(`${path} has no query: one begins at a line \`-- name: <name>\``);
-  // The names the file declares for each query: its function and its text.
-  const declared = new Map<string, string>();
+  // Before the server is asked anything: a clash of names is the file's own fault.
+  checkNames(found);
   const checked: CheckedQuery[] = [];
   const refused: string[] = [];
   for (const query of found) {
-    const func = functionName(query.name);
-    for (const name of [func, `${func}Query`]) {
-      const other = declared.get(name);
-      if (other !== undefined) throw new Error(`the queries ${other} and ${query.name} would both declare ${name}: rename one`);
-      declared.set(name, query.name);
-    }
     let answer: Check;
     try {
       answer = await db.check(query.text);

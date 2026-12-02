@@ -11,6 +11,11 @@
 //
 // The queries stay in OQL, in the one file every language reads. Nothing
 // here builds a query.
+//
+// Every name the file written declares must be one thing. Owlgen stops,
+// and writes nothing, when a name is given twice in the queries file, when
+// two queries would have the same Go name, or when a query would have a
+// name the file keeps for itself: Verify, Queries, Query.
 package main
 
 import (
@@ -25,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	owl "github.com/TimiBolu/owl/drivers/go"
 )
@@ -44,7 +51,9 @@ func main() {
 
 // query is one named query and what the server said of it.
 type query struct {
-	name    string
+	name string
+	// line is where the file names it, counted from 1.
+	line    int
 	doc     []string
 	text    string
 	checked *owl.Checked
@@ -65,9 +74,15 @@ func run(path, out, pkg, url, token string) error {
 		}
 		pkg = filepath.Base(filepath.Dir(absolute))
 	}
-	found := read(string(source))
+	found, err := read(string(source))
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
 	if len(found) == 0 {
 		return fmt.Errorf("%s has no query: one begins at a line `-- name: <name>`", path)
+	}
+	if err := clashes(found); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -103,16 +118,26 @@ func problem(checked *owl.Checked) string {
 
 // read gives the queries of a file in the order they are written, each
 // with the comment that stands above its text. The text of a query is
-// what the driver's ParseQueries gives for it.
-func read(source string) []query {
+// what the driver's ParseQueries gives for it. A name given twice is an
+// error: which of the two texts was meant is not for owlgen to choose.
+func read(source string) ([]query, error) {
 	texts := owl.ParseQueries(source)
 	var found []query
 	var current *query
 	inComment := false
-	for _, line := range strings.Split(source, "\n") {
+	lines := map[string]int{}
+	for index, line := range strings.Split(source, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if rest, named := strings.CutPrefix(line, "-- name:"); named {
-			found = append(found, query{name: strings.TrimSpace(rest)})
+			name := strings.TrimSpace(rest)
+			if name == "" {
+				return nil, fmt.Errorf("line %d names a query nothing: write `-- name: <name>`", index+1)
+			}
+			if first, twice := lines[name]; twice {
+				return nil, fmt.Errorf("the name %s is given to two queries, at line %d and at line %d: a name is one query's", name, first, index+1)
+			}
+			lines[name] = index + 1
+			found = append(found, query{name: name, line: index + 1})
 			current, inComment = &found[len(found)-1], true
 			continue
 		}
@@ -125,17 +150,57 @@ func read(source string) []query {
 			inComment = false
 		}
 	}
-	seen := map[string]bool{}
-	var unique []query
-	for _, one := range found {
-		if seen[one.name] {
-			continue
-		}
-		seen[one.name] = true
-		one.text, _ = texts.Get(one.name)
-		unique = append(unique, one)
+	for index := range found {
+		found[index].text, _ = texts.Get(found[index].name)
 	}
-	return unique
+	return found, nil
+}
+
+// own are the names the file written declares for itself, and what each
+// is, as an error says it.
+var own = map[string]string{
+	"Verify":  "the check a program makes when it starts",
+	"Queries": "the function that gives the queries",
+	"Query":   "the type of a query's name and text",
+	"made":    "the table of the queries",
+}
+
+// declared are the names a query has in the file written, with what each
+// is. All of them are counted whether or not this query uses them, so a
+// clash does not come and go as a query gains a parameter or typed rows.
+func declared(one query) [][2]string {
+	name := goName(one.name)
+	return [][2]string{
+		{name, "function"},
+		{name + "As", "As function"},
+		{name + "Params", "parameters"},
+		{name + "Row", "row"},
+		{lowerFirst(name) + "Query", "text"},
+	}
+}
+
+// clashes is an error when two queries would be written under one Go
+// name, or a query under a name the file keeps for itself.
+func clashes(queries []query) error {
+	type owner struct {
+		query query
+		what  string
+	}
+	taken := map[string]owner{}
+	for _, one := range queries {
+		for _, name := range declared(one) {
+			if what, kept := own[name[0]]; kept {
+				return fmt.Errorf("the query %s (line %d) would have the Go name %s for its %s, which the file written keeps for %s: give the query another name",
+					one.name, one.line, name[0], name[1], what)
+			}
+			if other, is := taken[name[0]]; is {
+				return fmt.Errorf("the queries %s (line %d) and %s (line %d) would both have the Go name %s, the first for its %s and the second for its %s: give one of them another name",
+					other.query.name, other.query.line, one.name, one.line, name[0], other.what, name[1])
+			}
+			taken[name[0]] = owner{one, name[1]}
+		}
+	}
+	return nil
 }
 
 func render(pkg, file string, queries []query) ([]byte, error) {
@@ -144,7 +209,7 @@ func render(pkg, file string, queries []query) ([]byte, error) {
 	for _, one := range queries {
 		renderQuery(&body, imports, one)
 	}
-	renderVerify(&body, queries)
+	renderVerify(&body, file, queries)
 
 	var code bytes.Buffer
 	fmt.Fprintf(&code, "// Code generated by owlgen from %s; DO NOT EDIT.\n\n", file)
@@ -181,28 +246,32 @@ func renderQuery(out *bytes.Buffer, imports map[string]bool, one query) {
 	fmt.Fprintf(out, "const %s = %s\n\n", constant, literal(one.text))
 
 	params := ""
+	taken := fieldNames(checked.Takes)
 	if len(checked.Takes) > 0 {
 		params = name + "Params"
 		fmt.Fprintf(out, "// %s is what the query %s takes.\n", params, one.name)
 		fmt.Fprintf(out, "type %s struct {\n", params)
-		for _, field := range checked.Takes {
-			fmt.Fprintf(out, "\t%s %s\n", goName(field.Name), goType(field.Type, true, imports))
+		for index, field := range checked.Takes {
+			fmt.Fprintf(out, "\t%s %s\n", taken[index], goType(field.Type, true, imports))
 		}
 		out.WriteString("}\n\n")
 	}
 
+	// A row with a field whose name JSON cannot be told to read is given
+	// as the server wrote it, like a row the server could not type.
 	row := "json.RawMessage"
-	if checked.Gives != nil {
+	if fields, can := structFields(checked.Gives, false, imports); can && checked.Gives != nil {
 		row = name + "Row"
 		fmt.Fprintf(out, "// %s is a row the query %s gives.\n", row, one.name)
 		fmt.Fprintf(out, "type %s struct {\n", row)
-		for _, field := range checked.Gives {
-			fmt.Fprintf(out, "\t%s %s `json:%q`\n", goName(field.Name), goType(field.Type, false, imports), field.Name)
+		for _, field := range fields {
+			fmt.Fprintf(out, "\t%s\n", field)
 		}
 		out.WriteString("}\n\n")
 	} else {
 		imports["encoding/json"] = true
 	}
+	typed := row != "json.RawMessage"
 
 	for _, line := range one.doc {
 		fmt.Fprintf(out, "// %s\n", line)
@@ -217,7 +286,7 @@ func renderQuery(out *bytes.Buffer, imports map[string]bool, one query) {
 	switch {
 	case checked.One:
 		fmt.Fprintf(out, "// %s runs the query %s, which %s and gives one row, or owl.ErrNoRow.\n", name, one.name, kind)
-	case checked.Gives == nil:
+	case !typed:
 		fmt.Fprintf(out, "// %s runs the query %s, which %s. Its rows are given as the server wrote them.\n", name, one.name, kind)
 	default:
 		fmt.Fprintf(out, "// %s runs the query %s, which %s.\n", name, one.name, kind)
@@ -231,8 +300,8 @@ func renderQuery(out *bytes.Buffer, imports map[string]bool, one query) {
 	arguments := "nil"
 	if params != "" {
 		var pairs []string
-		for _, field := range checked.Takes {
-			pairs = append(pairs, fmt.Sprintf("%q: p.%s", field.Name, goName(field.Name)))
+		for index, field := range checked.Takes {
+			pairs = append(pairs, fmt.Sprintf("%q: p.%s", field.Name, taken[index]))
 		}
 		arguments = "owl.Params{" + strings.Join(pairs, ", ") + "}"
 	}
@@ -264,16 +333,37 @@ func renderQuery(out *bytes.Buffer, imports map[string]bool, one query) {
 	}
 }
 
-// renderVerify writes the check a program makes when it starts: that the
-// server it has reached still takes and gives what this file was made for.
-func renderVerify(out *bytes.Buffer, queries []query) {
-	out.WriteString("// made is what each query took and gave when this file was written.\n")
+// renderVerify writes the queries as a program can list them, and the
+// check a program makes when it starts: that the server it has reached
+// still takes and gives what this file was made for. Both read one table.
+func renderVerify(out *bytes.Buffer, file string, queries []query) {
+	out.WriteString("// made is each query of this file in the order " + file + " has them, with what it\n")
+	out.WriteString("// took and gave when the file was written.\n")
 	out.WriteString("var made = []struct{ name, text, signature string }{\n")
 	for _, one := range queries {
 		fmt.Fprintf(out, "\t{%q, %sQuery, %q},\n", one.name, lowerFirst(goName(one.name)), owl.Signature(one.checked))
 	}
 	out.WriteString("}\n\n")
-	out.WriteString(`// Verify asks the server about every query in this file and compares the
+	out.WriteString("// Query is one query of " + file + ": the name it has there and its text.\n")
+	out.WriteString(`type Query struct {
+	Name string
+	Text string
+}
+
+// Queries gives every query this file has a function for, in the order
+`)
+	out.WriteString("// " + file + " has them. A program that shows or lists its queries reads them\n")
+	out.WriteString(`// here and has no need of the file when it runs. The slice is the caller's
+// own.
+func Queries() []Query {
+	queries := make([]Query, len(made))
+	for index, query := range made {
+		queries[index] = Query{Name: query.name, Text: query.text}
+	}
+	return queries
+}
+
+// Verify asks the server about every query in this file and compares the
 // answer with what the file was written for. It returns an error that
 // names each query the server no longer accepts, or now takes or gives
 // something else: the schema has moved on, and this file is to be made
@@ -303,6 +393,10 @@ func Verify(ctx context.Context, db *owl.Client) error {
 // goType is the Go type for a type written as a schema writes it. A type
 // not known is json.RawMessage in a row, so that nothing is lost, and any
 // in a parameter, so that anything can be given.
+//
+// An object is a struct, to any depth: one inside another, a list of
+// them, one that holds lists. An optional object is a pointer to its
+// struct.
 func goType(declared string, param bool, imports map[string]bool) string {
 	declared = strings.TrimSpace(declared)
 	inside := func(prefix string) (string, bool) {
@@ -340,7 +434,9 @@ func goType(declared string, param bool, imports map[string]bool) string {
 	}
 	if inner, is := inside("Optional"); is {
 		of := goType(inner, param, imports)
-		if strings.HasPrefix(of, "[]") || of == "any" || of == "json.RawMessage" {
+		// A slice, any and json.RawMessage can be nil as they are, and a
+		// pointer to a pointer says nothing more than one does.
+		if strings.HasPrefix(of, "[]") || strings.HasPrefix(of, "*") || of == "any" || of == "json.RawMessage" {
 			return of
 		}
 		return "*" + of
@@ -349,18 +445,77 @@ func goType(declared string, param bool, imports map[string]bool) string {
 		return "[]" + goType(inner, param, imports)
 	}
 	if strings.HasPrefix(declared, "{") && strings.HasSuffix(declared, "}") {
-		var fields []string
+		var fields []owl.Typed
 		for _, part := range split(declared[1 : len(declared)-1]) {
 			name, of, found := strings.Cut(part, ":")
 			if !found {
 				return unknown()
 			}
-			name = strings.TrimSpace(name)
-			fields = append(fields, fmt.Sprintf("%s %s `json:%q`", goName(name), goType(of, param, imports), name))
+			fields = append(fields, owl.Typed{Name: strings.TrimSpace(name), Type: of})
 		}
-		return "struct { " + strings.Join(fields, "; ") + " }"
+		written, can := structFields(fields, param, imports)
+		if !can {
+			return unknown()
+		}
+		if len(written) == 0 {
+			return "struct{}"
+		}
+		return "struct { " + strings.Join(written, "; ") + " }"
 	}
 	return unknown()
+}
+
+// structFields writes the fields of a struct, each with the tag that
+// reads it from JSON under the name the server gives it. can is false
+// when a name is one a tag cannot hold, such as one with a comma or a
+// quote in it: the struct would then lose that field without a word, so
+// the caller gives the whole value as the server wrote it.
+func structFields(fields []owl.Typed, param bool, imports map[string]bool) (written []string, can bool) {
+	names := fieldNames(fields)
+	for index, field := range fields {
+		tag, can := jsonTag(field.Name)
+		if !can {
+			return nil, false
+		}
+		written = append(written, fmt.Sprintf("%s %s `json:\"%s\"`", names[index], goType(field.Type, param, imports), tag))
+	}
+	return written, true
+}
+
+// fieldNames gives each field a Go name that is its alone in its struct.
+// Names that come out the same in Go, as first_name and first-name do,
+// are told apart by a number: FirstName, FirstName2.
+func fieldNames(fields []owl.Typed) []string {
+	names := make([]string, len(fields))
+	seen := map[string]bool{}
+	for index, field := range fields {
+		name := goName(field.Name)
+		for number := 2; seen[name]; number++ {
+			name = goName(field.Name) + strconv.Itoa(number)
+		}
+		seen[name] = true
+		names[index] = name
+	}
+	return names
+}
+
+// jsonTag is what stands in a field's json tag for a name, and whether a
+// tag can hold the name at all. encoding/json reads a tag's name only
+// when it is made of letters, digits and a few signs, and reads "-" alone
+// as "leave this field out".
+func jsonTag(name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	if name == "-" {
+		return "-,", true
+	}
+	for _, char := range name {
+		if !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", char) {
+			return "", false
+		}
+	}
+	return name, true
 }
 
 // split cuts a list at the commas that are not inside brackets.
@@ -390,26 +545,30 @@ func split(list string) []string {
 var initialisms = map[string]string{"id": "ID", "url": "URL", "ip": "IP", "api": "API", "json": "JSON", "html": "HTML", "uuid": "UUID"}
 
 // goName turns notes_list into NotesList and notebook_id into NotebookID.
+// What it gives is always a Go name that is exported: anything in the
+// name that is not a letter or a digit ends a word and is left out, and
+// a name that would not begin with a capital has an X put before it.
 func goName(name string) string {
 	var out strings.Builder
-	for _, word := range strings.FieldsFunc(name, func(char rune) bool { return char == '_' || char == '-' || char == '.' }) {
+	words := strings.FieldsFunc(name, func(char rune) bool { return !unicode.IsLetter(char) && !unicode.IsDigit(char) })
+	for _, word := range words {
 		if upper, is := initialisms[strings.ToLower(word)]; is {
 			out.WriteString(upper)
 			continue
 		}
-		out.WriteString(strings.ToUpper(word[:1]) + word[1:])
+		first, size := utf8.DecodeRuneInString(word)
+		out.WriteRune(unicode.ToUpper(first))
+		out.WriteString(word[size:])
 	}
-	if out.Len() == 0 {
-		return "X"
-	}
-	if first := out.String()[0]; first >= '0' && first <= '9' {
+	if first, _ := utf8.DecodeRuneInString(out.String()); !unicode.IsUpper(first) {
 		return "X" + out.String()
 	}
 	return out.String()
 }
 
 func lowerFirst(name string) string {
-	return strings.ToLower(name[:1]) + name[1:]
+	first, size := utf8.DecodeRuneInString(name)
+	return string(unicode.ToLower(first)) + name[size:]
 }
 
 // literal writes text as a Go string, between backticks where it can be.

@@ -1,6 +1,12 @@
 package main
 
 import (
+	"errors"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -40,6 +46,8 @@ func TestTypesAsGoWritesThem(t *testing.T) {
 func TestNamesAsGoWritesThem(t *testing.T) {
 	for name, want := range map[string]string{
 		"notes_list": "NotesList", "id": "ID", "notebook_id": "NotebookID", "author_name": "AuthorName", "k": "K", "2nd": "X2nd",
+		// Whatever the name holds, what comes out is a Go name.
+		"first name": "FirstName", "a$b": "AB", "price(usd)": "PriceUsd", "été": "Été", "__": "X", "": "X", "-": "X", "名前": "X名前",
 	} {
 		if got := goName(name); got != want {
 			t.Errorf("%s: got %s, want %s", name, got, want)
@@ -48,8 +56,11 @@ func TestNamesAsGoWritesThem(t *testing.T) {
 }
 
 func TestAFileIsReadWithEachQuerysComment(t *testing.T) {
-	found := read("-- A file.\n\n-- name: one\n-- What it is for,\n-- on two lines.\nnotes.select { id }\n\n-- name: two\nnotes.count()\n")
-	if len(found) != 2 || found[0].name != "one" || found[1].name != "two" {
+	found, err := read("-- A file.\n\n-- name: one\n-- What it is for,\n-- on two lines.\nnotes.select { id }\n\n-- name: two\nnotes.count()\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 2 || found[0].line != 3 || found[1].line != 8 || found[0].name != "one" || found[1].name != "two" {
 		t.Fatalf("queries: %+v", found)
 	}
 	if strings.Join(found[0].doc, " ") != "What it is for, on two lines." || found[0].text != "notes.select { id }" {
@@ -89,6 +100,12 @@ func TestTheCodeWrittenIsGo(t *testing.T) {
 		// A statement that writes is not marked as a read.
 		"return owl.Many[T](ctx, db, notePinQuery, owl.Params{\"id\": p.ID})",
 		"func Verify(ctx context.Context, db *owl.Client) error {",
+		// The queries themselves, from the table Verify reads.
+		"var made = []struct{ name, text, signature string }{",
+		"{\"note_get\", noteGetQuery, \"takes(id:String) gives(id:String, title:String, updated:DateTime) one\"},",
+		"type Query struct {",
+		"func Queries() []Query {",
+		"for index, query := range made {",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the code does not have:\n%s", want)
@@ -96,5 +113,208 @@ func TestTheCodeWrittenIsGo(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Log(text)
+	}
+}
+
+func TestObjectsInsideObjectsAndLists(t *testing.T) {
+	for _, one := range []struct {
+		declared, row string
+	}{
+		// A select inside a select.
+		{"List({ id: String, name: String })", "[]struct { ID string `json:\"id\"`; Name string `json:\"name\"` }"},
+		// An optional object is a pointer to its struct.
+		{"Optional({ id: String, name: Optional(String) })", "*struct { ID string `json:\"id\"`; Name *string `json:\"name\"` }"},
+		// An object inside an object.
+		{"{ author: { id: String, joined: DateTime }, words: Integer }",
+			"struct { Author struct { ID string `json:\"id\"`; Joined time.Time `json:\"joined\"` } `json:\"author\"`; Words int64 `json:\"words\"` }"},
+		// A list of objects that hold lists, of values and of objects.
+		{"List({ tag: String, notes: List({ id: String, tags: List(String) }), scores: List(Float) })",
+			"[]struct { Tag string `json:\"tag\"`; Notes []struct { ID string `json:\"id\"`; Tags []string `json:\"tags\"` } `json:\"notes\"`; Scores []float64 `json:\"scores\"` }"},
+		// An optional list of optional objects.
+		{"Optional(List(Optional({ id: String })))", "[]*struct { ID string `json:\"id\"` }"},
+		{"Optional({ nearest: Optional({ id: String, distance: Float }) })",
+			"*struct { Nearest *struct { ID string `json:\"id\"`; Distance float64 `json:\"distance\"` } `json:\"nearest\"` }"},
+		{"Optional(Optional(String))", "*string"},
+		{"{}", "struct{}"},
+		// What is not known inside an object is kept as the server wrote it.
+		{"{ id: String, rest: Any }", "struct { ID string `json:\"id\"`; Rest json.RawMessage `json:\"rest\"` }"},
+		// Names that are not Go's: each field still has a name of its own
+		// and is read under the name the server gives it.
+		{"{ first name: String, first_name: String, 2nd: Integer, a$b: Boolean, -: String }",
+			"struct { FirstName string `json:\"first name\"`; FirstName2 string `json:\"first_name\"`; X2nd int64 `json:\"2nd\"`; AB bool `json:\"a$b\"`; X string `json:\"-,\"` }"},
+		// A name a json tag cannot hold: the object is not taken apart.
+		{"{ id: String, it's: String }", "json.RawMessage"},
+		{"List({ id: String, \"quoted\": String })", "[]json.RawMessage"},
+		{"{ id }", "json.RawMessage"},
+	} {
+		got := goType(one.declared, false, map[string]bool{})
+		if got != one.row {
+			t.Errorf("%s:\n got %s\nwant %s", one.declared, got, one.row)
+		}
+		// Whatever it is, it is a Go type.
+		if _, err := parser.ParseExpr(got); err != nil {
+			t.Errorf("%s: %s is not a Go type: %v", one.declared, got, err)
+		}
+	}
+	if got := goType("Optional({ id: String, rest: Any })", true, map[string]bool{}); got != "*struct { ID string `json:\"id\"`; Rest any `json:\"rest\"` }" {
+		t.Errorf("an optional object as a parameter: %s", got)
+	}
+}
+
+func TestRowsAndParametersWithNamesThatAreNotGos(t *testing.T) {
+	code, err := render("shopdb", "queries.oql", []query{
+		{name: "odd", text: "orders", checked: &owl.Checked{
+			Takes: []owl.Typed{{Name: "who", Type: "String"}, {Name: "Who", Type: "String"}},
+			Gives: []owl.Typed{
+				{Name: "first name", Type: "String"}, {Name: "first_name", Type: "Optional({ a b: String })"},
+				{Name: "lines", Type: "List({ sku: String, parts: List({ id: String, sizes: List(Integer) }) })"},
+			},
+		}},
+		{name: "odder", text: "orders", checked: &owl.Checked{Gives: []owl.Typed{{Name: "it's", Type: "String"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(code)
+	for _, want := range []string{
+		"Who  string\n", "Who2 string\n", `owl.Params{"who": p.Who, "Who": p.Who2}`,
+		"FirstName  string `json:\"first name\"`",
+		"FirstName2 *struct {\n\t\tAB string `json:\"a b\"`\n\t} `json:\"first_name\"`",
+		"Sizes []int64 `json:\"sizes\"`",
+		// A row JSON could not be told to read is given as it was written.
+		"func Odder(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the code does not have:\n%s", want)
+		}
+	}
+	if strings.Contains(text, "OdderRow") {
+		t.Error("a row type was written for a row that cannot be read")
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "queries.go", code, 0); err != nil {
+		t.Errorf("the code is not Go: %v", err)
+	}
+	if t.Failed() {
+		t.Log(text)
+	}
+}
+
+func TestANameGivenTwiceStops(t *testing.T) {
+	_, err := read("-- name: users\nusers\n\n-- name: notes\nnotes\n\n-- name: users\nusers.count()\n")
+	if err == nil {
+		t.Fatal("a name given twice was read")
+	}
+	for _, want := range []string{"the name users is given to two queries", "line 1", "line 7"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %q: %v", want, err)
+		}
+	}
+}
+
+func TestQueriesThatWouldShareAGoNameStop(t *testing.T) {
+	named := func(names ...string) []query {
+		var queries []query
+		for index, name := range names {
+			queries = append(queries, query{name: name, line: index + 1})
+		}
+		return queries
+	}
+	for _, one := range []struct {
+		names []string
+		says  []string
+	}{
+		// Two functions.
+		{[]string{"note_get", "users", "note-get"}, []string{"note_get (line 1)", "note-get (line 3)", "the Go name NoteGet"}},
+		{[]string{"noteGet", "note_get"}, []string{"noteGet (line 1)", "note_get (line 2)", "the Go name NoteGet"}},
+		// One query's function and another's As function, parameters or row.
+		{[]string{"note", "note_as"}, []string{"note (line 1)", "note_as (line 2)", "the Go name NoteAs", "first for its As function", "second for its function"}},
+		{[]string{"note_params", "note"}, []string{"note_params (line 1)", "note (line 2)", "the Go name NoteParams", "first for its function", "second for its parameters"}},
+		{[]string{"note", "note_row"}, []string{"note (line 1)", "note_row (line 2)", "the Go name NoteRow"}},
+		// The names the file keeps for itself.
+		{[]string{"users", "verify"}, []string{"verify (line 2)", "the Go name Verify", "the check a program makes when it starts"}},
+		{[]string{"queries"}, []string{"queries (line 1)", "the Go name Queries", "the function that gives the queries"}},
+		{[]string{"query"}, []string{"query (line 1)", "the Go name Query", "the type of a query's name and text"}},
+	} {
+		err := clashes(named(one.names...))
+		if err == nil {
+			t.Errorf("%v: no clash was found", one.names)
+			continue
+		}
+		for _, want := range one.says {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%v: the error does not say %q: %v", one.names, want, err)
+			}
+		}
+	}
+	// Names that only look alike are left alone.
+	if err := clashes(named("note", "notes", "note_get", "note_text", "made", "verify_all", "query_log")); err != nil {
+		t.Errorf("a clash was found where there is none: %v", err)
+	}
+}
+
+// A clash is found before the server is asked anything, and nothing is
+// written: not a new file, and not over the file of the last run.
+func TestAClashWritesNoFile(t *testing.T) {
+	directory := t.TempDir()
+	out := filepath.Join(directory, "queries.go")
+	for name, source := range map[string]string{
+		"twice.oql":   "-- name: users\nusers\n-- name: users\nusers.count()\n",
+		"same.oql":    "-- name: note_get\nnotes\n-- name: note-get\nnotes.count()\n",
+		"own.oql":     "-- name: verify\nusers\n",
+		"queries.oql": "-- name: users\nusers\n-- name: queries\nusers.count()\n",
+	} {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// The address is one nothing can be asked at.
+		err := run(path, out, "shopdb", "http://127.0.0.1:0", "")
+		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "name") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: a file was written", name)
+		}
+	}
+
+	if err := os.WriteFile(out, []byte("package shopdb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(filepath.Join(directory, "twice.oql"), out, "shopdb", "http://127.0.0.1:0", ""); err == nil {
+		t.Fatal("a name given twice was accepted")
+	}
+	if kept, _ := os.ReadFile(out); string(kept) != "package shopdb\n" {
+		t.Errorf("the file of the last run was written over: %q", kept)
+	}
+}
+
+// The program itself: the message on standard error, and status 1.
+func TestAClashIsExitStatusOne(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds owlgen")
+	}
+	directory := t.TempDir()
+	binary := filepath.Join(directory, "owlgen")
+	if built, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build owlgen: %v\n%s", err, built)
+	}
+	queries := filepath.Join(directory, "queries.oql")
+	if err := os.WriteFile(queries, []byte("-- name: order_get\norders\n\n-- name: order.get\norders.count()\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(directory, "queries.go")
+	command := exec.Command(binary, "-queries", queries, "-out", out, "-package", "shopdb", "-url", "http://127.0.0.1:0")
+	said, err := command.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("owlgen ended with %v:\n%s", err, said)
+	}
+	for _, want := range []string{"owlgen:", "order_get (line 1)", "order.get (line 4)", "the Go name OrderGet"} {
+		if !strings.Contains(string(said), want) {
+			t.Errorf("owlgen does not say %q:\n%s", want, said)
+		}
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Error("a file was written")
 	}
 }

@@ -150,9 +150,51 @@ for _, order := range orders {
 - **Types.** `String` is `string`, `Integer` `int64`, `Float` `float64`,
   `Boolean` `bool`, `DateTime` `time.Time`, a reference the `string` id it
   points at, `List(T)` a slice, `Optional(T)` a pointer, a vector
-  `[]float32`. A type the server cannot tell is `json.RawMessage` in a row
-  and `any` in a parameter, and a query whose rows it cannot tell returns
-  them as `[]json.RawMessage`.
+  `[]float32`. An object is a struct, to any depth: a select inside a
+  select, `List({ id: String, name: String })`, is a slice of structs, an
+  object can hold lists and other objects, and an optional object is a
+  pointer to its struct. A type the server cannot tell is
+  `json.RawMessage` in a row and `any` in a parameter, and a query whose
+  rows it cannot tell returns them as `[]json.RawMessage`.
+- **Field names.** A field is named in Go by its words: `notebook_id` is
+  `NotebookID`, `first name` is `FirstName`. Two fields of one object
+  that come out the same are told apart by a number, `FirstName` and
+  `FirstName2`, and each is still read under the name the server gives
+  it. An object with a field name a `json` tag cannot hold, such as one
+  with a quote or a comma in it, is not taken apart: it is
+  `json.RawMessage`.
+
+The file also has `Queries()`, which gives the queries themselves: the
+name and text of each, in the order of the queries file. A program that
+lists or shows its queries reads them there, and has no need of the file
+when it runs:
+
+```go
+for _, query := range shopdb.Queries() {
+	fmt.Println(query.Name, len(query.Text))
+}
+```
+
+Each is a `shopdb.Query`, with `Name` and `Text`. The slice is yours to
+sort or change; the functions do not read it.
+
+**Every name is one thing.** `owlgen` stops with exit status 1, and
+writes no file, when:
+
+- a name is given twice in the queries file (the lines are named);
+- two queries would have the same Go name. A query `order_get` has five:
+  `OrderGet`, `OrderGetAs`, `OrderGetParams`, `OrderGetRow` and
+  `orderGetQuery`, the constant that holds its text. So `order_get` and
+  `order-get` clash, and so do `order` and `order_row`. All five count
+  whether or not the query takes parameters or has typed rows;
+- a query would have a name the file keeps for itself: `Verify`,
+  `Queries` or `Query`.
+
+The message names both queries and the name they would share:
+`the queries order_get (line 1) and order.get (line 4) would both have
+the Go name OrderGet, the first for its function and the second for its
+function: give one of them another name`. A file from an earlier run is
+left as it was.
 
 The file also has `Verify(ctx, db)`. Call it when the program starts: it
 asks the server about every query again and says which ones the schema no

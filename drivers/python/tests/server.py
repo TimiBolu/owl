@@ -86,13 +86,15 @@ class ServerCase(unittest.TestCase):
 class LossyProxy:
     """Stands between a client and the server at `self.url`. It passes each
     request on and the answer back, keeps what it saw in `self.requests`
-    as (method, path, idempotency key), and loses the answers it is told
-    to with `lose`."""
+    as (method, path, idempotency key), loses the answers it is told to
+    with `lose`, and keeps back the ones it is told to with `delay`."""
 
     def __init__(self, upstream: str) -> None:
         self.requests: list[tuple[str, str, str | None]] = []
         self._host = upstream.removeprefix("http://")
         self._ending, self._times, self._instead = "", 0, None
+        self._late_ending, self._late_times, self._late_by = "", 0, 0.0
+        self._closed = threading.Event()
         self._lock = threading.Lock()
         proxy = self
 
@@ -116,15 +118,27 @@ class LossyProxy:
         with self._lock:
             self._ending, self._times, self._instead = ending, times, instead
 
+    def delay(self, ending: str, seconds: float, times: int = 1) -> None:
+        """The next `times` requests whose path ends with `ending` reach the
+        server at once, and the answer is kept back for `seconds` before it
+        is sent on: long enough, for a client with a shorter `timeout`, to
+        give up waiting for it."""
+        with self._lock:
+            self._late_ending, self._late_times, self._late_by = ending, times, seconds
+
     def close(self) -> None:
+        self._closed.set()
         self._server.shutdown()
         self._server.server_close()
 
     def _handle(self, request: http.server.BaseHTTPRequestHandler) -> None:
         body = request.rfile.read(int(request.headers.get("Content-Length", 0)))
-        path, lost = request.path, False
+        path, lost, late = request.path, False, 0.0
         with self._lock:
             self.requests.append((request.command, path, request.headers.get("Idempotency-Key")))
+            if self._late_times > 0 and path.endswith(self._late_ending):
+                self._late_times -= 1
+                late = self._late_by
             if self._times > 0 and path.endswith(self._ending):
                 self._times -= 1
                 lost = True
@@ -144,10 +158,18 @@ class LossyProxy:
         request.close_connection = True
         if lost:
             return
-        request.send_response(answer.status)
-        for name in ("Content-Type", "Idempotent-Replayed"):
-            if answer.headers.get(name):
-                request.send_header(name, answer.headers[name])
-        request.send_header("Content-Length", str(len(content)))
-        request.end_headers()
-        request.wfile.write(content)
+        if late:
+            # The server has answered by now: only the client is kept waiting.
+            self._closed.wait(late)
+        try:
+            request.send_response(answer.status)
+            for name in ("Content-Type", "Idempotent-Replayed"):
+                if answer.headers.get(name):
+                    request.send_header(name, answer.headers[name])
+            request.send_header("Content-Length", str(len(content)))
+            request.end_headers()
+            request.wfile.write(content)
+        except OSError:
+            if not late:
+                raise
+            # Whoever asked has stopped waiting and closed the connection.

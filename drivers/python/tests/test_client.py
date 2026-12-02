@@ -390,6 +390,33 @@ class SafeRetries(Shop):
         self.assertEqual(len(set(keys)), 1)
         self.assertNotEqual(keys[0], first)
 
+    def test_a_write_whose_answer_comes_too_late_is_applied_once(self):
+        # The client waits 0.4 s for an answer, and the first is kept back for 2 s.
+        hasty = self.client(self.proxy.url, timeout=0.4)
+        self.proxy.delay("/v1/query", 2.0)
+        began = time.monotonic()
+        rows = hasty.query('orders.where { .id == "o1" }.update { stock: .stock - 1 }.select { id, stock }')
+        took = time.monotonic() - began
+        # It gave up on the first answer and did not wait for it to come.
+        self.assertGreaterEqual(took, 0.4)
+        self.assertLess(took, 2.0)
+        # Sent twice with one key, and carried out once: the second answer
+        # is the server's answer to the first.
+        self.assertEqual(rows, [{"id": "o1", "stock": 9}])
+        self.assertEqual(self.db.query('orders.where { .id == "o1" }.select { stock }'), [{"stock": 9}])
+        first, second = self.sent("/v1/query")
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+
+        # With no retries the timeout is the caller's to deal with, and the
+        # write was still made, once.
+        self.proxy.requests.clear()
+        self.proxy.delay("/v1/query", 2.0)
+        with self.assertRaises(OwlUnreachable):
+            self.client(self.proxy.url, timeout=0.4, write_retries=0).query('orders.where { .id == "o1" }.update { stock: .stock - 1 }')
+        self.assertEqual(len(self.sent("/v1/query")), 1)
+        self.assertEqual(self.db.query('orders.where { .id == "o1" }.select { stock }'), [{"stock": 8}])
+
     def test_a_commit_whose_answer_is_lost_is_made_once(self):
         self.proxy.lose("/commit")
         self.lossy.transaction(lambda tx: tx.query('orders.where { .id == "o1" }.update { total: .total + 1 }'))

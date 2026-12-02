@@ -490,6 +490,9 @@ enum Lose {
     /// Roll the transaction back in place of the commit asked for, then
     /// close the connection without the answer.
     Commit,
+    /// Pass it on, then hold the answer back for this long, which is
+    /// longer than the client waits.
+    Late(Duration),
 }
 
 /// One request as the proxy saw it.
@@ -573,8 +576,11 @@ async fn serve(
         server.write_all(format!("{line}\r\nConnection: close\r\n{rest}").as_bytes()).await.expect("the request goes on");
         let mut answer = Vec::new();
         server.read_to_end(&mut answer).await.expect("the server answers");
-        if how.is_some() {
-            return;
+        match how {
+            // The client has given up by the time the answer is let go.
+            Some(Lose::Late(wait)) => tokio::time::sleep(wait).await,
+            Some(_) => return,
+            None => {}
         }
         if client.write_all(&answer).await.is_err() {
             return;
@@ -634,6 +640,35 @@ async fn a_write_whose_answer_is_lost_is_applied_once() {
     assert_eq!(again.len(), 2, "{again:?}");
     assert_eq!(again[0].key, again[1].key);
     assert_ne!(again[0].key.as_ref(), Some(&key), "each call has a key of its own");
+}
+
+#[tokio::test]
+async fn a_write_that_times_out_is_sent_again_and_applied_once() {
+    let (server, direct) = shop().await;
+    let proxy = Proxy::start(&server).await;
+    let wait = Duration::from_millis(300);
+    let db = Client::builder(&proxy.address).token(TOKEN).timeout(wait).build();
+
+    // The server applies the statement at once, and its answer comes too
+    // late for the client: a statement that would take two off if it ran twice.
+    proxy.lose_next("/v1/query", Lose::Late(wait * 4));
+    let started = Instant::now();
+    let rows: Vec<Row> = db.query("orders.where { .id == \"o1\" }.update { stock: .stock - 1 }", ()).await.unwrap();
+    assert!(started.elapsed() >= wait, "the first try was waited for: {:?}", started.elapsed());
+    assert_eq!(rows.len(), 1, "the answer is that of the first time");
+    assert_eq!(stock(&direct).await, 9, "applied once");
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].key.is_some(), "a write carries a key");
+    assert_eq!(seen[0].key, seen[1].key, "the second try carries the same key");
+
+    // With no second try the timeout is the error, and says what it was.
+    let once = Client::builder(&proxy.address).token(TOKEN).timeout(wait).write_retries(0).build();
+    proxy.lose_next("/v1/query", Lose::Late(wait * 4));
+    let error = once.query::<Row>("orders.where { .id == \"o1\" }.update { stock: .stock - 1 }", ()).await.unwrap_err();
+    assert!(error.is_unreachable() && error.to_string().contains("timed out"), "{error:?}");
+    assert_eq!(proxy.seen().len(), 1);
+    assert_eq!(stock(&direct).await, 8, "it was applied all the same");
 }
 
 #[tokio::test]
@@ -969,7 +1004,8 @@ async fn verify_says_when_the_schema_has_moved_on() {
     let Error::QueriesChanged(changed) = &error else { panic!("{error:?}") };
     assert_eq!(changed.len(), 2, "{changed:?}");
     assert!(changed[0].starts_with("open_orders: the server does not accept it: "), "{changed:?}");
-    assert!(changed[1].starts_with("customer_rename: was takes(id:String, name:String) "), "{changed:?}");
+    // A write to a field that is no longer there is refused as well.
+    assert!(changed[1].starts_with("customer_rename: the server does not accept it: "), "{changed:?}");
     let said = error.to_string();
     assert!(said.contains("run owlgen again") && said.contains("\n  customer_rename: "), "{said}");
     assert_eq!(error.code(), "queries_changed");
@@ -1016,6 +1052,8 @@ async fn owlgen_writes_the_file_or_says_which_query_the_schema_refuses() {
         "pub async fn order_count_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<T, Error> {",
         "pub async fn open_orders_as<T: DeserializeOwned + Send>(",
         "(\"order_count\", ORDER_COUNT_QUERY, \"takes() gives(count:Integer) one\"),",
+        "pub const QUERIES: &[(&str, &str, &str)] = &[",
+        "    owl_client::verify(db, QUERIES).await",
     ] {
         assert!(code.contains(want), "the code does not have:\n{want}\n\n{code}");
     }
@@ -1025,4 +1063,68 @@ async fn owlgen_writes_the_file_or_says_which_query_the_schema_refuses() {
     assert!(owlgen::run(&nowhere).await.unwrap_err().to_string().starts_with("no server"));
     std::fs::write(&settings.queries, "-- nothing here\n").unwrap();
     assert!(owlgen::run(&settings).await.unwrap_err().to_string().contains("has no query"));
+}
+
+#[tokio::test]
+async fn owlgen_stops_at_names_that_clash_and_writes_nothing() {
+    let (server, _db) = shop().await;
+    let folder = tempfile::tempdir().unwrap();
+    let settings = owlgen::Settings {
+        queries: folder.path().join("queries.oql"),
+        out: folder.path().join("shopdb.rs"),
+        url: server.address.clone(),
+        token: TOKEN.into(),
+    };
+    let refused = |queries: &str| {
+        std::fs::write(&settings.queries, queries).unwrap();
+        let settings = settings.clone();
+        async move {
+            let error = owlgen::run(&settings).await.expect_err("names that clash were written").to_string();
+            assert!(error.starts_with("names clash in ") && error.contains("queries.oql, and nothing is written:\n  "), "{error}");
+            assert!(!settings.out.exists(), "nothing is written when names clash");
+            error
+        }
+    };
+
+    // A name given twice.
+    let twice = refused("-- name: order_count\norders.count()\n\n-- name: open_orders\norders\n\n-- name: order_count\ncustomers.count()\n").await;
+    assert!(twice.ends_with("\n  order_count is given twice, at lines 1 and 7"), "{twice}");
+
+    // Two queries that would be one function, and both are named.
+    let alike = refused("-- name: orders\norders\n\n-- name: orders_as\norders.count()\n").await;
+    assert!(
+        alike.ends_with("\n  orders and orders_as would both be written as `orders_as`: the function named with `_as` of orders and the function of orders_as"),
+        "{alike}"
+    );
+
+    // A name the file has for itself.
+    let own = refused("-- name: verify\norders.count()\n").await;
+    assert!(own.contains("\n  verify would be written as the function `verify`, which the file has for "), "{own}");
+
+    // Structs that only the server's answer gives names to: the object in
+    // a row of one query, and the row of another.
+    let inside = refused("-- name: order\norders.select { id, items_row: .items }\n\n-- name: order_row_items\norders.select { id }\n").await;
+    assert!(inside.contains("\n  order and order_row_items would both be written as `OrderRowItemsRow`: the struct of an object of order and the struct of a row of order_row_items"), "{inside}");
+
+    // The program itself: its words on standard error, status 1, no file.
+    std::fs::write(&settings.queries, "-- name: verify\norders.count()\n").unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_owlgen"))
+        .arg("--queries")
+        .arg(&settings.queries)
+        .arg("--out")
+        .arg(&settings.out)
+        .args(["--url", &settings.url, "--token", TOKEN])
+        .output()
+        .expect("owlgen runs");
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.starts_with("owlgen: names clash in ") && said.contains("verify would be written as"), "{said}");
+    assert!(!settings.out.exists());
+
+    // A word Rust keeps for itself is no clash: it is written with r#.
+    std::fs::write(&settings.queries, "-- name: type\norders.count()\n").unwrap();
+    owlgen::run(&settings).await.unwrap();
+    let code = std::fs::read_to_string(&settings.out).unwrap();
+    assert!(code.contains("pub async fn r#type(db: &impl Querier)") && code.contains("pub async fn type_as<"), "{code}");
+    assert!(code.contains("pub const QUERIES: &[(&str, &str, &str)] =") && code.contains("(\"type\", TYPE_QUERY, "), "{code}");
 }

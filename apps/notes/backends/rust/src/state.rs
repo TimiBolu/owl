@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use owl_client::{Client, Queries, Transaction};
+use owl_client::{Client, Transaction};
 use tower_http::services::ServeDir;
 
 use crate::config::Config;
@@ -20,13 +20,10 @@ struct Shared {
 }
 
 impl AppState {
-    pub fn new(config: Config) -> Result<Self, owl_client::Error> {
-        let notes = Notes {
-            owl: Client::builder(&config.owl_url).token(&config.owl_token).build(),
-            queries: Queries::load(config.queries_file())?,
-        };
+    pub fn new(config: Config) -> Self {
+        let notes = Notes { owl: Client::builder(&config.owl_url).token(&config.owl_token).build() };
         let page = ServeDir::new(config.page_dir());
-        Ok(AppState { shared: Arc::new(Shared { config, notes, page }) })
+        AppState { shared: Arc::new(Shared { config, notes, page }) }
     }
 
     pub fn config(&self) -> &Config {
@@ -48,9 +45,6 @@ impl AppState {
 /// the transaction that `transaction` hands to the work.
 pub struct Notes {
     owl: Client,
-    /// `queries.oql` as it is written, kept only for the route that shows
-    /// the page the queries by name. No query is run from it.
-    queries: Queries,
 }
 
 impl Notes {
@@ -59,11 +53,6 @@ impl Notes {
     /// backups, bulk inserts and the console.
     pub fn owl(&self) -> &Client {
         &self.owl
-    }
-
-    /// The named queries and their text, to show and not to run.
-    pub fn queries(&self) -> &Queries {
-        &self.queries
     }
 
     /// Do the work in one transaction. The driver commits it, and does the

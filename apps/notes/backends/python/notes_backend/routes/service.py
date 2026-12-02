@@ -24,10 +24,10 @@ def health(db: Db) -> dict[str, Any]:
 
 
 @router.get("/queries")
-def queries(db: Db) -> dict[str, Any]:
-    """The app's own queries, so the page can show what it asked. This is
-    the one use of the text read from queries.oql: nothing is run from it."""
-    return {"rows": [{"name": name, "query": db.queries[name]} for name in sorted(db.queries.names)]}
+def queries() -> dict[str, Any]:
+    """The app's own queries, so the page can show what it asked. Their
+    text is the generated module's, the same text its functions run."""
+    return {"rows": [{"name": name, "query": notesdb.QUERIES[name]} for name in sorted(notesdb.QUERIES)]}
 
 
 @router.get("/embed")

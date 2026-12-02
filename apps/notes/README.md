@@ -19,7 +19,7 @@ the means; the list of [what was found](#what-was-found) is the result.
 | Where | What it is |
 | --- | --- |
 | `schema.oql` | The five collections and two stored functions. |
-| `queries.oql` | Every question the app asks of Owl, by name. All four backends read this one file. |
+| `queries.oql` | Every question the app asks of Owl, by name. Each backend's queries are functions written from this one file by its driver's generator. |
 | `seed.json` | Four people, seven notebooks, fourteen notes, eleven links. |
 | `web/` | The page: Vite, React, TypeScript, Tailwind and TanStack Query. Built to `web/dist`, which every backend serves. |
 | `backends/python/` | FastAPI and Pydantic, on the Python driver. |
@@ -32,13 +32,25 @@ The drivers are in [`drivers/`](../../drivers): `python`, `typescript`, `go`
 and `rust`. They have one shape: query with parameters and limits, insert,
 script, a transaction that is run again when another commit got there first,
 check, catalogue, backup, one error type that carries the server's failure
-unchanged, and named queries read from a file such as `queries.oql`. Each
-has its own README and tests that start a real server.
+unchanged, and a generator that writes a function for each named query in
+a file such as `queries.oql`. Each has its own README and tests that start
+a real server.
 
-A backend holds no query of its own, makes no HTTP call to Owl, has no retry
-loop and does not parse `queries.oql`: the driver does all of that. What is
-left in a backend is its framework's routing, the checks on what a client
-sent, the ids and the embedding.
+A backend holds no query of its own, makes no HTTP call to Owl and has no
+retry loop: the driver does all of that. Its queries are functions its
+driver's generator wrote from `queries.oql` and the schema, with what each
+takes and gives as types of the backend's own language, so a parameter left
+out or misspelt does not build, and a query the schema does not accept
+stops the generator. When a backend starts it asks Owl whether those
+queries still fit the schema, and says so in its log if they do not. What
+is left in a backend is its framework's routing, the checks on what a
+client sent, the ids and the embedding.
+
+After changing `queries.oql` or `schema.oql`, write each backend's
+functions again; each backend's README says how. A test for each backend
+fails when its file no longer fits the queries and the schema.
+`tools/notes_shape_check.py` holds what Owl says each query gives against
+what it gives on the seeded notes.
 
 The Rust backend could link Owl in. It goes over the network like the other
 three, so that all four test the same thing.

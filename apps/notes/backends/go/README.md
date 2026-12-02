@@ -25,7 +25,7 @@ go build -o notes-go . && ./notes-go
 | `PORT` | `8713` | Listens on `127.0.0.1`. |
 | `OWL_URL` | `http://127.0.0.1:7979` | The Owl server. |
 | `OWL_TOKEN` | `notes-dev-token` | A made-up value for a server on your own machine. |
-| `NOTES_APP` | found from this folder | The `apps/notes` folder: `queries.oql`, `seed.json`, `web/dist`. |
+| `NOTES_APP` | found from this folder | The `apps/notes` folder: `seed.json`, `web/dist`. |
 | `GIN_MODE` | `release` | `debug` prints the routes and each request. |
 
 ## Test it
@@ -48,8 +48,8 @@ python3 apps/notes/conformance.py http://127.0.0.1:8713
 | --- | --- |
 | `main.go` | Reads the settings, opens the store, checks the queries against Owl's schema, starts Gin. |
 | `internal/config` | `PORT`, `OWL_URL`, `OWL_TOKEN`, `NOTES_APP`. |
-| `internal/store` | The driver's client. It also reads `queries.oql` as text, only for `GET /api/queries`, which shows the page what the app asks. No query is run from that text. |
-| `internal/notesdb` | Every query of `queries.oql` as a Go function with typed parameters and rows, written by `owlgen`. This is how the handlers run every query. `queries.go` is not edited by hand. `main.go` calls its `Verify` when the backend starts, which says in the log if the queries no longer fit Owl's schema. To write it again after `queries.oql` or the schema has changed, start Owl with the schema, set `OWL_URL` and `OWL_TOKEN`, and run `go generate ./internal/notesdb`. |
+| `internal/store` | The driver's client. |
+| `internal/notesdb` | Every query of `queries.oql` as a Go function with typed parameters and rows, written by `owlgen`. This is how the handlers run every query. `queries.go` is not edited by hand. `main.go` calls its `Verify` when the backend starts, which says in the log if the queries no longer fit Owl's schema. Its `Queries()` gives the name and text of each query, which is what `GET /api/queries` answers with: `queries.oql` is not read when the backend runs. To write it again after `queries.oql` or the schema has changed, start Owl with the schema, set `OWL_URL` and `OWL_TOKEN`, and run `go generate ./internal/notesdb`. |
 | `internal/embedding` | A note's text as a vector, the rule every backend shares. |
 | `internal/ids` | Ids for new rows. |
 | `internal/apierror` | The one shape of a refusal, and how Owl's failures map to it. |

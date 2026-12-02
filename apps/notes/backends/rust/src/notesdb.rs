@@ -238,10 +238,8 @@ pub struct NotesListRow {
     pub notebook_name: String,
     pub author: String,
     pub author_name: String,
-    #[serde(default)]
-    pub preview: serde_json::Value,
-    #[serde(default)]
-    pub stale: serde_json::Value,
+    pub preview: String,
+    pub stale: bool,
     pub done: i64,
     pub todo: i64,
     pub links: i64,
@@ -336,8 +334,6 @@ pub struct NoteGetRow {
     pub body: String,
     pub checklist: Vec<NoteGetRowChecklist>,
     pub created: String,
-    #[serde(default)]
-    pub embedding: serde_json::Value,
     pub notebook: String,
     pub pinned: bool,
     pub tags: Vec<String>,
@@ -346,17 +342,12 @@ pub struct NoteGetRow {
     pub words: i64,
     pub notebook_name: String,
     pub author_name: String,
-    #[serde(default)]
-    pub stale: serde_json::Value,
+    pub stale: bool,
     pub has_vector: bool,
-    #[serde(default)]
-    pub path: serde_json::Value,
-    #[serde(default)]
-    pub links: serde_json::Value,
-    #[serde(default)]
-    pub backlinks: serde_json::Value,
-    #[serde(default)]
-    pub history: serde_json::Value,
+    pub path: Vec<NoteGetRowPath>,
+    pub links: Vec<NoteGetRowLinks>,
+    pub backlinks: Vec<NoteGetRowBacklinks>,
+    pub history: Vec<NoteGetRowHistory>,
 }
 
 /// An object inside NoteGetRow.
@@ -364,6 +355,39 @@ pub struct NoteGetRow {
 pub struct NoteGetRowChecklist {
     pub text: String,
     pub done: bool,
+}
+
+/// An object inside NoteGetRow.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteGetRowPath {
+    pub id: String,
+    pub name: String,
+}
+
+/// An object inside NoteGetRow.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteGetRowLinks {
+    pub id: String,
+    pub kind: String,
+    pub note: String,
+    pub title: String,
+}
+
+/// An object inside NoteGetRow.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteGetRowBacklinks {
+    pub id: String,
+    pub kind: String,
+    pub note: String,
+    pub title: String,
+}
+
+/// An object inside NoteGetRow.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteGetRowHistory {
+    pub what: String,
+    pub at: String,
+    pub who: String,
 }
 
 /// One row with everything around it, in one query: fields through
@@ -398,15 +422,23 @@ const NOTE_SIMILAR_QUERY: &str = r#"notes.where { .id == $id }.select {
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct NoteSimilarParams {
     pub id: String,
-    pub k: serde_json::Value,
+    pub k: i64,
 }
 
 /// A row the query note_similar gives.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct NoteSimilarRow {
     pub id: String,
-    #[serde(default)]
-    pub similar: serde_json::Value,
+    pub similar: Vec<NoteSimilarRowSimilar>,
+}
+
+/// An object inside NoteSimilarRow.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteSimilarRowSimilar {
+    pub id: String,
+    pub title: String,
+    pub notebook: String,
+    pub score: f64,
 }
 
 /// Search with a row's own vector: the notes most like this one. The
@@ -436,19 +468,28 @@ const NOTE_GRAPH_QUERY: &str = r"notes.where { .id == $id }.walk(.outgoing.targe
 /// What the query note_graph takes.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct NoteGraphParams {
-    pub depth: serde_json::Value,
+    pub depth: i64,
     pub id: String,
+}
+
+/// A row the query note_graph gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct NoteGraphRow {
+    pub id: String,
+    pub title: String,
+    pub depth: i64,
+    pub notebook: String,
 }
 
 /// A walk along links between notes, to a depth given as a parameter,
 /// with how far each note is.
 ///
-/// Runs the query note_graph, which reads. Its rows are given as the server wrote them.
+/// Runs the query note_graph, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn note_graph(
     db: &impl Querier,
     p: &NoteGraphParams,
-) -> Result<Vec<serde_json::Value>, Error> {
+) -> Result<Vec<NoteGraphRow>, Error> {
     note_graph_as(db, p).await
 }
 
@@ -772,7 +813,7 @@ const CHECKLIST_ADD_QUERY: &str = r"notes.where { .id == $id }.update { checklis
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ChecklistAddParams {
     pub id: String,
-    pub text: serde_json::Value,
+    pub text: String,
 }
 
 /// A row the query checklist_add gives.
@@ -819,7 +860,7 @@ const CHECKLIST_TOGGLE_QUERY: &str = r"notes.where { .id == $id }.update {
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ChecklistToggleParams {
     pub id: String,
-    pub place: serde_json::Value,
+    pub place: i64,
 }
 
 /// A row the query checklist_toggle gives.
@@ -1009,19 +1050,30 @@ const SEARCH_ALL_QUERY: &str = r#"notes.nearest { field: .embedding, query: $q, 
 /// What the query search_all takes.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SearchAllParams {
-    pub k: serde_json::Value,
-    pub q: serde_json::Value,
+    pub k: i64,
+    pub q: Vec<f32>,
+}
+
+/// A row the query search_all gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct SearchAllRow {
+    pub id: String,
+    pub title: String,
+    pub notebook: String,
+    pub author: String,
+    pub preview: String,
+    pub score: f64,
 }
 
 /// The nearest by meaning, over the whole collection: answered from the
 /// vector index.
 ///
-/// Runs the query search_all, which reads. Its rows are given as the server wrote them.
+/// Runs the query search_all, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn search_all(
     db: &impl Querier,
     p: &SearchAllParams,
-) -> Result<Vec<serde_json::Value>, Error> {
+) -> Result<Vec<SearchAllRow>, Error> {
     search_all_as(db, p).await
 }
 
@@ -1042,20 +1094,31 @@ const SEARCH_IN_NOTEBOOK_QUERY: &str = r#"notes.where { .notebook == $notebook |
 /// What the query search_in_notebook takes.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SearchInNotebookParams {
-    pub k: serde_json::Value,
+    pub k: i64,
     pub notebook: String,
-    pub q: serde_json::Value,
+    pub q: Vec<f32>,
+}
+
+/// A row the query search_in_notebook gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct SearchInNotebookRow {
+    pub id: String,
+    pub title: String,
+    pub notebook: String,
+    pub author: String,
+    pub preview: String,
+    pub score: f64,
 }
 
 /// The nearest by meaning among the notes of one notebook and everything
 /// below it: a filter first, then the search ranks only what passed.
 ///
-/// Runs the query search_in_notebook, which reads. Its rows are given as the server wrote them.
+/// Runs the query search_in_notebook, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
 pub async fn search_in_notebook(
     db: &impl Querier,
     p: &SearchInNotebookParams,
-) -> Result<Vec<serde_json::Value>, Error> {
+) -> Result<Vec<SearchInNotebookRow>, Error> {
     search_in_notebook_as(db, p).await
 }
 
@@ -1093,8 +1156,7 @@ pub struct SearchWordsRow {
     pub title: String,
     pub notebook: String,
     pub author: String,
-    #[serde(default)]
-    pub preview: serde_json::Value,
+    pub preview: String,
 }
 
 /// The same question by the words themselves, whatever their case.
@@ -1121,11 +1183,18 @@ pub async fn search_words_as<T: DeserializeOwned + Send>(
 const TAGS_QUERY: &str =
     r"notes.tags.group_by { tag: . }.select { tag, n: count() }.sort { .n desc, .tag }";
 
+/// A row the query tags gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct TagsRow {
+    pub tag: String,
+    pub n: i64,
+}
+
 /// A step into a list of text makes a row of each tag; `.` is the tag.
 ///
-/// Runs the query tags, which reads. Its rows are given as the server wrote them.
+/// Runs the query tags, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn tags(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn tags(db: &impl Querier) -> Result<Vec<TagsRow>, Error> {
     tags_as(db).await
 }
 
@@ -1140,11 +1209,21 @@ const STATS_NOTEBOOKS_QUERY: &str = r"notes.group_by { notebook: .notebook.name 
   notebook, notes: count(), words: sum(.words), median: median(.words)
 }.sort { .notes desc, .notebook }";
 
+/// A row the query stats_notebooks gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsNotebooksRow {
+    pub notebook: String,
+    pub notes: i64,
+    pub words: i64,
+    #[serde(default)]
+    pub median: serde_json::Value,
+}
+
 /// Groups by a path through a reference, with a median beside the sums.
 ///
-/// Runs the query stats_notebooks, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_notebooks, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_notebooks(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_notebooks(db: &impl Querier) -> Result<Vec<StatsNotebooksRow>, Error> {
     stats_notebooks_as(db).await
 }
 
@@ -1167,12 +1246,21 @@ const STATS_MONTHS_QUERY: &str = r#"notes.group_by { month: format_date(.created
   month, n, running: so_far().n.sum()
 }"#;
 
+/// A row the query stats_months gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsMonthsRow {
+    pub month: String,
+    pub n: i64,
+    #[serde(default)]
+    pub running: serde_json::Value,
+}
+
 /// Groups by a date cut to its month, then a running total: `so_far()` is
 /// the rows up to this one.
 ///
-/// Runs the query stats_months, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_months, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_months(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_months(db: &impl Querier) -> Result<Vec<StatsMonthsRow>, Error> {
     stats_months_as(db).await
 }
 
@@ -1192,16 +1280,11 @@ const STATS_AUTHORS_QUERY: &str = r"users.select { name, notes: .written.count()
 /// A row the query stats_authors gives.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StatsAuthorsRow {
-    #[serde(default)]
-    pub name: serde_json::Value,
-    #[serde(default)]
-    pub notes: serde_json::Value,
-    #[serde(default)]
-    pub words: serde_json::Value,
-    #[serde(default)]
-    pub tags: serde_json::Value,
-    #[serde(default)]
-    pub rank: serde_json::Value,
+    pub name: String,
+    pub notes: i64,
+    pub words: i64,
+    pub tags: i64,
+    pub rank: i64,
 }
 
 /// A rank from a row's place after a sort.
@@ -1232,8 +1315,7 @@ pub struct StatsLongestRow {
     pub title: String,
     pub notebook: String,
     pub words: i64,
-    #[serde(default)]
-    pub place: serde_json::Value,
+    pub place: i64,
 }
 
 /// The first of each partition: each notebook's longest note.
@@ -1260,12 +1342,20 @@ const STATS_SHARED_TAGS_QUERY: &str = r"notes {
   select { tag, a: title, b: other.title }
 }.sort { .tag, .a, .b }";
 
+/// A row the query stats_shared_tags gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsSharedTagsRow {
+    pub tag: String,
+    pub a: String,
+    pub b: String,
+}
+
 /// Captures: every pair of notes, and each tag of the first, kept where
 /// the second has the tag too. Two collections joined on a list.
 ///
-/// Runs the query stats_shared_tags, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_shared_tags, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_shared_tags(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_shared_tags(db: &impl Querier) -> Result<Vec<StatsSharedTagsRow>, Error> {
     stats_shared_tags_as(db).await
 }
 
@@ -1323,11 +1413,20 @@ const STATS_TODOS_QUERY: &str = r"notes {
   select { note: id, title, todo: item.text, author: .author.name }
 }.sort { .title, .todo }";
 
+/// A row the query stats_todos gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsTodosRow {
+    pub note: String,
+    pub title: String,
+    pub todo: String,
+    pub author: String,
+}
+
 /// A capture over a list inside each row: one row for every open item.
 ///
-/// Runs the query stats_todos, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_todos, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_todos(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_todos(db: &impl Querier) -> Result<Vec<StatsTodosRow>, Error> {
     stats_todos_as(db).await
 }
 
@@ -1343,9 +1442,16 @@ pub async fn stats_todos_as<T: DeserializeOwned + Send>(
 const STATS_PROGRESS_QUERY: &str =
     r"notes.checklist.group_by { done: .done }.select { done, n: count() }.sort { .done }";
 
-/// Runs the query stats_progress, which reads. Its rows are given as the server wrote them.
+/// A row the query stats_progress gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsProgressRow {
+    pub done: bool,
+    pub n: i64,
+}
+
+/// Runs the query stats_progress, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_progress(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_progress(db: &impl Querier) -> Result<Vec<StatsProgressRow>, Error> {
     stats_progress_as(db).await
 }
 
@@ -1368,12 +1474,22 @@ const STATS_ATTENTION_QUERY: &str = r"notes.where { .pinned }.union(notes.where 
   id, title, pinned, stale: stale(.updated), updated
 }";
 
+/// A row the query stats_attention gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsAttentionRow {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub stale: bool,
+    pub updated: String,
+}
+
 /// Two queries as one set: what is pinned, with what a stored function
 /// says has gone stale.
 ///
-/// Runs the query stats_attention, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_attention, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_attention(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_attention(db: &impl Querier) -> Result<Vec<StatsAttentionRow>, Error> {
     stats_attention_as(db).await
 }
 
@@ -1396,11 +1512,18 @@ const STATS_SIZES_QUERY: &str = r#"notes.group_by { size: case { .words > 28 -> 
   size, n: count()
 }.sort { .n desc, .size }"#;
 
+/// A row the query stats_sizes gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsSizesRow {
+    pub size: String,
+    pub n: i64,
+}
+
 /// A group key worked out by cases.
 ///
-/// Runs the query stats_sizes, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_sizes, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_sizes(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_sizes(db: &impl Querier) -> Result<Vec<StatsSizesRow>, Error> {
     stats_sizes_as(db).await
 }
 
@@ -1418,11 +1541,19 @@ const STATS_OWNERS_QUERY: &str = r"users {
   select { name, notebook: nb.name }
 }.sort { .name, .notebook }";
 
+/// A row the query stats_owners gives.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct StatsOwnersRow {
+    pub name: String,
+    #[serde(default)]
+    pub notebook: Option<String>,
+}
+
 /// An optional capture: a user with no notebook still has a row.
 ///
-/// Runs the query stats_owners, which reads. Its rows are given as the server wrote them.
+/// Runs the query stats_owners, which reads.
 /// `db` is a `Client`, or a `Transaction` to run it in a transaction.
-pub async fn stats_owners(db: &impl Querier) -> Result<Vec<serde_json::Value>, Error> {
+pub async fn stats_owners(db: &impl Querier) -> Result<Vec<StatsOwnersRow>, Error> {
     stats_owners_as(db).await
 }
 
@@ -1455,19 +1586,21 @@ pub async fn seeded_as<T: DeserializeOwned + Send>(db: &impl Querier) -> Result<
     owl_client::one(db, SEEDED_QUERY, (), QueryOptions::new().reads(true)).await
 }
 
-/// What each query took and gave when this file was written: its name, its
-/// text and its signature.
-const MADE: &[(&str, &str, &str)] = &[
+/// The queries, in the order of the file they were read from: for each its
+/// name, its text, and its signature, which is what it took and gave when
+/// this file was written. A program that lists its queries reads them here,
+/// and needs no queries file when it runs.
+pub const QUERIES: &[(&str, &str, &str)] = &[
     ("users", USERS_QUERY, "takes() gives(id:String, name:String, email:String, joined:DateTime, notes:Integer, notebooks:Integer)"),
     ("user_upsert", USER_UPSERT_QUERY, "takes(email:String, id:String, name:String) gives(id:String, name:String, email:String, joined:DateTime) one writes"),
     ("notebooks", NOTEBOOKS_QUERY, "takes() gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime, owner:String, notes:Integer, below:Integer, all_notes:Integer)"),
     ("notebook_insert", NOTEBOOK_INSERT_QUERY, "takes(id:String, name:String, owner:Ref(users), parent:Optional(Ref(notebooks))) gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime) one writes"),
     ("notebook_delete", NOTEBOOK_DELETE_QUERY, "takes(id:String) gives(id:String) one writes"),
-    ("notes_list", NOTES_LIST_QUERY, "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:Any, stale:Any, done:Integer, todo:Integer, links:Integer)"),
+    ("notes_list", NOTES_LIST_QUERY, "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:String, stale:Boolean, done:Integer, todo:Integer, links:Integer)"),
     ("notes_count", NOTES_COUNT_QUERY, "takes(author:Optional(Ref(users)), notebook:Optional(Ref(notebooks)), pinned:Optional(Boolean), tag:Optional(String)) gives(count:Integer) one"),
-    ("note_get", NOTE_GET_QUERY, "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, embedding:Any, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Any, has_vector:Boolean, path:Any, links:Any, backlinks:Any, history:Any) one"),
-    ("note_similar", NOTE_SIMILAR_QUERY, "takes(id:String, k:Any) gives(id:String, similar:Any) one"),
-    ("note_graph", NOTE_GRAPH_QUERY, "takes(depth:Any, id:String) gives rows"),
+    ("note_get", NOTE_GET_QUERY, "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Boolean, has_vector:Boolean, path:List({ id: String, name: String }), links:List({ id: String, kind: String, note: String, title: String }), backlinks:List({ id: String, kind: String, note: String, title: String }), history:List({ what: String, at: DateTime, who: String })) one"),
+    ("note_similar", NOTE_SIMILAR_QUERY, "takes(id:String, k:Integer) gives(id:String, similar:List({ id: String, title: String, notebook: String, score: Float })) one"),
+    ("note_graph", NOTE_GRAPH_QUERY, "takes(depth:Integer, id:String) gives(id:String, title:String, depth:Integer, notebook:String)"),
     ("note_insert", NOTE_INSERT_QUERY, "takes(author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), embedding:Optional(Vector(64)), id:String, notebook:Ref(notebooks), tags:List(String), title:String, words:Integer) gives(id:String) one writes"),
     ("note_update", NOTE_UPDATE_QUERY, "takes(body:Optional(String), embedding:Optional(Vector(64)), id:String, notebook:Optional(Ref(notebooks)), title:Optional(String), words:Optional(Integer)) gives(id:String) one writes"),
     ("note_text", NOTE_TEXT_QUERY, "takes(id:String) gives(id:String, title:String, body:String, tags:List(String)) one"),
@@ -1476,27 +1609,27 @@ const MADE: &[(&str, &str, &str)] = &[
     ("note_pin", NOTE_PIN_QUERY, "takes(id:String) gives(id:String, pinned:Boolean) one writes"),
     ("tag_add", TAG_ADD_QUERY, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"),
     ("tag_remove", TAG_REMOVE_QUERY, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"),
-    ("checklist_add", CHECKLIST_ADD_QUERY, "takes(id:String, text:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"),
-    ("checklist_toggle", CHECKLIST_TOGGLE_QUERY, "takes(id:String, place:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"),
+    ("checklist_add", CHECKLIST_ADD_QUERY, "takes(id:String, text:String) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"),
+    ("checklist_toggle", CHECKLIST_TOGGLE_QUERY, "takes(id:String, place:Integer) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"),
     ("link_insert", LINK_INSERT_QUERY, "takes(id:String, kind:String, source:Ref(notes), target:Ref(notes)) gives(id:String) one writes"),
     ("link_delete", LINK_DELETE_QUERY, "takes(id:String) gives(id:String) one writes"),
     ("activity_insert", ACTIVITY_INSERT_QUERY, "takes(id:String, note:Optional(Ref(notes)), what:String, who:Ref(users)) gives(id:String, at:DateTime) one writes"),
     ("activity_feed", ACTIVITY_FEED_QUERY, "takes(limit:Integer) gives(id:String, what:String, at:DateTime, who:String, note:Optional(String), title:Optional(String))"),
-    ("search_all", SEARCH_ALL_QUERY, "takes(k:Any, q:Any) gives rows"),
-    ("search_in_notebook", SEARCH_IN_NOTEBOOK_QUERY, "takes(k:Any, notebook:Ref(notebooks), q:Any) gives rows"),
-    ("search_words", SEARCH_WORDS_QUERY, "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:Any)"),
-    ("tags", TAGS_QUERY, "takes() gives rows"),
-    ("stats_notebooks", STATS_NOTEBOOKS_QUERY, "takes() gives rows"),
-    ("stats_months", STATS_MONTHS_QUERY, "takes() gives rows"),
-    ("stats_authors", STATS_AUTHORS_QUERY, "takes() gives(name:Any, notes:Any, words:Any, tags:Any, rank:Any)"),
-    ("stats_longest", STATS_LONGEST_QUERY, "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Any)"),
-    ("stats_shared_tags", STATS_SHARED_TAGS_QUERY, "takes() gives rows"),
+    ("search_all", SEARCH_ALL_QUERY, "takes(k:Integer, q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)"),
+    ("search_in_notebook", SEARCH_IN_NOTEBOOK_QUERY, "takes(k:Integer, notebook:Ref(notebooks), q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)"),
+    ("search_words", SEARCH_WORDS_QUERY, "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:String)"),
+    ("tags", TAGS_QUERY, "takes() gives(tag:String, n:Integer)"),
+    ("stats_notebooks", STATS_NOTEBOOKS_QUERY, "takes() gives(notebook:String, notes:Integer, words:Integer, median:Any)"),
+    ("stats_months", STATS_MONTHS_QUERY, "takes() gives(month:String, n:Integer, running:Any)"),
+    ("stats_authors", STATS_AUTHORS_QUERY, "takes() gives(name:String, notes:Integer, words:Integer, tags:Integer, rank:Integer)"),
+    ("stats_longest", STATS_LONGEST_QUERY, "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Integer)"),
+    ("stats_shared_tags", STATS_SHARED_TAGS_QUERY, "takes() gives(tag:String, a:String, b:String)"),
     ("stats_themes", STATS_THEMES_QUERY, "takes() gives(name:String, nearest_elsewhere:Any)"),
-    ("stats_todos", STATS_TODOS_QUERY, "takes() gives rows"),
-    ("stats_progress", STATS_PROGRESS_QUERY, "takes() gives rows"),
-    ("stats_attention", STATS_ATTENTION_QUERY, "takes() gives rows"),
-    ("stats_sizes", STATS_SIZES_QUERY, "takes() gives rows"),
-    ("stats_owners", STATS_OWNERS_QUERY, "takes() gives rows"),
+    ("stats_todos", STATS_TODOS_QUERY, "takes() gives(note:String, title:String, todo:String, author:String)"),
+    ("stats_progress", STATS_PROGRESS_QUERY, "takes() gives(done:Boolean, n:Integer)"),
+    ("stats_attention", STATS_ATTENTION_QUERY, "takes() gives(id:String, title:String, pinned:Boolean, stale:Boolean, updated:DateTime)"),
+    ("stats_sizes", STATS_SIZES_QUERY, "takes() gives(size:String, n:Integer)"),
+    ("stats_owners", STATS_OWNERS_QUERY, "takes() gives(name:String, notebook:Optional(String))"),
     ("seeded", SEEDED_QUERY, "takes() gives(count:Integer) one"),
 ];
 
@@ -1506,5 +1639,5 @@ const MADE: &[(&str, &str, &str)] = &[
 /// schema has moved on, and this file is to be made again. Call it once
 /// when the program starts.
 pub async fn verify(db: &Client) -> Result<(), Error> {
-    owl_client::verify(db, MADE).await
+    owl_client::verify(db, QUERIES).await
 }

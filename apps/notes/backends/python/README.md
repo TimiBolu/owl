@@ -22,7 +22,8 @@ README):
 
 It reads `PORT` (8711), `OWL_URL` (`http://127.0.0.1:7979`), `OWL_TOKEN`
 (`notes-dev-token`, a made-up value for a server on your own machine) and
-`NOTES_APP` (the `apps/notes` folder, found from where this code is).
+`NOTES_APP` (the `apps/notes` folder, found from where this code is: the
+seed and the built page are read from it).
 
 ## How it is put together
 
@@ -30,8 +31,8 @@ It reads `PORT` (8711), `OWL_URL` (`http://127.0.0.1:7979`), `OWL_TOKEN`
 | --- | --- |
 | `notes_backend/app.py` | Puts the app together. |
 | `notes_backend/config.py` | The settings, from the environment. |
-| `notes_backend/database.py` | The driver's client, and the text of `queries.oql` for `GET /api/queries` to show. |
-| `notes_backend/notesdb.py` | The queries as typed functions, written by the driver's generator. Every route runs its queries through these. `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `.venv/bin/python -m owl_client.gen --queries ../../queries.oql --out notes_backend/notesdb.py`. |
+| `notes_backend/database.py` | The driver's client. |
+| `notes_backend/notesdb.py` | The queries as typed functions, written by the driver's generator. Every route runs its queries through these. `QUERIES` is their text by name, which `GET /api/queries` lists. `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `.venv/bin/python -m owl_client.gen --queries ../../queries.oql --out notes_backend/notesdb.py`. |
 | `notes_backend/inputs.py` | The typed bodies and query parameters, and who is asking. |
 | `notes_backend/errors.py` | Every failure as `{"error": {code, message, problem?}}`. |
 | `notes_backend/embedding.py`, `ids.py` | The embedding and the ids, as the app's README specifies them. |
@@ -51,10 +52,12 @@ A query that gives one row at most returns the row, and raises the
 driver's `NoRow` when there is none. Where that means the note, notebook
 or link asked for is not there, the route answers 404 `not_found`.
 
-No route looks a query up by name. `queries.oql` is still read once, when
-the backend starts, for `GET /api/queries` alone: the page shows the text
-of the app's queries, and the functions do not give it. Nothing is run
-from that copy.
+No route looks a query up by name to run it, and `queries.oql` is not
+read when the backend runs. `GET /api/queries`, which shows the page the
+text of the app's queries, answers from `notesdb.QUERIES`: the generated
+module's own table of every query's name and text, the same text the
+functions run. A query added to `queries.oql` is listed once `notesdb.py`
+is generated again.
 
 There is no query text written here except what a person types into the
 console, and no HTTP to Owl and no retry loop: those are the driver's.

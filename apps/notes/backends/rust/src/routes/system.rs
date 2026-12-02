@@ -72,13 +72,18 @@ async fn backup(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     Ok(Json(state.notes().owl().backup().await?))
 }
 
-/// The app's own queries by name, so the page can show what it asked. This
-/// is the one use of `queries.oql` as text: nothing is run from it.
-async fn queries(State(state): State<AppState>) -> Json<Value> {
-    let mut rows: Vec<(&str, &str)> = state.notes().queries().iter().collect();
+/// The app's own queries by name, so the page can show what it asked.
+/// They are the ones `notesdb` was written from: `queries.oql` is not read
+/// while the backend runs.
+async fn queries() -> Json<Value> {
+    Json(json!({ "rows": query_rows() }))
+}
+
+/// Each query's name and text, in the order of the names.
+fn query_rows() -> Vec<Value> {
+    let mut rows: Vec<(&str, &str)> = notesdb::QUERIES.iter().map(|(name, text, _)| (*name, *text)).collect();
     rows.sort();
-    let rows: Vec<Value> = rows.into_iter().map(|(name, query)| json!({ "name": name, "query": query })).collect();
-    Json(json!({ "rows": rows }))
+    rows.into_iter().map(|(name, query)| json!({ "name": name, "query": query })).collect()
 }
 
 #[derive(Deserialize)]
@@ -88,4 +93,27 @@ struct EmbedParams {
 
 async fn embedding(Params(params): Params<EmbedParams>) -> Json<Value> {
     Json(json!({ "vector": embed(&trimmed(params.text.as_deref())) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// What the route answered when it read `queries.oql` itself: every
+    /// query of the file, by name.
+    #[test]
+    fn the_queries_shown_are_those_of_the_file() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../queries.oql");
+        let read = owl_client::Queries::load(file).expect("the queries are there");
+        let mut rows: Vec<(&str, &str)> = read.iter().collect();
+        rows.sort();
+        let rows: Vec<Value> = rows.into_iter().map(|(name, query)| json!({ "name": name, "query": query })).collect();
+        assert_eq!(rows.len(), 40);
+        assert_eq!(json!({ "rows": query_rows() }).to_string(), json!({ "rows": rows }).to_string());
+        // The module has them in the order of the file.
+        let names: Vec<&str> = notesdb::QUERIES.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names, read.names());
+    }
 }

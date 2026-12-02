@@ -30,6 +30,12 @@ pub fn embed(text: &str) -> Option<Vec<f64>> {
     Some(vector.iter().map(|x| (x / length * 1e6).round() / 1e6).collect())
 }
 
+/// A vector as a query takes one. Owl keeps a vector's numbers as `f32`,
+/// which is what the generated parameter is.
+pub fn as_stored(vector: Vec<f64>) -> Vec<f32> {
+    vector.into_iter().map(|number| number as f32).collect()
+}
+
 /// The vector for a note: its title, body and tags, joined by spaces.
 pub fn note_vector(title: &str, body: &str, tags: &[String]) -> Option<Vec<f64>> {
     embed(&format!("{title} {body} {}", tags.join(" ")))

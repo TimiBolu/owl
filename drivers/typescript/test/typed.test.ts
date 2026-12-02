@@ -21,7 +21,7 @@ import {
   type Querier,
   type Row,
 } from "../dist/index.js";
-import { functionName, generate, property, readQueries, render, tsType, typeName } from "../dist/generate.js";
+import { checkNames, functionName, generate, identifiers, property, readQueries, render, tsType, typeName } from "../dist/generate.js";
 import { TOKEN, serverBinary, startProxy, startServer, type Running } from "./server.ts";
 
 const binary = serverBinary();
@@ -69,6 +69,7 @@ interface Shop {
   orderCount(db: Querier): Promise<{ count: number }>;
   byCustomer(db: Querier): Promise<Row[]>;
   orderNote(db: Querier, p: { id: string; note?: string | null }): Promise<{ id: string; note?: string | null }>;
+  queries: ReadonlyArray<{ name: string; text: string; signature: string }>;
   verify(db: Client): Promise<void>;
 }
 
@@ -112,6 +113,23 @@ describe("what owlgen writes, without a server", () => {
       ["{ text: String, done: Boolean }", "{ text: string; done: boolean }"],
       ["List({ text: String, due: Optional(DateTime) })", "{ text: string; due?: string | null }[]"],
       ["{ at: { x: Float, y: Float }, tags: List(String) }", "{ at: { x: number; y: number }; tags: string[] }"],
+      // A select inside a select, an object that may not be there, and objects inside objects.
+      ["List({ id: String, name: String })", "{ id: string; name: string }[]"],
+      ["List({ id: String, tags: List(String) })", "{ id: string; tags: string[] }[]"],
+      ["Optional({ id: String, name: String })", "{ id: string; name: string } | null"],
+      ["List(Optional({ id: String }))", "({ id: string } | null)[]"],
+      ["Optional(List({ id: String, tags: List(String) }))", "{ id: string; tags: string[] }[] | null"],
+      ["List(List(Optional(String)))", "(string | null)[][]"],
+      ["List(Optional(List(String)))", "(string[] | null)[]"],
+      ["Optional(Optional(String))", "string | null"],
+      // A union inside an object's braces needs no brackets of its own.
+      ["List({ note: Optional(String) })", "{ note?: string | null }[]"],
+      [
+        "{ id: String, owner: { name: String, boss: Optional({ name: String }) }, parts: List({ sku: String, bins: List({ at: Integer, tags: List(String) }) }) }",
+        "{ id: string; owner: { name: string; boss?: { name: string } | null }; parts: { sku: string; bins: { at: number; tags: string[] }[] }[] }",
+      ],
+      ["{ of: Any, all: List(Any) }", "{ of: unknown; all: unknown[] }"],
+      ["{}", "{}"],
       ["Any", "unknown"],
       ["Optional(Any)", "unknown"],
       ["Object", "unknown"],
@@ -126,6 +144,8 @@ describe("what owlgen writes, without a server", () => {
     assert.equal(property({ name: "boss", type: "Optional(Ref(people))" }), "boss?: string | null");
     assert.equal(property({ name: "extra", type: "Optional(Any)" }), "extra?: unknown");
     assert.equal(property({ name: "first-name", type: "String" }), `"first-name": string`);
+    assert.equal(property({ name: "boss", type: "Optional({ id: String, name: String })" }), "boss?: { id: string; name: string } | null");
+    assert.equal(property({ name: "path", type: "List({ id: String, tags: List(String) })" }), "path: { id: string; tags: string[] }[]");
   });
 
   test("names as TypeScript writes them", () => {
@@ -135,9 +155,11 @@ describe("what owlgen writes, without a server", () => {
       ["note-by.id", "noteById", "NoteById"],
       ["k", "k", "K"],
       ["2nd", "x2nd", "X2nd"],
-      // A word the language keeps, and a name the file uses itself.
+      // A word the language keeps, which no query's name comes to.
       ["delete", "deleteQuery", "Delete"],
-      ["verify", "verifyQuery", "Verify"],
+      ["new", "newQuery", "New"],
+      // A name the file uses itself is left as it is, and stops owlgen.
+      ["verify", "verify", "Verify"],
     ] as const) {
       assert.equal(functionName(name), func, name);
       assert.equal(typeName(name), type, name);
@@ -153,6 +175,48 @@ describe("what owlgen writes, without a server", () => {
       { name: "two", doc: [], text: "notes.count()" },
     ]);
     assert.deepEqual(readQueries("-- only a comment\n"), []);
+  });
+
+  test("a name given to two queries is refused, with the lines of both", () => {
+    assert.throws(() => readQueries("-- name: first\nnotes.count()\n\n-- name: second\nnotes.count()\n\n-- name: first\nusers.count()\n"), {
+      message: "the name first is given to two queries, at lines 1 and 7: rename one",
+    });
+    assert.throws(() => checkNames([{ name: "first" }, { name: "first" }]), { message: "the name first is given to two queries: rename one" });
+  });
+
+  test("two queries that come to the same identifier are refused, and both are named", () => {
+    assert.deepEqual(identifiers("notes_list"), ["notesList", "notesListQuery", "NotesListParams", "NotesListRow"]);
+    assert.deepEqual(identifiers("delete"), ["deleteQuery", "deleteQueryQuery", "DeleteParams", "DeleteRow"]);
+    for (const [first, second, identifier] of [
+      ["notes_list", "notes-list", "notesList"],
+      ["notes_list", "notesList", "notesList"],
+      ["Tags", "tags", "tags"],
+      ["2nd", "x2nd", "x2nd"],
+      // The constant that holds one query's text is the other's function.
+      ["notes", "notes_query", "notesQuery"],
+      ["notes_query", "notes", "notesQuery"],
+      // A word the language keeps has Query after it, and that too is one name.
+      ["delete", "delete_query", "deleteQuery"],
+    ] as const) {
+      assert.throws(() => checkNames([{ name: "fine" }, { name: first }, { name: second }]), {
+        message: `the queries ${first} and ${second} would both declare ${identifier}: rename one`,
+      });
+    }
+    // Nothing is renamed to make room, and names that only look alike pass.
+    checkNames([{ name: "notes" }, { name: "notes_list" }, { name: "note" }, { name: "delete" }, { name: "new" }, { name: "row" }, { name: "params" }]);
+  });
+
+  test("a query that comes to a name the file uses itself is refused", () => {
+    for (const name of ["verify", "queries", "one", "many", "signature", "Verify"]) {
+      const identifier = name.toLowerCase();
+      assert.throws(() => checkNames([{ name: "fine" }, { name }]), {
+        message: `the query ${name} would declare ${identifier}, a name the file written uses itself: rename it`,
+      });
+    }
+    checkNames([{ name: "verify_all" }, { name: "query" }, { name: "client" }, { name: "querier" }]);
+    // The file is not rendered either.
+    const checked = { ok: true as const, collection: "notes", parameters: [], writes: false, one: true, takes: [], gives: null };
+    assert.throws(() => render("queries.oql", [{ name: "verify", doc: [], text: "notes.count()", checked }]), /would declare verify/);
   });
 
   test("the file says it is generated, and marks only reads as reads", () => {
@@ -197,8 +261,13 @@ describe("what owlgen writes, without a server", () => {
       "return many<NotePinRow>(db, notePinQuery, { id: p.id, why: p.why ?? null });",
       // What would end the string, or be read as code in it, is escaped.
       "pinned: \\`\\${1}\\` }`;",
-      `["note_get", noteGetQuery, "takes(id:String) gives(id:String, updated:DateTime) one"],`,
-      `["tags", tagsQuery, "takes() gives rows"],`,
+      // The queries are a value of the file, in the order they were given.
+      " * The queries of this file, in the order queries.oql has them:",
+      "export const queries: ReadonlyArray<{ readonly name: string; readonly text: string; readonly signature: string }> = [\n" +
+        `  { name: "note_get", text: noteGetQuery, signature: "takes(id:String) gives(id:String, updated:DateTime) one" },\n` +
+        `  { name: "tags", text: tagsQuery, signature: "takes() gives rows" },\n` +
+        `  { name: "note_pin", text: notePinQuery, signature: "takes(id:String, why:Optional(String)) gives(id:String) writes" },\n];`,
+      "await Promise.all(queries.map((query) => db.check(query.text)))",
       "export async function verify(db: Client): Promise<void> {",
     ]) {
       assert.ok(code.includes(want), `the code does not have:\n${want}\n\n${code}`);
@@ -278,6 +347,7 @@ export async function use(): Promise<void> {
     const code = readFileSync(join(folder, "shopdb.ts"), "utf8");
     assert.match(code, /^\/\/ Code generated by owlgen from queries\.oql; DO NOT EDIT\./);
     assert.match(code, / \* Orders of one customer,\n \* largest first\.\n/);
+    assert.match(code, /^export const queries: ReadonlyArray</m);
     assert.deepEqual(code.match(/^import .*$/gm), [`import { many, one, signature, type Client, type Querier, type Row } from "owl-client";`]);
   });
 
@@ -293,6 +363,41 @@ export async function use(): Promise<void> {
 
     // Rows the server could not tell beforehand come as they are.
     assert.equal((await functions().byCustomer(db)).length, 1);
+  });
+
+  test("the queries are a value of the module, as the file has them", () => {
+    const fromFile = readQueries(QUERIES);
+    assert.deepEqual(functions().queries.map((query) => query.name), ["orders_of", "order_get", "order_count", "by_customer", "order_note"]);
+    assert.deepEqual(functions().queries.map(({ name, text }) => ({ name, text })), fromFile.map(({ name, text }) => ({ name, text })));
+    assert.equal(functions().queries[2]?.text, "orders.count()");
+    assert.equal(functions().queries[2]?.signature, "takes() gives(count:Integer) one");
+    assert.equal(functions().queries[4]?.signature, "takes(id:String, note:Optional(String)) gives(id:String, note:Optional(String)) one writes");
+  });
+
+  test("a clash of names stops owlgen before it asks, and nothing is written", () => {
+    const out = join(folder, "clash.ts");
+    const clash = (name: string, text: string): string => {
+      const queries = join(folder, `${name}.oql`);
+      writeFileSync(queries, text);
+      const refused = owlgen(server().url, queries, out);
+      assert.equal(refused.status, 1, refused.stderr);
+      assert.ok(!existsSync(out));
+      return refused.stderr;
+    };
+    assert.equal(
+      clash("twice", "-- name: order_count\norders.count()\n\n-- name: order_count\ncustomers.count()\n"),
+      "owlgen: the name order_count is given to two queries, at lines 1 and 4: rename one\n",
+    );
+    assert.equal(
+      clash("alike", "-- name: order_count\norders.count()\n\n-- name: fine\norders.count()\n\n-- name: orderCount\ncustomers.count()\n"),
+      "owlgen: the queries order_count and orderCount would both declare orderCount: rename one\n",
+    );
+    assert.equal(
+      clash("own", "-- name: fine\norders.count()\n\n-- name: verify\norders.count()\n"),
+      "owlgen: the query verify would declare verify, a name the file written uses itself: rename it\n",
+    );
+    // The clash is told before the schema's refusal of another query.
+    assert.match(clash("both", "-- name: lost\nordrs.count()\n\n-- name: queries\norders.count()\n"), /^owlgen: the query queries would declare queries, /);
   });
 
   test("the same function inside a transaction", async () => {

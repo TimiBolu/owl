@@ -17,11 +17,7 @@ class Settings:
     owl_url: str
     owl_token: str
     notes_app: Path
-    """The apps/notes folder: queries.oql, seed.json and web/dist are in it."""
-
-    @property
-    def queries_file(self) -> Path:
-        return self.notes_app / "queries.oql"
+    """The apps/notes folder: seed.json and web/dist are in it."""
 
     @property
     def seed_file(self) -> Path:

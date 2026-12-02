@@ -124,10 +124,13 @@ async fn the_queries_as_typed_functions() {
     assert_eq!(notes_list(&db, &cooking).await.unwrap(), []);
     assert_eq!(seeded(&db).await.unwrap().count, 1);
 
-    // A row with an object inside it, and one with a field left out.
+    // A row with lists of objects inside it: one the schema declares, and
+    // those of the selects inside the select.
     let whole = note_get(&db, &NoteGetParams { id: "n1".into() }).await.unwrap();
     assert_eq!(whole.checklist, [NoteGetRowChecklist { text: "measure recall".into(), done: true }]);
-    assert!(whole.embedding.is_null() && !whole.has_vector, "{whole:?}");
+    // The walk gives the notebooks above the note's own.
+    assert_eq!(whole.path, [NoteGetRowPath { id: "work".into(), name: "Work".into() }]);
+    assert!(whole.links.is_empty() && whole.history.is_empty() && !whole.has_vector, "{whole:?}");
 
     // One row, or the error that says there is none.
     let text = note_text(&db, &NoteTextParams { id: "n1".into() }).await.unwrap();
@@ -145,9 +148,10 @@ async fn the_queries_as_typed_functions() {
     .unwrap();
     assert!(notes_list(&db, &all).await.unwrap()[0].pinned);
 
-    // Rows the server cannot tell the fields of come as it wrote them.
-    let tagged = tags(&db).await.unwrap();
-    assert_eq!(tagged.len(), 2, "{tagged:?}");
+    // The rows of a grouping have types as well.
+    let mut tagged = tags(&db).await.unwrap();
+    tagged.sort_by(|one, other| one.tag.cmp(&other.tag));
+    assert_eq!(tagged, [TagsRow { tag: "database".into(), n: 1 }, TagsRow { tag: "vectors".into(), n: 1 }]);
 
     // What Owl refuses, by kind.
     let eve = UserUpsertParams { id: "eve".into(), name: "Eve".into(), email: "ada@notes.test".into() };

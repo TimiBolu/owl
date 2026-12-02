@@ -155,6 +155,25 @@ func TestTheQueriesAsTypedFunctions(t *testing.T) {
 		t.Fatalf("the note after the transaction: %+v", again)
 	}
 
+	// A select inside a select is a slice of structs in the row, and a
+	// grouping has typed rows as any query has.
+	if _, err := LinkInsert(ctx, db, LinkInsertParams{ID: "l1", Kind: "see", Source: "n1", Target: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	whole, err := NoteGet(ctx, db, NoteGetParams{ID: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(whole.Path) != 1 || whole.Path[0].ID != "work" || whole.Path[0].Name != "Work" ||
+		len(whole.Links) != 1 || whole.Links[0].Kind != "see" || whole.Links[0].Title != "Vector index design" ||
+		len(whole.Checklist) != 1 || !whole.Checklist[0].Done {
+		t.Fatalf("the whole note: %+v", whole)
+	}
+	tags, err := Tags(ctx, db)
+	if err != nil || len(tags) != 2 || tags[0].N != 1 || tags[0].Tag == "" {
+		t.Fatalf("the tags: %+v, %v", tags, err)
+	}
+
 	// What Owl refuses, by kind.
 	_, err = UserUpsert(ctx, db, UserUpsertParams{ID: "eve", Name: "Eve", Email: "ada@notes.test"})
 	if !owl.IsNotUnique(err) {
@@ -186,4 +205,27 @@ func TestVerifySaysWhenTheSchemaHasMovedOn(t *testing.T) {
 		}
 	}
 	t.Logf("what Verify says:\n%v", err)
+}
+
+// The file gives its queries as queries.oql has them, with no file read.
+func TestTheQueriesAreThoseOfTheFile(t *testing.T) {
+	file, err := owl.LoadQueries(root(t, "apps", "notes", "queries.oql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := Queries()
+	if len(queries) != len(file.Names()) || len(queries) == 0 {
+		t.Fatalf("%d queries here, %d in queries.oql: run go generate again", len(queries), len(file.Names()))
+	}
+	for index, name := range file.Names() {
+		text, _ := file.Get(name)
+		if queries[index].Name != name || queries[index].Text != text {
+			t.Errorf("query %d is %s here and %s in queries.oql, or its text has changed: run go generate again", index, queries[index].Name, name)
+		}
+	}
+	// The slice is the caller's: changing it changes nothing here.
+	queries[0].Text = ""
+	if Queries()[0].Text == "" {
+		t.Error("a change to the slice given reached the file's own table")
+	}
 }
