@@ -34,7 +34,13 @@ type UsersRow struct {
 // Users runs the query users, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func Users(ctx context.Context, db owl.Querier) ([]UsersRow, error) {
-	return owl.Many[UsersRow](ctx, db, usersQuery, nil, owl.Reads())
+	return UsersAs[UsersRow](ctx, db)
+}
+
+// UsersAs is Users with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func UsersAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, usersQuery, nil, owl.Reads())
 }
 
 // userUpsertQuery is the text of the query user_upsert.
@@ -61,7 +67,13 @@ type UserUpsertRow struct {
 // UserUpsert runs the query user_upsert, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func UserUpsert(ctx context.Context, db owl.Querier, p UserUpsertParams) (UserUpsertRow, error) {
-	return owl.One[UserUpsertRow](ctx, db, userUpsertQuery, owl.Params{"email": p.Email, "id": p.ID, "name": p.Name})
+	return UserUpsertAs[UserUpsertRow](ctx, db, p)
+}
+
+// UserUpsertAs is UserUpsert with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func UserUpsertAs[T any](ctx context.Context, db owl.Querier, p UserUpsertParams) (T, error) {
+	return owl.One[T](ctx, db, userUpsertQuery, owl.Params{"email": p.Email, "id": p.ID, "name": p.Name})
 }
 
 // notebooksQuery is the text of the query notebooks.
@@ -91,7 +103,13 @@ type NotebooksRow struct {
 // Notebooks runs the query notebooks, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func Notebooks(ctx context.Context, db owl.Querier) ([]NotebooksRow, error) {
-	return owl.Many[NotebooksRow](ctx, db, notebooksQuery, nil, owl.Reads())
+	return NotebooksAs[NotebooksRow](ctx, db)
+}
+
+// NotebooksAs is Notebooks with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotebooksAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, notebooksQuery, nil, owl.Reads())
 }
 
 // notebookInsertQuery is the text of the query notebook_insert.
@@ -118,7 +136,13 @@ type NotebookInsertRow struct {
 // NotebookInsert runs the query notebook_insert, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NotebookInsert(ctx context.Context, db owl.Querier, p NotebookInsertParams) (NotebookInsertRow, error) {
-	return owl.One[NotebookInsertRow](ctx, db, notebookInsertQuery, owl.Params{"id": p.ID, "name": p.Name, "owner": p.Owner, "parent": p.Parent})
+	return NotebookInsertAs[NotebookInsertRow](ctx, db, p)
+}
+
+// NotebookInsertAs is NotebookInsert with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotebookInsertAs[T any](ctx context.Context, db owl.Querier, p NotebookInsertParams) (T, error) {
+	return owl.One[T](ctx, db, notebookInsertQuery, owl.Params{"id": p.ID, "name": p.Name, "owner": p.Owner, "parent": p.Parent})
 }
 
 // notebookDeleteQuery is the text of the query notebook_delete.
@@ -140,7 +164,13 @@ type NotebookDeleteRow struct {
 // NotebookDelete runs the query notebook_delete, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NotebookDelete(ctx context.Context, db owl.Querier, p NotebookDeleteParams) (NotebookDeleteRow, error) {
-	return owl.One[NotebookDeleteRow](ctx, db, notebookDeleteQuery, owl.Params{"id": p.ID})
+	return NotebookDeleteAs[NotebookDeleteRow](ctx, db, p)
+}
+
+// NotebookDeleteAs is NotebookDelete with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotebookDeleteAs[T any](ctx context.Context, db owl.Querier, p NotebookDeleteParams) (T, error) {
+	return owl.One[T](ctx, db, notebookDeleteQuery, owl.Params{"id": p.ID})
 }
 
 // notesListQuery is the text of the query notes_list.
@@ -199,7 +229,13 @@ type NotesListRow struct {
 // NotesList runs the query notes_list, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NotesList(ctx context.Context, db owl.Querier, p NotesListParams) ([]NotesListRow, error) {
-	return owl.Many[NotesListRow](ctx, db, notesListQuery, owl.Params{"author": p.Author, "limit": p.Limit, "notebook": p.Notebook, "offset": p.Offset, "pinned": p.Pinned, "tag": p.Tag}, owl.Reads())
+	return NotesListAs[NotesListRow](ctx, db, p)
+}
+
+// NotesListAs is NotesList with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotesListAs[T any](ctx context.Context, db owl.Querier, p NotesListParams) ([]T, error) {
+	return owl.Many[T](ctx, db, notesListQuery, owl.Params{"author": p.Author, "limit": p.Limit, "notebook": p.Notebook, "offset": p.Offset, "pinned": p.Pinned, "tag": p.Tag}, owl.Reads())
 }
 
 // notesCountQuery is the text of the query notes_count.
@@ -228,7 +264,13 @@ type NotesCountRow struct {
 // NotesCount runs the query notes_count, which reads and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NotesCount(ctx context.Context, db owl.Querier, p NotesCountParams) (NotesCountRow, error) {
-	return owl.One[NotesCountRow](ctx, db, notesCountQuery, owl.Params{"author": p.Author, "notebook": p.Notebook, "pinned": p.Pinned, "tag": p.Tag}, owl.Reads())
+	return NotesCountAs[NotesCountRow](ctx, db, p)
+}
+
+// NotesCountAs is NotesCount with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotesCountAs[T any](ctx context.Context, db owl.Querier, p NotesCountParams) (T, error) {
+	return owl.One[T](ctx, db, notesCountQuery, owl.Params{"author": p.Author, "notebook": p.Notebook, "pinned": p.Pinned, "tag": p.Tag}, owl.Reads())
 }
 
 // noteGetQuery is the text of the query note_get.
@@ -284,7 +326,13 @@ type NoteGetRow struct {
 // NoteGet runs the query note_get, which reads and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteGet(ctx context.Context, db owl.Querier, p NoteGetParams) (NoteGetRow, error) {
-	return owl.One[NoteGetRow](ctx, db, noteGetQuery, owl.Params{"id": p.ID}, owl.Reads())
+	return NoteGetAs[NoteGetRow](ctx, db, p)
+}
+
+// NoteGetAs is NoteGet with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteGetAs[T any](ctx context.Context, db owl.Querier, p NoteGetParams) (T, error) {
+	return owl.One[T](ctx, db, noteGetQuery, owl.Params{"id": p.ID}, owl.Reads())
 }
 
 // noteSimilarQuery is the text of the query note_similar.
@@ -313,7 +361,13 @@ type NoteSimilarRow struct {
 // NoteSimilar runs the query note_similar, which reads and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteSimilar(ctx context.Context, db owl.Querier, p NoteSimilarParams) (NoteSimilarRow, error) {
-	return owl.One[NoteSimilarRow](ctx, db, noteSimilarQuery, owl.Params{"id": p.ID, "k": p.K}, owl.Reads())
+	return NoteSimilarAs[NoteSimilarRow](ctx, db, p)
+}
+
+// NoteSimilarAs is NoteSimilar with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteSimilarAs[T any](ctx context.Context, db owl.Querier, p NoteSimilarParams) (T, error) {
+	return owl.One[T](ctx, db, noteSimilarQuery, owl.Params{"id": p.ID, "k": p.K}, owl.Reads())
 }
 
 // noteGraphQuery is the text of the query note_graph.
@@ -331,7 +385,13 @@ type NoteGraphParams struct {
 // NoteGraph runs the query note_graph, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteGraph(ctx context.Context, db owl.Querier, p NoteGraphParams) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, noteGraphQuery, owl.Params{"depth": p.Depth, "id": p.ID}, owl.Reads())
+	return NoteGraphAs[json.RawMessage](ctx, db, p)
+}
+
+// NoteGraphAs is NoteGraph with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteGraphAs[T any](ctx context.Context, db owl.Querier, p NoteGraphParams) ([]T, error) {
+	return owl.Many[T](ctx, db, noteGraphQuery, owl.Params{"depth": p.Depth, "id": p.ID}, owl.Reads())
 }
 
 // noteInsertQuery is the text of the query note_insert.
@@ -367,7 +427,13 @@ type NoteInsertRow struct {
 // NoteInsert runs the query note_insert, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteInsert(ctx context.Context, db owl.Querier, p NoteInsertParams) (NoteInsertRow, error) {
-	return owl.One[NoteInsertRow](ctx, db, noteInsertQuery, owl.Params{"author": p.Author, "body": p.Body, "checklist": p.Checklist, "embedding": p.Embedding, "id": p.ID, "notebook": p.Notebook, "tags": p.Tags, "title": p.Title, "words": p.Words})
+	return NoteInsertAs[NoteInsertRow](ctx, db, p)
+}
+
+// NoteInsertAs is NoteInsert with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteInsertAs[T any](ctx context.Context, db owl.Querier, p NoteInsertParams) (T, error) {
+	return owl.One[T](ctx, db, noteInsertQuery, owl.Params{"author": p.Author, "body": p.Body, "checklist": p.Checklist, "embedding": p.Embedding, "id": p.ID, "notebook": p.Notebook, "tags": p.Tags, "title": p.Title, "words": p.Words})
 }
 
 // noteUpdateQuery is the text of the query note_update.
@@ -400,7 +466,13 @@ type NoteUpdateRow struct {
 // NoteUpdate runs the query note_update, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteUpdate(ctx context.Context, db owl.Querier, p NoteUpdateParams) (NoteUpdateRow, error) {
-	return owl.One[NoteUpdateRow](ctx, db, noteUpdateQuery, owl.Params{"body": p.Body, "embedding": p.Embedding, "id": p.ID, "notebook": p.Notebook, "title": p.Title, "words": p.Words})
+	return NoteUpdateAs[NoteUpdateRow](ctx, db, p)
+}
+
+// NoteUpdateAs is NoteUpdate with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteUpdateAs[T any](ctx context.Context, db owl.Querier, p NoteUpdateParams) (T, error) {
+	return owl.One[T](ctx, db, noteUpdateQuery, owl.Params{"body": p.Body, "embedding": p.Embedding, "id": p.ID, "notebook": p.Notebook, "title": p.Title, "words": p.Words})
 }
 
 // noteTextQuery is the text of the query note_text.
@@ -424,7 +496,13 @@ type NoteTextRow struct {
 // NoteText runs the query note_text, which reads and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteText(ctx context.Context, db owl.Querier, p NoteTextParams) (NoteTextRow, error) {
-	return owl.One[NoteTextRow](ctx, db, noteTextQuery, owl.Params{"id": p.ID}, owl.Reads())
+	return NoteTextAs[NoteTextRow](ctx, db, p)
+}
+
+// NoteTextAs is NoteText with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteTextAs[T any](ctx context.Context, db owl.Querier, p NoteTextParams) (T, error) {
+	return owl.One[T](ctx, db, noteTextQuery, owl.Params{"id": p.ID}, owl.Reads())
 }
 
 // noteEmbeddingQuery is the text of the query note_embedding.
@@ -447,7 +525,13 @@ type NoteEmbeddingRow struct {
 // NoteEmbedding runs the query note_embedding, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteEmbedding(ctx context.Context, db owl.Querier, p NoteEmbeddingParams) (NoteEmbeddingRow, error) {
-	return owl.One[NoteEmbeddingRow](ctx, db, noteEmbeddingQuery, owl.Params{"embedding": p.Embedding, "id": p.ID})
+	return NoteEmbeddingAs[NoteEmbeddingRow](ctx, db, p)
+}
+
+// NoteEmbeddingAs is NoteEmbedding with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteEmbeddingAs[T any](ctx context.Context, db owl.Querier, p NoteEmbeddingParams) (T, error) {
+	return owl.One[T](ctx, db, noteEmbeddingQuery, owl.Params{"embedding": p.Embedding, "id": p.ID})
 }
 
 // noteDeleteQuery is the text of the query note_delete.
@@ -470,7 +554,13 @@ type NoteDeleteRow struct {
 // NoteDelete runs the query note_delete, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NoteDelete(ctx context.Context, db owl.Querier, p NoteDeleteParams) (NoteDeleteRow, error) {
-	return owl.One[NoteDeleteRow](ctx, db, noteDeleteQuery, owl.Params{"id": p.ID})
+	return NoteDeleteAs[NoteDeleteRow](ctx, db, p)
+}
+
+// NoteDeleteAs is NoteDelete with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NoteDeleteAs[T any](ctx context.Context, db owl.Querier, p NoteDeleteParams) (T, error) {
+	return owl.One[T](ctx, db, noteDeleteQuery, owl.Params{"id": p.ID})
 }
 
 // notePinQuery is the text of the query note_pin.
@@ -492,7 +582,13 @@ type NotePinRow struct {
 // NotePin runs the query note_pin, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func NotePin(ctx context.Context, db owl.Querier, p NotePinParams) (NotePinRow, error) {
-	return owl.One[NotePinRow](ctx, db, notePinQuery, owl.Params{"id": p.ID})
+	return NotePinAs[NotePinRow](ctx, db, p)
+}
+
+// NotePinAs is NotePin with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func NotePinAs[T any](ctx context.Context, db owl.Querier, p NotePinParams) (T, error) {
+	return owl.One[T](ctx, db, notePinQuery, owl.Params{"id": p.ID})
 }
 
 // tagAddQuery is the text of the query tag_add.
@@ -516,7 +612,13 @@ type TagAddRow struct {
 // TagAdd runs the query tag_add, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func TagAdd(ctx context.Context, db owl.Querier, p TagAddParams) (TagAddRow, error) {
-	return owl.One[TagAddRow](ctx, db, tagAddQuery, owl.Params{"id": p.ID, "tag": p.Tag})
+	return TagAddAs[TagAddRow](ctx, db, p)
+}
+
+// TagAddAs is TagAdd with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func TagAddAs[T any](ctx context.Context, db owl.Querier, p TagAddParams) (T, error) {
+	return owl.One[T](ctx, db, tagAddQuery, owl.Params{"id": p.ID, "tag": p.Tag})
 }
 
 // tagRemoveQuery is the text of the query tag_remove.
@@ -537,7 +639,13 @@ type TagRemoveRow struct {
 // TagRemove runs the query tag_remove, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func TagRemove(ctx context.Context, db owl.Querier, p TagRemoveParams) (TagRemoveRow, error) {
-	return owl.One[TagRemoveRow](ctx, db, tagRemoveQuery, owl.Params{"id": p.ID, "tag": p.Tag})
+	return TagRemoveAs[TagRemoveRow](ctx, db, p)
+}
+
+// TagRemoveAs is TagRemove with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func TagRemoveAs[T any](ctx context.Context, db owl.Querier, p TagRemoveParams) (T, error) {
+	return owl.One[T](ctx, db, tagRemoveQuery, owl.Params{"id": p.ID, "tag": p.Tag})
 }
 
 // checklistAddQuery is the text of the query checklist_add.
@@ -563,7 +671,13 @@ type ChecklistAddRow struct {
 // ChecklistAdd runs the query checklist_add, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func ChecklistAdd(ctx context.Context, db owl.Querier, p ChecklistAddParams) (ChecklistAddRow, error) {
-	return owl.One[ChecklistAddRow](ctx, db, checklistAddQuery, owl.Params{"id": p.ID, "text": p.Text})
+	return ChecklistAddAs[ChecklistAddRow](ctx, db, p)
+}
+
+// ChecklistAddAs is ChecklistAdd with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func ChecklistAddAs[T any](ctx context.Context, db owl.Querier, p ChecklistAddParams) (T, error) {
+	return owl.One[T](ctx, db, checklistAddQuery, owl.Params{"id": p.ID, "text": p.Text})
 }
 
 // checklistToggleQuery is the text of the query checklist_toggle.
@@ -592,7 +706,13 @@ type ChecklistToggleRow struct {
 // ChecklistToggle runs the query checklist_toggle, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func ChecklistToggle(ctx context.Context, db owl.Querier, p ChecklistToggleParams) (ChecklistToggleRow, error) {
-	return owl.One[ChecklistToggleRow](ctx, db, checklistToggleQuery, owl.Params{"id": p.ID, "place": p.Place})
+	return ChecklistToggleAs[ChecklistToggleRow](ctx, db, p)
+}
+
+// ChecklistToggleAs is ChecklistToggle with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func ChecklistToggleAs[T any](ctx context.Context, db owl.Querier, p ChecklistToggleParams) (T, error) {
+	return owl.One[T](ctx, db, checklistToggleQuery, owl.Params{"id": p.ID, "place": p.Place})
 }
 
 // linkInsertQuery is the text of the query link_insert.
@@ -614,7 +734,13 @@ type LinkInsertRow struct {
 // LinkInsert runs the query link_insert, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func LinkInsert(ctx context.Context, db owl.Querier, p LinkInsertParams) (LinkInsertRow, error) {
-	return owl.One[LinkInsertRow](ctx, db, linkInsertQuery, owl.Params{"id": p.ID, "kind": p.Kind, "source": p.Source, "target": p.Target})
+	return LinkInsertAs[LinkInsertRow](ctx, db, p)
+}
+
+// LinkInsertAs is LinkInsert with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func LinkInsertAs[T any](ctx context.Context, db owl.Querier, p LinkInsertParams) (T, error) {
+	return owl.One[T](ctx, db, linkInsertQuery, owl.Params{"id": p.ID, "kind": p.Kind, "source": p.Source, "target": p.Target})
 }
 
 // linkDeleteQuery is the text of the query link_delete.
@@ -633,7 +759,13 @@ type LinkDeleteRow struct {
 // LinkDelete runs the query link_delete, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func LinkDelete(ctx context.Context, db owl.Querier, p LinkDeleteParams) (LinkDeleteRow, error) {
-	return owl.One[LinkDeleteRow](ctx, db, linkDeleteQuery, owl.Params{"id": p.ID})
+	return LinkDeleteAs[LinkDeleteRow](ctx, db, p)
+}
+
+// LinkDeleteAs is LinkDelete with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func LinkDeleteAs[T any](ctx context.Context, db owl.Querier, p LinkDeleteParams) (T, error) {
+	return owl.One[T](ctx, db, linkDeleteQuery, owl.Params{"id": p.ID})
 }
 
 // activityInsertQuery is the text of the query activity_insert.
@@ -656,7 +788,13 @@ type ActivityInsertRow struct {
 // ActivityInsert runs the query activity_insert, which writes and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func ActivityInsert(ctx context.Context, db owl.Querier, p ActivityInsertParams) (ActivityInsertRow, error) {
-	return owl.One[ActivityInsertRow](ctx, db, activityInsertQuery, owl.Params{"id": p.ID, "note": p.Note, "what": p.What, "who": p.Who})
+	return ActivityInsertAs[ActivityInsertRow](ctx, db, p)
+}
+
+// ActivityInsertAs is ActivityInsert with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func ActivityInsertAs[T any](ctx context.Context, db owl.Querier, p ActivityInsertParams) (T, error) {
+	return owl.One[T](ctx, db, activityInsertQuery, owl.Params{"id": p.ID, "note": p.Note, "what": p.What, "who": p.Who})
 }
 
 // activityFeedQuery is the text of the query activity_feed.
@@ -683,7 +821,13 @@ type ActivityFeedRow struct {
 // ActivityFeed runs the query activity_feed, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func ActivityFeed(ctx context.Context, db owl.Querier, p ActivityFeedParams) ([]ActivityFeedRow, error) {
-	return owl.Many[ActivityFeedRow](ctx, db, activityFeedQuery, owl.Params{"limit": p.Limit}, owl.Reads())
+	return ActivityFeedAs[ActivityFeedRow](ctx, db, p)
+}
+
+// ActivityFeedAs is ActivityFeed with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func ActivityFeedAs[T any](ctx context.Context, db owl.Querier, p ActivityFeedParams) ([]T, error) {
+	return owl.Many[T](ctx, db, activityFeedQuery, owl.Params{"limit": p.Limit}, owl.Reads())
 }
 
 // searchAllQuery is the text of the query search_all.
@@ -703,7 +847,13 @@ type SearchAllParams struct {
 // SearchAll runs the query search_all, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func SearchAll(ctx context.Context, db owl.Querier, p SearchAllParams) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, searchAllQuery, owl.Params{"k": p.K, "q": p.Q}, owl.Reads())
+	return SearchAllAs[json.RawMessage](ctx, db, p)
+}
+
+// SearchAllAs is SearchAll with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func SearchAllAs[T any](ctx context.Context, db owl.Querier, p SearchAllParams) ([]T, error) {
+	return owl.Many[T](ctx, db, searchAllQuery, owl.Params{"k": p.K, "q": p.Q}, owl.Reads())
 }
 
 // searchInNotebookQuery is the text of the query search_in_notebook.
@@ -724,7 +874,13 @@ type SearchInNotebookParams struct {
 // SearchInNotebook runs the query search_in_notebook, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func SearchInNotebook(ctx context.Context, db owl.Querier, p SearchInNotebookParams) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, searchInNotebookQuery, owl.Params{"k": p.K, "notebook": p.Notebook, "q": p.Q}, owl.Reads())
+	return SearchInNotebookAs[json.RawMessage](ctx, db, p)
+}
+
+// SearchInNotebookAs is SearchInNotebook with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func SearchInNotebookAs[T any](ctx context.Context, db owl.Querier, p SearchInNotebookParams) ([]T, error) {
+	return owl.Many[T](ctx, db, searchInNotebookQuery, owl.Params{"k": p.K, "notebook": p.Notebook, "q": p.Q}, owl.Reads())
 }
 
 // searchWordsQuery is the text of the query search_words.
@@ -752,7 +908,13 @@ type SearchWordsRow struct {
 // SearchWords runs the query search_words, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func SearchWords(ctx context.Context, db owl.Querier, p SearchWordsParams) ([]SearchWordsRow, error) {
-	return owl.Many[SearchWordsRow](ctx, db, searchWordsQuery, owl.Params{"k": p.K, "pattern": p.Pattern}, owl.Reads())
+	return SearchWordsAs[SearchWordsRow](ctx, db, p)
+}
+
+// SearchWordsAs is SearchWords with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func SearchWordsAs[T any](ctx context.Context, db owl.Querier, p SearchWordsParams) ([]T, error) {
+	return owl.Many[T](ctx, db, searchWordsQuery, owl.Params{"k": p.K, "pattern": p.Pattern}, owl.Reads())
 }
 
 // tagsQuery is the text of the query tags.
@@ -763,7 +925,13 @@ const tagsQuery = `notes.tags.group_by { tag: . }.select { tag, n: count() }.sor
 // Tags runs the query tags, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func Tags(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, tagsQuery, nil, owl.Reads())
+	return TagsAs[json.RawMessage](ctx, db)
+}
+
+// TagsAs is Tags with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func TagsAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, tagsQuery, nil, owl.Reads())
 }
 
 // statsNotebooksQuery is the text of the query stats_notebooks.
@@ -776,7 +944,13 @@ const statsNotebooksQuery = `notes.group_by { notebook: .notebook.name }.select 
 // StatsNotebooks runs the query stats_notebooks, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsNotebooks(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsNotebooksQuery, nil, owl.Reads())
+	return StatsNotebooksAs[json.RawMessage](ctx, db)
+}
+
+// StatsNotebooksAs is StatsNotebooks with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsNotebooksAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsNotebooksQuery, nil, owl.Reads())
 }
 
 // statsMonthsQuery is the text of the query stats_months.
@@ -790,7 +964,13 @@ const statsMonthsQuery = `notes.group_by { month: format_date(.created, "%Y-%m")
 // StatsMonths runs the query stats_months, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsMonths(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsMonthsQuery, nil, owl.Reads())
+	return StatsMonthsAs[json.RawMessage](ctx, db)
+}
+
+// StatsMonthsAs is StatsMonths with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsMonthsAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsMonthsQuery, nil, owl.Reads())
 }
 
 // statsAuthorsQuery is the text of the query stats_authors.
@@ -812,7 +992,13 @@ type StatsAuthorsRow struct {
 // StatsAuthors runs the query stats_authors, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsAuthors(ctx context.Context, db owl.Querier) ([]StatsAuthorsRow, error) {
-	return owl.Many[StatsAuthorsRow](ctx, db, statsAuthorsQuery, nil, owl.Reads())
+	return StatsAuthorsAs[StatsAuthorsRow](ctx, db)
+}
+
+// StatsAuthorsAs is StatsAuthors with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsAuthorsAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsAuthorsQuery, nil, owl.Reads())
 }
 
 // statsLongestQuery is the text of the query stats_longest.
@@ -834,7 +1020,13 @@ type StatsLongestRow struct {
 // StatsLongest runs the query stats_longest, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsLongest(ctx context.Context, db owl.Querier) ([]StatsLongestRow, error) {
-	return owl.Many[StatsLongestRow](ctx, db, statsLongestQuery, nil, owl.Reads())
+	return StatsLongestAs[StatsLongestRow](ctx, db)
+}
+
+// StatsLongestAs is StatsLongest with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsLongestAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsLongestQuery, nil, owl.Reads())
 }
 
 // statsSharedTagsQuery is the text of the query stats_shared_tags.
@@ -851,7 +1043,13 @@ const statsSharedTagsQuery = `notes {
 // StatsSharedTags runs the query stats_shared_tags, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsSharedTags(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsSharedTagsQuery, nil, owl.Reads())
+	return StatsSharedTagsAs[json.RawMessage](ctx, db)
+}
+
+// StatsSharedTagsAs is StatsSharedTags with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsSharedTagsAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsSharedTagsQuery, nil, owl.Reads())
 }
 
 // statsThemesQuery is the text of the query stats_themes.
@@ -874,7 +1072,13 @@ type StatsThemesRow struct {
 // StatsThemes runs the query stats_themes, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsThemes(ctx context.Context, db owl.Querier) ([]StatsThemesRow, error) {
-	return owl.Many[StatsThemesRow](ctx, db, statsThemesQuery, nil, owl.Reads())
+	return StatsThemesAs[StatsThemesRow](ctx, db)
+}
+
+// StatsThemesAs is StatsThemes with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsThemesAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsThemesQuery, nil, owl.Reads())
 }
 
 // statsTodosQuery is the text of the query stats_todos.
@@ -889,7 +1093,13 @@ const statsTodosQuery = `notes {
 // StatsTodos runs the query stats_todos, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsTodos(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsTodosQuery, nil, owl.Reads())
+	return StatsTodosAs[json.RawMessage](ctx, db)
+}
+
+// StatsTodosAs is StatsTodos with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsTodosAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsTodosQuery, nil, owl.Reads())
 }
 
 // statsProgressQuery is the text of the query stats_progress.
@@ -898,7 +1108,13 @@ const statsProgressQuery = `notes.checklist.group_by { done: .done }.select { do
 // StatsProgress runs the query stats_progress, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsProgress(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsProgressQuery, nil, owl.Reads())
+	return StatsProgressAs[json.RawMessage](ctx, db)
+}
+
+// StatsProgressAs is StatsProgress with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsProgressAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsProgressQuery, nil, owl.Reads())
 }
 
 // statsAttentionQuery is the text of the query stats_attention.
@@ -912,7 +1128,13 @@ const statsAttentionQuery = `notes.where { .pinned }.union(notes.where { stale(.
 // StatsAttention runs the query stats_attention, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsAttention(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsAttentionQuery, nil, owl.Reads())
+	return StatsAttentionAs[json.RawMessage](ctx, db)
+}
+
+// StatsAttentionAs is StatsAttention with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsAttentionAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsAttentionQuery, nil, owl.Reads())
 }
 
 // statsSizesQuery is the text of the query stats_sizes.
@@ -925,7 +1147,13 @@ const statsSizesQuery = `notes.group_by { size: case { .words > 28 -> "long", .w
 // StatsSizes runs the query stats_sizes, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsSizes(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsSizesQuery, nil, owl.Reads())
+	return StatsSizesAs[json.RawMessage](ctx, db)
+}
+
+// StatsSizesAs is StatsSizes with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsSizesAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsSizesQuery, nil, owl.Reads())
 }
 
 // statsOwnersQuery is the text of the query stats_owners.
@@ -939,7 +1167,13 @@ const statsOwnersQuery = `users {
 // StatsOwners runs the query stats_owners, which reads. Its rows are given as the server wrote them.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func StatsOwners(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return owl.Many[json.RawMessage](ctx, db, statsOwnersQuery, nil, owl.Reads())
+	return StatsOwnersAs[json.RawMessage](ctx, db)
+}
+
+// StatsOwnersAs is StatsOwners with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func StatsOwnersAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
+	return owl.Many[T](ctx, db, statsOwnersQuery, nil, owl.Reads())
 }
 
 // seededQuery is the text of the query seeded.
@@ -953,7 +1187,13 @@ type SeededRow struct {
 // Seeded runs the query seeded, which reads and gives one row, or owl.ErrNoRow.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
 func Seeded(ctx context.Context, db owl.Querier) (SeededRow, error) {
-	return owl.One[SeededRow](ctx, db, seededQuery, nil, owl.Reads())
+	return SeededAs[SeededRow](ctx, db)
+}
+
+// SeededAs is Seeded with each row decoded as T: json.RawMessage for the row as
+// the server wrote it, to pass on unchanged, or a type of your own.
+func SeededAs[T any](ctx context.Context, db owl.Querier) (T, error) {
+	return owl.One[T](ctx, db, seededQuery, nil, owl.Reads())
 }
 
 // made is what each query took and gave when this file was written.

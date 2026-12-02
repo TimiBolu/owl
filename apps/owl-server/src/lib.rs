@@ -1148,7 +1148,16 @@ async fn script(
     .await
 }
 
-async fn begin(State(server): State<Server>) -> Response {
+/// The body of a request whose handler has no use for one.
+///
+/// It is read all the same. A client may send the body in a packet of its
+/// own, after the headers; a handler that answers without taking it leaves
+/// it unread, and the connection is then closed under a client that has
+/// already put it by to use again. Its next request on that connection
+/// fails, and it cannot tell whether that request was carried out.
+type Unused = axum::body::Bytes;
+
+async fn begin(State(server): State<Server>, _body: Unused) -> Response {
     blocking(move || {
         let id = server.store.get().begin_transaction()?;
         server
@@ -1165,7 +1174,12 @@ async fn begin(State(server): State<Server>) -> Response {
 /// commits. Sent again, it is answered `committed` if that commit was
 /// made, and `no_such_transaction` if it was not: then nothing of the
 /// transaction was applied, and it is to be run again from the start.
-async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: header::HeaderMap) -> Response {
+async fn commit(
+    State(server): State<Server>,
+    Path(id): Path<u64>,
+    headers: header::HeaderMap,
+    _body: Unused,
+) -> Response {
     blocking_keyed(move || {
         let alone = true;
         let answered: Kept = (|| {
@@ -1208,7 +1222,7 @@ async fn commit(State(server): State<Server>, Path(id): Path<u64>, headers: head
     .await
 }
 
-async fn rollback(State(server): State<Server>, Path(id): Path<u64>) -> Response {
+async fn rollback(State(server): State<Server>, Path(id): Path<u64>, _body: Unused) -> Response {
     blocking(move || {
         if !server.forget(id) {
             return Err(OQLError::TransactionError {
@@ -1222,7 +1236,7 @@ async fn rollback(State(server): State<Server>, Path(id): Path<u64>) -> Response
     .await
 }
 
-async fn backup(State(server): State<Server>) -> Response {
+async fn backup(State(server): State<Server>, _body: Unused) -> Response {
     blocking(move || {
         let Some(directory) = &server.options.backup_directory else {
             return Err(Failure::new(

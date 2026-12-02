@@ -9,6 +9,7 @@ use crate::embedding::embed;
 use crate::error::ApiError;
 use crate::extract::Params;
 use crate::input::{present, trimmed, whole};
+use crate::notesdb::{self, SearchAllParams, SearchInNotebookParams, SearchWordsParams};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -30,15 +31,19 @@ async fn search(State(state): State<AppState>, Params(params): Params<SearchPara
         return Err(ApiError::invalid("say what to search for"));
     }
     let k = whole(params.k.as_deref(), 5, 1, 50);
-    let notes = state.notes();
+    let db = state.notes().owl();
     let meaning: Vec<Row> = match (embed(&q), present(params.notebook)) {
         // Words that carry nothing make no vector to search with.
         (None, _) => Vec::new(),
-        (Some(vector), None) => notes.run("search_all", json!({ "q": vector, "k": k })).await?,
+        (Some(vector), None) => {
+            notesdb::search_all_as(db, &SearchAllParams { q: json!(vector), k: json!(k) }).await?
+        }
         (Some(vector), Some(notebook)) => {
-            notes.run("search_in_notebook", json!({ "q": vector, "k": k, "notebook": notebook })).await?
+            let params = SearchInNotebookParams { q: json!(vector), k: json!(k), notebook };
+            notesdb::search_in_notebook_as(db, &params).await?
         }
     };
-    let words: Vec<Row> = notes.run("search_words", json!({ "pattern": format!("%{q}%"), "k": k })).await?;
+    let words: Vec<Row> =
+        notesdb::search_words_as(db, &SearchWordsParams { pattern: json!(format!("%{q}%")), k }).await?;
     Ok(Json(json!({ "query": q, "meaning": meaning, "words": words })))
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/embedding"
+	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/notesdb"
 	owl "github.com/TimiBolu/owl/drivers/go"
 	"github.com/gin-gonic/gin"
 )
@@ -47,7 +49,8 @@ func (api *API) backup(c *gin.Context) error {
 }
 
 // queries gives the app's own queries by name, so the page can show what
-// it asked.
+// it asked. This is the one use of queries.oql as a file: the functions in
+// notesdb hold the text they run, and keep it to themselves.
 func (api *API) queries(c *gin.Context) error {
 	type namedQuery struct {
 		Name  string `json:"name"`
@@ -83,21 +86,13 @@ var seedCollections = []string{"users", "notebooks", "notes", "links"}
 // is left alone.
 func (api *API) seed(c *gin.Context) error {
 	ctx := c.Request.Context()
-	rows, err := api.store.Run(ctx, "seeded", nil)
-	if err != nil {
+	counted, err := notesdb.Seeded(ctx, api.store.DB)
+	if err != nil && !errors.Is(err, owl.ErrNoRow) {
 		return err
 	}
-	if len(rows) > 0 {
-		counted, err := readRow[struct {
-			Count int64 `json:"count"`
-		}](rows[0])
-		if err != nil {
-			return err
-		}
-		if counted.Count > 0 {
-			c.PureJSON(http.StatusOK, gin.H{"seeded": false})
-			return nil
-		}
+	if counted.Count > 0 {
+		c.PureJSON(http.StatusOK, gin.H{"seeded": false})
+		return nil
 	}
 
 	source, err := os.ReadFile(filepath.Join(api.config.App, "seed.json"))

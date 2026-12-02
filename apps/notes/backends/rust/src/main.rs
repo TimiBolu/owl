@@ -2,8 +2,9 @@
 //!
 //! It keeps nothing itself: every request becomes one or more of the named
 //! queries in `apps/notes/queries.oql`, sent to an Owl server through the
-//! Owl driver with their values as parameters. The routes are the same in
-//! all four backends; `apps/notes/README.md` lists them.
+//! Owl driver with their values as parameters. Each query is a function
+//! in `notesdb.rs`, written by owlgen from that file. The routes are the
+//! same in all four backends; `apps/notes/README.md` lists them.
 //!
 //! It talks to Owl over the network on purpose, as the other three do,
 //! though a Rust program could link Owl in.

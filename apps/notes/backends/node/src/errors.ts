@@ -1,4 +1,4 @@
-import { OwlError, OwlUnreachableError } from "owl-client";
+import { OwlError, OwlNoRowError, OwlUnreachableError } from "owl-client";
 
 /** A refusal in the shape every notes backend answers with: `{"error": {code, message, problem?}}`. */
 export class ApiError extends Error {
@@ -24,6 +24,19 @@ export class ApiError extends Error {
 export const invalid = (message: string): ApiError => new ApiError(400, "invalid_request", message);
 
 export const missing = (what: string, id: string): ApiError => new ApiError(404, "not_found", `no ${what} has the id ${id}`);
+
+/**
+ * The row of a query that gives one row, asked for by id. A query with no
+ * row throws an OwlNoRowError, and here that is the 404 for `what`.
+ */
+export async function found<R>(row: Promise<R>, what: string, id: string): Promise<R> {
+  try {
+    return await row;
+  } catch (error) {
+    if (error instanceof OwlNoRowError) throw missing(what, id);
+    throw error;
+  }
+}
 
 /** `what` is a path, or for an /api path the method and the path. */
 export const nothingAt = (what: string): ApiError => new ApiError(404, "not_found", `there is nothing at ${what}`);

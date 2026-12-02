@@ -7,7 +7,7 @@ import (
 
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/apierror"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/embedding"
-	owl "github.com/TimiBolu/owl/drivers/go"
+	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/notesdb"
 	"github.com/gin-gonic/gin"
 )
 
@@ -27,15 +27,15 @@ func (api *API) search(c *gin.Context) error {
 	if vector := embedding.Embed(q); vector != nil {
 		var err error
 		if notebook := queryText(c, "notebook"); notebook != "" {
-			meaning, err = api.store.Run(ctx, "search_in_notebook", owl.Params{"q": vector, "k": k, "notebook": notebook})
+			meaning, err = notesdb.SearchInNotebookAs[json.RawMessage](ctx, api.store.DB, notesdb.SearchInNotebookParams{Q: vector, K: k, Notebook: notebook})
 		} else {
-			meaning, err = api.store.Run(ctx, "search_all", owl.Params{"q": vector, "k": k})
+			meaning, err = notesdb.SearchAllAs[json.RawMessage](ctx, api.store.DB, notesdb.SearchAllParams{Q: vector, K: k})
 		}
 		if err != nil {
 			return err
 		}
 	}
-	words, err := api.store.Run(ctx, "search_words", owl.Params{"pattern": "%" + q + "%", "k": k})
+	words, err := notesdb.SearchWordsAs[json.RawMessage](ctx, api.store.DB, notesdb.SearchWordsParams{Pattern: "%" + q + "%", K: int64(k)})
 	if err != nil {
 		return err
 	}

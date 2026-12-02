@@ -244,6 +244,10 @@ is installed.
 - **One row or many.** A query that gives one row at most (it ends in
   `first()` or `count()`, inserts or upserts one row, or asks by `id`)
   returns the row, and `Error::NoRow` when there is none.
+- **The row's type can be yours.** Beside each function is one named
+  with `_as`, which takes the same parameters and decodes each row as the
+  type you name: `open_orders_as::<owl_client::Row>(&db, &p)` gives the
+  rows as the server wrote them, to pass on unchanged.
 - **A query that reads is sent as one.** The server says which queries
   write. The others are run with `QueryOptions::new().reads(true)`: they
   carry no idempotency key and are sent once. Unlike `read_only`, `reads`

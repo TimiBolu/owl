@@ -7,6 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 
+from .. import notesdb
 from ..config import BACKEND, LANGUAGE
 from ..database import Db
 from ..embedding import embed, embed_note
@@ -24,7 +25,8 @@ def health(db: Db) -> dict[str, Any]:
 
 @router.get("/queries")
 def queries(db: Db) -> dict[str, Any]:
-    """The app's own queries, so the page can show what it asked."""
+    """The app's own queries, so the page can show what it asked. This is
+    the one use of the text read from queries.oql: nothing is run from it."""
     return {"rows": [{"name": name, "query": db.queries[name]} for name in sorted(db.queries.names)]}
 
 
@@ -45,7 +47,7 @@ def backup(db: Db) -> dict[str, Any]:
 
 @router.post("/seed")
 def seed(db: Db, request: Request) -> dict[str, Any]:
-    if db.run("seeded")[0]["count"] > 0:
+    if notesdb.seeded(db.client)["count"] > 0:
         return {"seeded": False}
     documents = json.loads(request.app.state.settings.seed_file.read_text(encoding="utf-8"))
     for note in documents["notes"]:

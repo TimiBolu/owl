@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"strings"
@@ -10,7 +11,7 @@ import (
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/apierror"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/embedding"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/ids"
-	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/store"
+	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/notesdb"
 	owl "github.com/TimiBolu/owl/drivers/go"
 	"github.com/gin-gonic/gin"
 )
@@ -22,13 +23,43 @@ type noteText struct {
 	Tags  []string `json:"tags"`
 }
 
-type checklistItem struct {
-	Text string `json:"text"`
-	Done bool   `json:"done"`
+// readRow picks out of a row the fields a handler needs to look at. The
+// row itself is passed on to the client untouched.
+func readRow[T any](row json.RawMessage) (T, error) {
+	var fields T
+	err := json.Unmarshal(row, &fields)
+	return fields, err
 }
 
-func readRow[T any](row json.RawMessage) (T, error) {
-	return store.Read[T](row)
+// noSuchNote turns "the query gave no row" into the 404 for a note that is
+// not there. Any other error, and none, is passed through.
+func noSuchNote(err error, id string) error {
+	if errors.Is(err, owl.ErrNoRow) {
+		return apierror.NoSuch("note", id)
+	}
+	return err
+}
+
+// written is for a change whose row is not looked at: whether it gave one
+// does not matter, only whether Owl refused it.
+func written(err error) error {
+	if errors.Is(err, owl.ErrNoRow) {
+		return nil
+	}
+	return err
+}
+
+// vector is a note's vector as the queries take it. No vector stays nil,
+// which reaches Owl as null.
+func vector(of []float64) []float32 {
+	if of == nil {
+		return nil
+	}
+	out := make([]float32, len(of))
+	for index, value := range of {
+		out[index] = float32(value)
+	}
+	return out
 }
 
 func countWords(text string) int {
@@ -38,37 +69,35 @@ func countWords(text string) int {
 // record writes what was done into the activity feed, inside the same
 // transaction as the change, so the two are kept or dropped together.
 // note is the note's id, or nil for a note that is gone.
-func (api *API) record(ctx context.Context, tx *owl.Tx, who, what string, note any) error {
-	_, err := api.store.RunOn(ctx, tx, "activity_insert", owl.Params{
-		"id": ids.New("a"), "note": note, "who": who, "what": what,
+func record(ctx context.Context, tx *owl.Tx, who, what string, note *string) error {
+	_, err := notesdb.ActivityInsert(ctx, tx, notesdb.ActivityInsertParams{
+		ID: ids.New("a"), Note: note, Who: who, What: what,
 	})
-	return err
+	return written(err)
 }
 
 // noteRow gives a note with everything around it, in one query.
 func (api *API) noteRow(ctx context.Context, id string) (json.RawMessage, error) {
-	rows, err := api.store.Run(ctx, "note_get", owl.Params{"id": id})
+	row, err := notesdb.NoteGetAs[json.RawMessage](ctx, api.store.DB, notesdb.NoteGetParams{ID: id})
 	if err != nil {
-		return nil, err
+		return nil, noSuchNote(err, id)
 	}
-	if len(rows) == 0 {
-		return nil, apierror.NoSuch("note", id)
-	}
-	return rows[0], nil
+	return row, nil
 }
 
 // noteFilters are the filters of the note list. One that is absent is
 // null, which the queries read as "any".
-func noteFilters(c *gin.Context) owl.Params {
-	var pinned any
+func noteFilters(c *gin.Context) notesdb.NotesCountParams {
+	var pinned *bool
 	if value := queryText(c, "pinned"); value != "" {
-		pinned = value == "true"
+		is := value == "true"
+		pinned = &is
 	}
-	return owl.Params{
-		"notebook": queryOptional(c, "notebook"),
-		"tag":      queryOptional(c, "tag"),
-		"author":   queryOptional(c, "author"),
-		"pinned":   pinned,
+	return notesdb.NotesCountParams{
+		Notebook: queryOptional(c, "notebook"),
+		Tag:      queryOptional(c, "tag"),
+		Author:   queryOptional(c, "author"),
+		Pinned:   pinned,
 	}
 }
 
@@ -77,22 +106,18 @@ func (api *API) listNotes(c *gin.Context) error {
 	offset := queryWhole(c, "offset", 0, 0, 100000)
 	limit := queryWhole(c, "limit", 20, 1, 100)
 
-	page := noteFilters(c)
-	page["offset"], page["limit"] = offset, limit
-	rows, err := api.store.Run(ctx, "notes_list", page)
+	filters := noteFilters(c)
+	rows, err := notesdb.NotesListAs[json.RawMessage](ctx, api.store.DB, notesdb.NotesListParams{
+		Notebook: filters.Notebook, Tag: filters.Tag, Author: filters.Author, Pinned: filters.Pinned,
+		Offset: int64(offset), Limit: int64(limit),
+	})
 	if err != nil {
 		return err
 	}
-	counted, err := api.store.Run(ctx, "notes_count", noteFilters(c))
-	if err != nil {
-		return err
-	}
-	if len(counted) == 0 {
+	total, err := notesdb.NotesCount(ctx, api.store.DB, filters)
+	if errors.Is(err, owl.ErrNoRow) {
 		return apierror.Internal()
 	}
-	total, err := readRow[struct {
-		Count int64 `json:"count"`
-	}](counted[0])
 	if err != nil {
 		return err
 	}
@@ -112,22 +137,28 @@ func (api *API) createNote(c *gin.Context) error {
 	}
 	title, body := string(request.Title), string(request.Body)
 	tags := texts(request.Tags)
-	checklist := []checklistItem{}
+	// An empty checklist is sent as an empty list, not as null.
+	note := notesdb.NoteInsertParams{Checklist: []struct {
+		Text string `json:"text"`
+		Done bool   `json:"done"`
+	}{}}
 	for _, text := range texts(request.Checklist) {
-		checklist = append(checklist, checklistItem{Text: text})
+		note.Checklist = append(note.Checklist, struct {
+			Text string `json:"text"`
+			Done bool   `json:"done"`
+		}{Text: text})
 	}
 
 	ctx, user, id := c.Request.Context(), currentUser(c), ids.New("n")
+	note.ID, note.Title, note.Body, note.Notebook, note.Author = id, title, body, string(request.Notebook), user
+	note.Tags, note.Words = tags, int64(countWords(body))
+	note.Embedding = vector(embedding.OfNote(title, body, tags))
 	err := api.store.DB.Transaction(ctx, func(tx *owl.Tx) error {
-		_, err := api.store.RunOn(ctx, tx, "note_insert", owl.Params{
-			"id": id, "title": title, "body": body, "notebook": request.Notebook, "author": user,
-			"tags": tags, "words": countWords(body), "checklist": checklist,
-			"embedding": embedding.OfNote(title, body, tags),
-		})
-		if err != nil {
+		_, err := notesdb.NoteInsert(ctx, tx, note)
+		if err := written(err); err != nil {
 			return err
 		}
-		return api.record(ctx, tx, user, "created", id)
+		return record(ctx, tx, user, "created", &id)
 	})
 	if err != nil {
 		return err
@@ -156,20 +187,12 @@ func (api *API) getNote(c *gin.Context) error {
 	// A note with no words to speak of has no vector, and nothing is like
 	// it. Owl refuses a search for the nearest to nothing, so none is made.
 	if note.HasVector {
-		rows, err := api.store.Run(ctx, "note_similar", owl.Params{"id": id, "k": 4})
-		if err != nil {
+		found, err := notesdb.NoteSimilar(ctx, api.store.DB, notesdb.NoteSimilarParams{ID: id, K: 4})
+		if err != nil && !errors.Is(err, owl.ErrNoRow) {
 			return err
 		}
-		if len(rows) > 0 {
-			found, err := readRow[struct {
-				Similar json.RawMessage `json:"similar"`
-			}](rows[0])
-			if err != nil {
-				return err
-			}
-			if found.Similar != nil {
-				similar = found.Similar
-			}
+		if found.Similar != nil {
+			similar = found.Similar
 		}
 	}
 	c.PureJSON(http.StatusOK, struct {
@@ -185,14 +208,14 @@ func (api *API) updateNote(c *gin.Context) error {
 		return err
 	}
 	// No notebook given leaves the note where it is.
-	var notebook any
+	var notebook *string
 	if request.Notebook != nil && *request.Notebook != "" {
-		notebook = *request.Notebook
+		notebook = request.Notebook
 	}
 
 	ctx, user, id := c.Request.Context(), currentUser(c), c.Param("id")
 	err := api.store.DB.Transaction(ctx, func(tx *owl.Tx) error {
-		now, err := api.textOf(ctx, tx, id)
+		now, err := textOf(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -203,14 +226,15 @@ func (api *API) updateNote(c *gin.Context) error {
 		if request.Body != nil {
 			body = string(*request.Body)
 		}
-		_, err = api.store.RunOn(ctx, tx, "note_update", owl.Params{
-			"id": id, "title": title, "body": body, "notebook": notebook,
-			"words": countWords(body), "embedding": embedding.OfNote(title, body, now.Tags),
+		words := int64(countWords(body))
+		_, err = notesdb.NoteUpdate(ctx, tx, notesdb.NoteUpdateParams{
+			ID: id, Title: &title, Body: &body, Notebook: notebook,
+			Words: &words, Embedding: vector(embedding.OfNote(title, body, now.Tags)),
 		})
-		if err != nil {
+		if err := written(err); err != nil {
 			return err
 		}
-		return api.record(ctx, tx, user, "edited", id)
+		return record(ctx, tx, user, "edited", &id)
 	})
 	if err != nil {
 		return err
@@ -225,33 +249,20 @@ func (api *API) updateNote(c *gin.Context) error {
 
 // textOf reads, inside the transaction, the text a note's vector is made
 // from.
-func (api *API) textOf(ctx context.Context, tx *owl.Tx, id string) (noteText, error) {
-	rows, err := api.store.RunOn(ctx, tx, "note_text", owl.Params{"id": id})
-	if err != nil {
-		return noteText{}, err
-	}
-	if len(rows) == 0 {
-		return noteText{}, apierror.NoSuch("note", id)
-	}
-	return readRow[noteText](rows[0])
+func textOf(ctx context.Context, tx *owl.Tx, id string) (notesdb.NoteTextRow, error) {
+	text, err := notesdb.NoteText(ctx, tx, notesdb.NoteTextParams{ID: id})
+	return text, noSuchNote(err, id)
 }
 
 func (api *API) deleteNote(c *gin.Context) error {
 	ctx, user, id := c.Request.Context(), currentUser(c), c.Param("id")
 	err := api.store.DB.Transaction(ctx, func(tx *owl.Tx) error {
-		rows, err := api.store.RunOn(ctx, tx, "note_delete", owl.Params{"id": id})
+		gone, err := notesdb.NoteDelete(ctx, tx, notesdb.NoteDeleteParams{ID: id})
 		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return apierror.NoSuch("note", id)
-		}
-		gone, err := readRow[noteText](rows[0])
-		if err != nil {
-			return err
+			return noSuchNote(err, id)
 		}
 		// The note is gone, so the feed keeps its title and no reference.
-		return api.record(ctx, tx, user, "deleted "+gone.Title, nil)
+		return record(ctx, tx, user, "deleted "+gone.Title, nil)
 	})
 	if err != nil {
 		return err
@@ -273,7 +284,7 @@ func (api *API) change(c *gin.Context, work func(ctx context.Context, tx *owl.Tx
 			return err
 		}
 		changed = row
-		return api.record(ctx, tx, user, what, id)
+		return record(ctx, tx, user, what, &id)
 	})
 	if err != nil {
 		return err
@@ -282,24 +293,11 @@ func (api *API) change(c *gin.Context, work func(ctx context.Context, tx *owl.Tx
 	return nil
 }
 
-// first gives the one row a change to a note by id gave, or the 404 for a
-// note that is not there.
-func first(rows []json.RawMessage, id string) (json.RawMessage, error) {
-	if len(rows) == 0 {
-		return nil, apierror.NoSuch("note", id)
-	}
-	return rows[0], nil
-}
-
 func (api *API) pinNote(c *gin.Context) error {
 	return api.change(c, func(ctx context.Context, tx *owl.Tx, id string) (json.RawMessage, string, error) {
-		rows, err := api.store.RunOn(ctx, tx, "note_pin", owl.Params{"id": id})
+		row, err := notesdb.NotePinAs[json.RawMessage](ctx, tx, notesdb.NotePinParams{ID: id})
 		if err != nil {
-			return nil, "", err
-		}
-		row, err := first(rows, id)
-		if err != nil {
-			return nil, "", err
+			return nil, "", noSuchNote(err, id)
 		}
 		note, err := readRow[struct {
 			Pinned bool `json:"pinned"`
@@ -322,29 +320,29 @@ func (api *API) tagNote(c *gin.Context) error {
 	if (request.Add != "") == (request.Remove != "") {
 		return apierror.Invalid("give a tag to add or a tag to remove")
 	}
-	query, tag, what := "tag_add", string(request.Add), "tagged "+string(request.Add)
-	if request.Add == "" {
-		query, tag, what = "tag_remove", string(request.Remove), "untagged "+string(request.Remove)
-	}
 	return api.change(c, func(ctx context.Context, tx *owl.Tx, id string) (json.RawMessage, string, error) {
-		rows, err := api.store.RunOn(ctx, tx, query, owl.Params{"id": id, "tag": tag})
-		if err != nil {
-			return nil, "", err
+		var row json.RawMessage
+		var err error
+		what := "tagged " + string(request.Add)
+		if request.Add != "" {
+			row, err = notesdb.TagAddAs[json.RawMessage](ctx, tx, notesdb.TagAddParams{ID: id, Tag: string(request.Add)})
+		} else {
+			what = "untagged " + string(request.Remove)
+			row, err = notesdb.TagRemoveAs[json.RawMessage](ctx, tx, notesdb.TagRemoveParams{ID: id, Tag: string(request.Remove)})
 		}
-		row, err := first(rows, id)
 		if err != nil {
-			return nil, "", err
+			return nil, "", noSuchNote(err, id)
 		}
 		// The tags are part of what a note is about, so its vector is
 		// made again from the note as it now is.
-		now, err := api.textOf(ctx, tx, id)
+		now, err := textOf(ctx, tx, id)
 		if err != nil {
 			return nil, "", err
 		}
-		_, err = api.store.RunOn(ctx, tx, "note_embedding", owl.Params{
-			"id": id, "embedding": embedding.OfNote(now.Title, now.Body, now.Tags),
+		_, err = notesdb.NoteEmbedding(ctx, tx, notesdb.NoteEmbeddingParams{
+			ID: id, Embedding: vector(embedding.OfNote(now.Title, now.Body, now.Tags)),
 		})
-		return row, what, err
+		return row, what, written(err)
 	})
 }
 
@@ -357,29 +355,28 @@ func (api *API) changeChecklist(c *gin.Context) error {
 		return apierror.Invalid("give an item to add or the place of one to toggle")
 	}
 	return api.change(c, func(ctx context.Context, tx *owl.Tx, id string) (json.RawMessage, string, error) {
-		var rows []json.RawMessage
+		var row json.RawMessage
 		var err error
 		what := "added an item"
 		if request.Add != "" {
-			rows, err = api.store.RunOn(ctx, tx, "checklist_add", owl.Params{"id": id, "text": request.Add})
+			row, err = notesdb.ChecklistAddAs[json.RawMessage](ctx, tx, notesdb.ChecklistAddParams{ID: id, Text: string(request.Add)})
 		} else {
 			what = "ticked an item"
 			place := int(math.Max(1, math.Min(10000, math.Trunc(*request.Toggle))))
-			rows, err = api.store.RunOn(ctx, tx, "checklist_toggle", owl.Params{"id": id, "place": place})
+			row, err = notesdb.ChecklistToggleAs[json.RawMessage](ctx, tx, notesdb.ChecklistToggleParams{ID: id, Place: place})
 		}
-		if err != nil {
-			return nil, "", err
-		}
-		row, err := first(rows, id)
-		return row, what, err
+		return row, what, noSuchNote(err, id)
 	})
 }
 
 // noteGraph walks the links out of a note to a depth.
 func (api *API) noteGraph(c *gin.Context) error {
-	id := c.Param("id")
-	if _, err := api.noteRow(c.Request.Context(), id); err != nil {
+	ctx, id := c.Request.Context(), c.Param("id")
+	if _, err := api.noteRow(ctx, id); err != nil {
 		return err
 	}
-	return api.sendNamed(c, "note_graph", owl.Params{"id": id, "depth": queryWhole(c, "depth", 3, 1, 10)})
+	rows, err := notesdb.NoteGraphAs[json.RawMessage](ctx, api.store.DB, notesdb.NoteGraphParams{
+		ID: id, Depth: queryWhole(c, "depth", 3, 1, 10),
+	})
+	return sendAll(c, rows, err)
 }

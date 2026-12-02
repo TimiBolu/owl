@@ -36,16 +36,28 @@ python3 apps/notes/conformance.py http://127.0.0.1:8712
 | `src/server.ts` | Reads the configuration and listens. |
 | `src/app.ts` | The Fastify app: the body parser, CORS, the built page, and Fastify's own refusals put in the app's error shape. |
 | `src/config.ts` | The environment. |
-| `src/store.ts` | The Owl client and the named queries of `queries.oql`, both from the driver. |
-| `src/notesdb.ts` | The queries of `queries.oql` as typed functions, written by the driver's `owlgen` and not edited by hand. Its `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `pnpm generate`. |
-| `src/errors.ts` | The error shape, and how an Owl failure or a Fastify one becomes it. |
+| `src/store.ts` | The Owl client, and how a change is noted in the activity feed. |
+| `src/notesdb.ts` | The queries of `queries.oql` as typed functions, written by the driver's `owlgen` and not edited by hand. Every route runs its queries through these. Its `verify` is called when the backend starts. To write it again, with `OWL_URL` and `OWL_TOKEN` set to an Owl server that holds the schema: `pnpm generate`. |
+| `src/errors.ts` | The error shape, and how an Owl failure or a Fastify one becomes it. `found` turns a query that gave no row into the 404. |
 | `src/schemas.ts` | The request bodies, in TypeBox. |
 | `src/embedding.ts`, `src/ids.ts`, `src/values.ts` | The embedding, the ids, and how text and numbers from a client are read. |
 | `src/routes/` | The routes by area: notebooks, notes, links, search, insights, the console, and the rest. |
 
-There is no query text here, no HTTP call to Owl and no retry loop. A route
-runs named queries through the driver, and a change that must commit with
-its activity row is handed to the driver's `transaction`.
+There is no query text written here, no HTTP call to Owl and no retry loop.
+A route calls the function `notesdb.ts` has for a query, such as
+`notesList(store.db, { ... })`, so a parameter left out or misspelt does not
+compile. A change that must commit with its activity row is handed to the
+driver's `transaction`, and the same functions take the transaction in
+place of the client.
+
+A query that gives one row at most gives the row, and throws the driver's
+`OwlNoRowError` when there is none. For a note, notebook or link asked for
+by id that is the 404, and `found` in `src/errors.ts` makes it so.
+
+`queries.oql` is read when the backend runs for one thing only:
+`GET /api/queries` shows the page each query's name and text, and the
+generated functions keep their text to themselves. No query is looked up
+by name to be run.
 
 A row from Owl is passed on as it came. There are no response schemas on
 purpose: Fastify would serialise through them, and a row's fields must stay
