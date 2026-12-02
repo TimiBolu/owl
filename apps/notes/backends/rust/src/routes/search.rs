@@ -5,7 +5,7 @@ use owl_client::Row;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::embedding::embed;
+use crate::embedding::{as_stored, embed};
 use crate::error::ApiError;
 use crate::extract::Params;
 use crate::input::{present, trimmed, whole};
@@ -36,10 +36,10 @@ async fn search(State(state): State<AppState>, Params(params): Params<SearchPara
         // Words that carry nothing make no vector to search with.
         (None, _) => Vec::new(),
         (Some(vector), None) => {
-            notesdb::search_all_as(db, &SearchAllParams { q: json!(vector), k: json!(k) }).await?
+            notesdb::search_all_as(db, &SearchAllParams { q: as_stored(vector), k }).await?
         }
         (Some(vector), Some(notebook)) => {
-            let params = SearchInNotebookParams { q: json!(vector), k: json!(k), notebook };
+            let params = SearchInNotebookParams { q: as_stored(vector), k, notebook };
             notesdb::search_in_notebook_as(db, &params).await?
         }
     };

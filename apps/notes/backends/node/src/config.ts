@@ -5,7 +5,7 @@ export interface Config {
   port: number;
   owlUrl: string;
   owlToken: string;
-  /** The apps/notes folder: queries.oql, seed.json and the built page are read from it. */
+  /** The apps/notes folder: seed.json and the built page are read from it. */
   notesApp: string;
   backend: string;
   language: string;

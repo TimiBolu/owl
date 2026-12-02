@@ -49,22 +49,19 @@ func (api *API) backup(c *gin.Context) error {
 }
 
 // queries gives the app's own queries by name, so the page can show what
-// it asked. This is the one use of queries.oql as a file: the functions in
-// notesdb hold the text they run, and keep it to themselves.
+// it asked. They are the ones notesdb was written from and runs, which it
+// gives in the order of queries.oql; the page is sent them by name. The
+// file itself is not read.
 func (api *API) queries(c *gin.Context) error {
 	type namedQuery struct {
 		Name  string `json:"name"`
 		Query string `json:"query"`
 	}
-	names := api.store.Queries.Names()
-	sort.Strings(names)
-	rows := make([]namedQuery, 0, len(names))
-	for _, name := range names {
-		query, err := api.store.Queries.Get(name)
-		if err != nil {
-			return err
-		}
-		rows = append(rows, namedQuery{name, query})
+	queries := notesdb.Queries()
+	sort.Slice(queries, func(i, j int) bool { return queries[i].Name < queries[j].Name })
+	rows := make([]namedQuery, 0, len(queries))
+	for _, query := range queries {
+		rows = append(rows, namedQuery{query.Name, query.Text})
 	}
 	c.PureJSON(http.StatusOK, gin.H{"rows": rows})
 	return nil

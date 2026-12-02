@@ -27,10 +27,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	owl, err := store.Open(settings)
-	if err != nil {
-		log.Fatal(err)
-	}
+	owl := store.Open(settings)
 	// Ask Owl whether the queries still fit its schema, and say so now if
 	// they do not: a field renamed in the schema is then read in this
 	// log, and not found by whoever makes the first request that needs it.

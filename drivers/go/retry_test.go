@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	owl "github.com/TimiBolu/owl/drivers/go"
 )
@@ -21,11 +23,13 @@ type sent struct {
 // wire is a transport that can lose things on the way. before runs ahead
 // of a request and, by returning an error, keeps it from the server. lose
 // says whether to drop the answer to a request the server has handled.
-// try counts the requests to the same path, from 1.
+// hold says whether to keep such an answer back until the client has
+// stopped waiting for it. try counts the requests to the same path, from 1.
 type wire struct {
 	next   http.RoundTripper
 	before func(request *http.Request, try int) error
 	lose   func(request *http.Request, try int) bool
+	hold   func(request *http.Request, try int) bool
 
 	mu   sync.Mutex
 	seen []sent
@@ -50,6 +54,13 @@ func (w *wire) RoundTrip(request *http.Request) (*http.Response, error) {
 		}
 	}
 	response, err := w.next.RoundTrip(request)
+	if err == nil && w.hold != nil && w.hold(request, try) {
+		// The server has answered. The answer is kept here until the
+		// request is called off, which the HTTP client's timeout does.
+		<-request.Context().Done()
+		response.Body.Close()
+		return nil, context.Cause(request.Context())
+	}
 	if err == nil && w.lose != nil && w.lose(request, try) {
 		response.Body.Close()
 		return nil, errLost
@@ -138,6 +149,83 @@ func TestAWriteWhoseAnswerIsLostIsMadeOnce(t *testing.T) {
 		t.Fatalf("keys: %v", tries)
 	}
 }
+
+// The answer to a write is slower than the HTTP client's timeout: the
+// server has made the write, and the client is told only that it waited
+// too long. The write is sent again under the same key and is made once.
+func TestAWriteThatTimedOutIsSentAgainAndMadeOnce(t *testing.T) {
+	db, ctx := shop(t)
+	const patience = time.Second
+
+	var timedOut atomic.Int32
+	w := &wire{next: http.DefaultTransport, hold: firstAnswerTo("/v1/query")}
+	// The round trip as the HTTP client's caller sees it end.
+	seen := roundTrip(func(request *http.Request) (*http.Response, error) {
+		response, err := w.RoundTrip(request)
+		if err != nil && errors.Is(request.Context().Err(), context.DeadlineExceeded) {
+			timedOut.Add(1)
+		}
+		return response, err
+	})
+	slow := owl.New(clientAddress(db), owl.WithToken(token), owl.WithHTTPClient(&http.Client{Transport: seen, Timeout: patience}))
+
+	began := time.Now()
+	rows, err := slow.Query(ctx, `orders.where { .id == "o1" }.update { stock: .stock + 1 }`, nil)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("update: %v %v", rows, err)
+	}
+	// The first try ended because the timeout fired, and for no other
+	// reason; the caller's own context was never done.
+	if waited := time.Since(began); waited < patience {
+		t.Fatalf("answered after %v, before the timeout of %v", waited, patience)
+	}
+	if timedOut.Load() == 0 || ctx.Err() != nil {
+		t.Fatalf("%d tries timed out; the caller's context: %v", timedOut.Load(), ctx.Err())
+	}
+	// Sent again, and every try under the one key. A second try that
+	// timed out as well on a loaded machine is another try, not a failure.
+	tries := w.to("/v1/query")
+	if len(tries) != int(timedOut.Load())+1 || len(tries) < 2 {
+		t.Fatalf("%d tries, %d of them timed out: %v", len(tries), timedOut.Load(), tries)
+	}
+	for _, try := range tries {
+		if try.key == "" || try.key != tries[0].key {
+			t.Fatalf("keys: %v", tries)
+		}
+	}
+	// Made once: the first answer is the one given, and the stock went
+	// up by one.
+	if rows[0]["stock"] != int64(11) {
+		t.Fatalf("the answer given: %v", rows)
+	}
+	rows, err = db.Query(ctx, `orders.where { .id == "o1" }.select { stock }`, nil)
+	if err != nil || rows[0]["stock"] != int64(11) {
+		t.Fatalf("stock: %v %v", rows, err)
+	}
+
+	// With retries off the caller is told of the timeout, and the write,
+	// which the server made, is not sent again.
+	w = &wire{next: http.DefaultTransport, hold: firstAnswerTo("/v1/query")}
+	once := owl.New(clientAddress(db), owl.WithToken(token), owl.WithWriteRetries(0),
+		owl.WithHTTPClient(&http.Client{Transport: w, Timeout: 200 * time.Millisecond}))
+	_, err = once.Query(ctx, `orders.where { .id == "o1" }.update { stock: .stock + 1 }`, nil)
+	var timeout interface{ Timeout() bool }
+	if !owl.IsUnreachable(err) || !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("got %v", err)
+	}
+	if tries := w.to("/v1/query"); len(tries) != 1 {
+		t.Fatalf("tries: %v", tries)
+	}
+	rows, err = db.Query(ctx, `orders.where { .id == "o1" }.select { stock }`, nil)
+	if err != nil || rows[0]["stock"] != int64(12) {
+		t.Fatalf("stock: %v %v", rows, err)
+	}
+}
+
+// roundTrip is a function as a transport.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
 
 func TestWithRetriesOffALostAnswerIsAnError(t *testing.T) {
 	db, ctx := shop(t)

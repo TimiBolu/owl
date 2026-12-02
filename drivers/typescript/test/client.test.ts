@@ -391,11 +391,12 @@ describe("writes sent again", { skip }, () => {
   });
 
   /** The proxy with nothing seen and losing nothing, and a client that goes through it. */
-  function through(options: { writeRetries?: number; transactionAttempts?: number } = {}): { lossy: Proxy; far: Client } {
+  function through(options: { writeRetries?: number; transactionAttempts?: number; timeoutMs?: number } = {}): { lossy: Proxy; far: Client } {
     assert.ok(proxy, "the proxy is not running");
     proxy.seen.length = 0;
     proxy.loseRequest = () => false;
     proxy.loseAnswer = () => false;
+    proxy.delayAnswer = () => 0;
     return { lossy: proxy, far: new Client(proxy.url, { token: TOKEN, ...options }) };
   }
 
@@ -449,6 +450,34 @@ describe("writes sent again", { skip }, () => {
     await far.query(`orders.count()`);
     await far.query(`orders.count()`);
     assert.equal(new Set(lossy.seen.map((request) => request.key)).size, 2);
+  });
+
+  test("a write whose answer comes after the timeout is sent again, and applied once", async () => {
+    const { lossy, far } = through({ timeoutMs: 1000 });
+    const before = Number(await stock());
+
+    // The server applies the first and answers; the answer is held past the
+    // client's patience, so what the client has is a timeout and no answer.
+    lossy.delayAnswer = (request) => (request.path === "/v1/query" && lossy.seen.length === 1 ? 3000 : 0);
+    const began = Date.now();
+    const rows = await far.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }.select { id, stock }`);
+    const took = Date.now() - began;
+    // The answer is the one the first try was given, kept by the server under the key.
+    assert.deepEqual(rows, [{ id: "o1", stock: before - 1 }]);
+    assert.equal(await stock(), before - 1);
+    assert.equal(lossy.seen.length, 2);
+    assert.notEqual(lossy.seen[0]?.key, undefined);
+    assert.equal(lossy.seen[1]?.key, lossy.seen[0]?.key);
+    assert.equal(lossy.seen[1]?.body, lossy.seen[0]?.body);
+    // It was the timeout that ended the first try, not the held answer arriving.
+    assert.ok(took >= 1000 && took < 3000, `took ${took} ms`);
+
+    // With no try left the timeout is the failure, and the write was still applied once.
+    const { lossy: slow, far: once } = through({ timeoutMs: 1000, writeRetries: 0 });
+    slow.delayAnswer = () => 3000;
+    await assert.rejects(once.query(`orders.where { .id == "o1" }.update { stock: .stock - 1 }`), OwlUnreachableError);
+    assert.equal(slow.seen.length, 1);
+    assert.equal(await stock(), before - 2);
   });
 
   test("with retries turned off the failure is thrown", async () => {

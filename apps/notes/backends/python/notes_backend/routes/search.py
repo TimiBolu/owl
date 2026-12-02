@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
@@ -20,7 +21,8 @@ def search(db: Db, asked: Annotated[Search, Query()]) -> dict[str, Any]:
     if not asked.q:
         raise invalid("say what to search for")
     vector = embed(asked.q)
-    meaning = []
+    # The search inside a notebook gives rows of the same fields.
+    meaning: Sequence[notesdb.SearchAllRow] = []
     # Words that carry nothing make no vector, and there is then nothing
     # to search by meaning for.
     if vector is not None:

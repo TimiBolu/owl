@@ -10,8 +10,8 @@ pub struct Config {
     /// `OWL_TOKEN`: its bearer token. The default is a made-up value for a
     /// server on your own machine.
     pub owl_token: String,
-    /// `NOTES_APP`: the `apps/notes` folder, which holds `queries.oql`,
-    /// `seed.json` and the built page. By default it is found from where
+    /// `NOTES_APP`: the `apps/notes` folder, which holds `seed.json` and
+    /// the built page. By default it is found from where
     /// this crate was built.
     pub app_dir: PathBuf,
 }
@@ -26,10 +26,6 @@ impl Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))),
         }
-    }
-
-    pub fn queries_file(&self) -> PathBuf {
-        self.app_dir.join("queries.oql")
     }
 
     pub fn seed_file(&self) -> PathBuf {

@@ -265,7 +265,10 @@ for (const order of await ordersOf(db, { who: "c1" })) {
 - **Types.** `String` is `string`, `Integer` and `Float` are `number`,
   `Boolean` is `boolean`, `DateTime` is a `string` (RFC 3339 text, as the
   driver gives it), a reference the `string` id it points at, `List(T)` an
-  array, a vector `number[]`, and an object type is written out in place.
+  array, a vector `number[]`, and an object type is written out in place,
+  with the objects and lists inside it: a select inside a select is
+  `{ id: string; tags: string[] }[]`, and an object that may not be there
+  is `{ id: string; name: string } | null`.
   An `Optional(T)` field is a property that may be absent or `null`: a
   parameter left out is sent as null, and in a row the server gives an
   optional field with no value as `null` when the query selects it, and
@@ -278,6 +281,40 @@ The file also has `verify(db)`. Call it when the program starts: it asks
 the server about every query again and throws an error that names the ones
 the schema no longer accepts, or that now take or give something else.
 Then the schema has moved on and the file is to be made again.
+
+The file has the queries themselves as well, as `queries`: the name and
+text of each in the order the queries file has them, with its signature as
+it was when the file was written. A program that shows or lists its
+queries reads them there, and needs no queries file when it runs:
+
+```ts
+import { queries } from "./shopdb.js";
+
+for (const { name, text } of queries) console.log(name, text);
+```
+
+`verify` goes through the same list.
+
+### Names
+
+`orders_of` becomes the function `ordersOf`, the interfaces
+`OrdersOfParams` and `OrdersOfRow`, and a constant `ordersOfQuery` that
+holds its text. `owlgen` renames nothing to make two queries fit. It
+stops, with status 1 and nothing written, before it asks the server
+anything, when:
+
+- a name is given to two queries in the file: `the name order_count is
+  given to two queries, at lines 1 and 4: rename one`;
+- two queries come to the same name in TypeScript, as `order_count` and
+  `orderCount` do, or `notes` and `notes_query`: `the queries order_count
+  and orderCount would both declare orderCount: rename one`;
+- a query comes to a name the file uses itself, which are `queries`,
+  `verify`, `many`, `one` and `signature`: `the query verify would declare
+  verify, a name the file written uses itself: rename it`.
+
+The one name that is changed is a word TypeScript keeps: the function for
+a query named `delete` is `deleteQuery`. If there is a query named
+`delete_query` too, the two clash and `owlgen` stops as above.
 
 `many<Row>(db, text, params)` and `one<Row>(db, text, params)` are what the
 functions are written with, and do the same for a statement you hold

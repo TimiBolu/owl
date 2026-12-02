@@ -204,22 +204,22 @@ type NotesListParams struct {
 
 // NotesListRow is a row the query notes_list gives.
 type NotesListRow struct {
-	ID           string          `json:"id"`
-	Title        string          `json:"title"`
-	Pinned       bool            `json:"pinned"`
-	Tags         []string        `json:"tags"`
-	Words        int64           `json:"words"`
-	Created      time.Time       `json:"created"`
-	Updated      time.Time       `json:"updated"`
-	Notebook     string          `json:"notebook"`
-	NotebookName string          `json:"notebook_name"`
-	Author       string          `json:"author"`
-	AuthorName   string          `json:"author_name"`
-	Preview      json.RawMessage `json:"preview"`
-	Stale        json.RawMessage `json:"stale"`
-	Done         int64           `json:"done"`
-	Todo         int64           `json:"todo"`
-	Links        int64           `json:"links"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Pinned       bool      `json:"pinned"`
+	Tags         []string  `json:"tags"`
+	Words        int64     `json:"words"`
+	Created      time.Time `json:"created"`
+	Updated      time.Time `json:"updated"`
+	Notebook     string    `json:"notebook"`
+	NotebookName string    `json:"notebook_name"`
+	Author       string    `json:"author"`
+	AuthorName   string    `json:"author_name"`
+	Preview      string    `json:"preview"`
+	Stale        bool      `json:"stale"`
+	Done         int64     `json:"done"`
+	Todo         int64     `json:"todo"`
+	Links        int64     `json:"links"`
 }
 
 // Filters that are each optional: a null parameter means "any". The
@@ -300,22 +300,38 @@ type NoteGetRow struct {
 		Text string `json:"text"`
 		Done bool   `json:"done"`
 	} `json:"checklist"`
-	Created      time.Time       `json:"created"`
-	Embedding    json.RawMessage `json:"embedding"`
-	Notebook     string          `json:"notebook"`
-	Pinned       bool            `json:"pinned"`
-	Tags         []string        `json:"tags"`
-	Title        string          `json:"title"`
-	Updated      time.Time       `json:"updated"`
-	Words        int64           `json:"words"`
-	NotebookName string          `json:"notebook_name"`
-	AuthorName   string          `json:"author_name"`
-	Stale        json.RawMessage `json:"stale"`
-	HasVector    bool            `json:"has_vector"`
-	Path         json.RawMessage `json:"path"`
-	Links        json.RawMessage `json:"links"`
-	Backlinks    json.RawMessage `json:"backlinks"`
-	History      json.RawMessage `json:"history"`
+	Created      time.Time `json:"created"`
+	Notebook     string    `json:"notebook"`
+	Pinned       bool      `json:"pinned"`
+	Tags         []string  `json:"tags"`
+	Title        string    `json:"title"`
+	Updated      time.Time `json:"updated"`
+	Words        int64     `json:"words"`
+	NotebookName string    `json:"notebook_name"`
+	AuthorName   string    `json:"author_name"`
+	Stale        bool      `json:"stale"`
+	HasVector    bool      `json:"has_vector"`
+	Path         []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"path"`
+	Links []struct {
+		ID    string `json:"id"`
+		Kind  string `json:"kind"`
+		Note  string `json:"note"`
+		Title string `json:"title"`
+	} `json:"links"`
+	Backlinks []struct {
+		ID    string `json:"id"`
+		Kind  string `json:"kind"`
+		Note  string `json:"note"`
+		Title string `json:"title"`
+	} `json:"backlinks"`
+	History []struct {
+		What string    `json:"what"`
+		At   time.Time `json:"at"`
+		Who  string    `json:"who"`
+	} `json:"history"`
 }
 
 // One row with everything around it, in one query: fields through
@@ -346,13 +362,18 @@ const noteSimilarQuery = `notes.where { .id == $id }.select {
 // NoteSimilarParams is what the query note_similar takes.
 type NoteSimilarParams struct {
 	ID string
-	K  any
+	K  int64
 }
 
 // NoteSimilarRow is a row the query note_similar gives.
 type NoteSimilarRow struct {
-	ID      string          `json:"id"`
-	Similar json.RawMessage `json:"similar"`
+	ID      string `json:"id"`
+	Similar []struct {
+		ID       string  `json:"id"`
+		Title    string  `json:"title"`
+		Notebook string  `json:"notebook"`
+		Score    float64 `json:"score"`
+	} `json:"similar"`
 }
 
 // Search with a row's own vector: the notes most like this one. The
@@ -375,17 +396,25 @@ const noteGraphQuery = `notes.where { .id == $id }.walk(.outgoing.target, $depth
 
 // NoteGraphParams is what the query note_graph takes.
 type NoteGraphParams struct {
-	Depth any
+	Depth int64
 	ID    string
+}
+
+// NoteGraphRow is a row the query note_graph gives.
+type NoteGraphRow struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Depth    int64  `json:"depth"`
+	Notebook string `json:"notebook"`
 }
 
 // A walk along links between notes, to a depth given as a parameter,
 // with how far each note is.
 //
-// NoteGraph runs the query note_graph, which reads. Its rows are given as the server wrote them.
+// NoteGraph runs the query note_graph, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func NoteGraph(ctx context.Context, db owl.Querier, p NoteGraphParams) ([]json.RawMessage, error) {
-	return NoteGraphAs[json.RawMessage](ctx, db, p)
+func NoteGraph(ctx context.Context, db owl.Querier, p NoteGraphParams) ([]NoteGraphRow, error) {
+	return NoteGraphAs[NoteGraphRow](ctx, db, p)
 }
 
 // NoteGraphAs is NoteGraph with each row decoded as T: json.RawMessage for the row as
@@ -654,7 +683,7 @@ const checklistAddQuery = `notes.where { .id == $id }.update { checklist: .check
 // ChecklistAddParams is what the query checklist_add takes.
 type ChecklistAddParams struct {
 	ID   string
-	Text any
+	Text string
 }
 
 // ChecklistAddRow is a row the query checklist_add gives.
@@ -689,7 +718,7 @@ const checklistToggleQuery = `notes.where { .id == $id }.update {
 // ChecklistToggleParams is what the query checklist_toggle takes.
 type ChecklistToggleParams struct {
 	ID    string
-	Place any
+	Place int64
 }
 
 // ChecklistToggleRow is a row the query checklist_toggle gives.
@@ -837,17 +866,27 @@ const searchAllQuery = `notes.nearest { field: .embedding, query: $q, metric: "c
 
 // SearchAllParams is what the query search_all takes.
 type SearchAllParams struct {
-	K any
-	Q any
+	K int64
+	Q []float32
+}
+
+// SearchAllRow is a row the query search_all gives.
+type SearchAllRow struct {
+	ID       string  `json:"id"`
+	Title    string  `json:"title"`
+	Notebook string  `json:"notebook"`
+	Author   string  `json:"author"`
+	Preview  string  `json:"preview"`
+	Score    float64 `json:"score"`
 }
 
 // The nearest by meaning, over the whole collection: answered from the
 // vector index.
 //
-// SearchAll runs the query search_all, which reads. Its rows are given as the server wrote them.
+// SearchAll runs the query search_all, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func SearchAll(ctx context.Context, db owl.Querier, p SearchAllParams) ([]json.RawMessage, error) {
-	return SearchAllAs[json.RawMessage](ctx, db, p)
+func SearchAll(ctx context.Context, db owl.Querier, p SearchAllParams) ([]SearchAllRow, error) {
+	return SearchAllAs[SearchAllRow](ctx, db, p)
 }
 
 // SearchAllAs is SearchAll with each row decoded as T: json.RawMessage for the row as
@@ -863,18 +902,28 @@ const searchInNotebookQuery = `notes.where { .notebook == $notebook || .notebook
 
 // SearchInNotebookParams is what the query search_in_notebook takes.
 type SearchInNotebookParams struct {
-	K        any
+	K        int64
 	Notebook string
-	Q        any
+	Q        []float32
+}
+
+// SearchInNotebookRow is a row the query search_in_notebook gives.
+type SearchInNotebookRow struct {
+	ID       string  `json:"id"`
+	Title    string  `json:"title"`
+	Notebook string  `json:"notebook"`
+	Author   string  `json:"author"`
+	Preview  string  `json:"preview"`
+	Score    float64 `json:"score"`
 }
 
 // The nearest by meaning among the notes of one notebook and everything
 // below it: a filter first, then the search ranks only what passed.
 //
-// SearchInNotebook runs the query search_in_notebook, which reads. Its rows are given as the server wrote them.
+// SearchInNotebook runs the query search_in_notebook, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func SearchInNotebook(ctx context.Context, db owl.Querier, p SearchInNotebookParams) ([]json.RawMessage, error) {
-	return SearchInNotebookAs[json.RawMessage](ctx, db, p)
+func SearchInNotebook(ctx context.Context, db owl.Querier, p SearchInNotebookParams) ([]SearchInNotebookRow, error) {
+	return SearchInNotebookAs[SearchInNotebookRow](ctx, db, p)
 }
 
 // SearchInNotebookAs is SearchInNotebook with each row decoded as T: json.RawMessage for the row as
@@ -896,11 +945,11 @@ type SearchWordsParams struct {
 
 // SearchWordsRow is a row the query search_words gives.
 type SearchWordsRow struct {
-	ID       string          `json:"id"`
-	Title    string          `json:"title"`
-	Notebook string          `json:"notebook"`
-	Author   string          `json:"author"`
-	Preview  json.RawMessage `json:"preview"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Notebook string `json:"notebook"`
+	Author   string `json:"author"`
+	Preview  string `json:"preview"`
 }
 
 // The same question by the words themselves, whatever their case.
@@ -920,12 +969,18 @@ func SearchWordsAs[T any](ctx context.Context, db owl.Querier, p SearchWordsPara
 // tagsQuery is the text of the query tags.
 const tagsQuery = `notes.tags.group_by { tag: . }.select { tag, n: count() }.sort { .n desc, .tag }`
 
+// TagsRow is a row the query tags gives.
+type TagsRow struct {
+	Tag string `json:"tag"`
+	N   int64  `json:"n"`
+}
+
 // A step into a list of text makes a row of each tag; `.` is the tag.
 //
-// Tags runs the query tags, which reads. Its rows are given as the server wrote them.
+// Tags runs the query tags, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func Tags(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return TagsAs[json.RawMessage](ctx, db)
+func Tags(ctx context.Context, db owl.Querier) ([]TagsRow, error) {
+	return TagsAs[TagsRow](ctx, db)
 }
 
 // TagsAs is Tags with each row decoded as T: json.RawMessage for the row as
@@ -939,12 +994,20 @@ const statsNotebooksQuery = `notes.group_by { notebook: .notebook.name }.select 
   notebook, notes: count(), words: sum(.words), median: median(.words)
 }.sort { .notes desc, .notebook }`
 
+// StatsNotebooksRow is a row the query stats_notebooks gives.
+type StatsNotebooksRow struct {
+	Notebook string          `json:"notebook"`
+	Notes    int64           `json:"notes"`
+	Words    int64           `json:"words"`
+	Median   json.RawMessage `json:"median"`
+}
+
 // Groups by a path through a reference, with a median beside the sums.
 //
-// StatsNotebooks runs the query stats_notebooks, which reads. Its rows are given as the server wrote them.
+// StatsNotebooks runs the query stats_notebooks, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsNotebooks(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsNotebooksAs[json.RawMessage](ctx, db)
+func StatsNotebooks(ctx context.Context, db owl.Querier) ([]StatsNotebooksRow, error) {
+	return StatsNotebooksAs[StatsNotebooksRow](ctx, db)
 }
 
 // StatsNotebooksAs is StatsNotebooks with each row decoded as T: json.RawMessage for the row as
@@ -958,13 +1021,20 @@ const statsMonthsQuery = `notes.group_by { month: format_date(.created, "%Y-%m")
   month, n, running: so_far().n.sum()
 }`
 
+// StatsMonthsRow is a row the query stats_months gives.
+type StatsMonthsRow struct {
+	Month   string          `json:"month"`
+	N       int64           `json:"n"`
+	Running json.RawMessage `json:"running"`
+}
+
 // Groups by a date cut to its month, then a running total: `so_far()` is
 // the rows up to this one.
 //
-// StatsMonths runs the query stats_months, which reads. Its rows are given as the server wrote them.
+// StatsMonths runs the query stats_months, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsMonths(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsMonthsAs[json.RawMessage](ctx, db)
+func StatsMonths(ctx context.Context, db owl.Querier) ([]StatsMonthsRow, error) {
+	return StatsMonthsAs[StatsMonthsRow](ctx, db)
 }
 
 // StatsMonthsAs is StatsMonths with each row decoded as T: json.RawMessage for the row as
@@ -980,11 +1050,11 @@ const statsAuthorsQuery = `users.select { name, notes: .written.count(), words: 
 
 // StatsAuthorsRow is a row the query stats_authors gives.
 type StatsAuthorsRow struct {
-	Name  json.RawMessage `json:"name"`
-	Notes json.RawMessage `json:"notes"`
-	Words json.RawMessage `json:"words"`
-	Tags  json.RawMessage `json:"tags"`
-	Rank  json.RawMessage `json:"rank"`
+	Name  string `json:"name"`
+	Notes int64  `json:"notes"`
+	Words int64  `json:"words"`
+	Tags  int64  `json:"tags"`
+	Rank  int64  `json:"rank"`
 }
 
 // A rank from a row's place after a sort.
@@ -1008,11 +1078,11 @@ const statsLongestQuery = `notes.sort { .notebook.id, .words desc, .id }.partiti
 
 // StatsLongestRow is a row the query stats_longest gives.
 type StatsLongestRow struct {
-	ID       string          `json:"id"`
-	Title    string          `json:"title"`
-	Notebook string          `json:"notebook"`
-	Words    int64           `json:"words"`
-	Place    json.RawMessage `json:"place"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Notebook string `json:"notebook"`
+	Words    int64  `json:"words"`
+	Place    int64  `json:"place"`
 }
 
 // The first of each partition: each notebook's longest note.
@@ -1037,13 +1107,20 @@ const statsSharedTagsQuery = `notes {
   select { tag, a: title, b: other.title }
 }.sort { .tag, .a, .b }`
 
+// StatsSharedTagsRow is a row the query stats_shared_tags gives.
+type StatsSharedTagsRow struct {
+	Tag string `json:"tag"`
+	A   string `json:"a"`
+	B   string `json:"b"`
+}
+
 // Captures: every pair of notes, and each tag of the first, kept where
 // the second has the tag too. Two collections joined on a list.
 //
-// StatsSharedTags runs the query stats_shared_tags, which reads. Its rows are given as the server wrote them.
+// StatsSharedTags runs the query stats_shared_tags, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsSharedTags(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsSharedTagsAs[json.RawMessage](ctx, db)
+func StatsSharedTags(ctx context.Context, db owl.Querier) ([]StatsSharedTagsRow, error) {
+	return StatsSharedTagsAs[StatsSharedTagsRow](ctx, db)
 }
 
 // StatsSharedTagsAs is StatsSharedTags with each row decoded as T: json.RawMessage for the row as
@@ -1088,12 +1165,20 @@ const statsTodosQuery = `notes {
   select { note: id, title, todo: item.text, author: .author.name }
 }.sort { .title, .todo }`
 
+// StatsTodosRow is a row the query stats_todos gives.
+type StatsTodosRow struct {
+	Note   string `json:"note"`
+	Title  string `json:"title"`
+	Todo   string `json:"todo"`
+	Author string `json:"author"`
+}
+
 // A capture over a list inside each row: one row for every open item.
 //
-// StatsTodos runs the query stats_todos, which reads. Its rows are given as the server wrote them.
+// StatsTodos runs the query stats_todos, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsTodos(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsTodosAs[json.RawMessage](ctx, db)
+func StatsTodos(ctx context.Context, db owl.Querier) ([]StatsTodosRow, error) {
+	return StatsTodosAs[StatsTodosRow](ctx, db)
 }
 
 // StatsTodosAs is StatsTodos with each row decoded as T: json.RawMessage for the row as
@@ -1105,10 +1190,16 @@ func StatsTodosAs[T any](ctx context.Context, db owl.Querier) ([]T, error) {
 // statsProgressQuery is the text of the query stats_progress.
 const statsProgressQuery = `notes.checklist.group_by { done: .done }.select { done, n: count() }.sort { .done }`
 
-// StatsProgress runs the query stats_progress, which reads. Its rows are given as the server wrote them.
+// StatsProgressRow is a row the query stats_progress gives.
+type StatsProgressRow struct {
+	Done bool  `json:"done"`
+	N    int64 `json:"n"`
+}
+
+// StatsProgress runs the query stats_progress, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsProgress(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsProgressAs[json.RawMessage](ctx, db)
+func StatsProgress(ctx context.Context, db owl.Querier) ([]StatsProgressRow, error) {
+	return StatsProgressAs[StatsProgressRow](ctx, db)
 }
 
 // StatsProgressAs is StatsProgress with each row decoded as T: json.RawMessage for the row as
@@ -1122,13 +1213,22 @@ const statsAttentionQuery = `notes.where { .pinned }.union(notes.where { stale(.
   id, title, pinned, stale: stale(.updated), updated
 }`
 
+// StatsAttentionRow is a row the query stats_attention gives.
+type StatsAttentionRow struct {
+	ID      string    `json:"id"`
+	Title   string    `json:"title"`
+	Pinned  bool      `json:"pinned"`
+	Stale   bool      `json:"stale"`
+	Updated time.Time `json:"updated"`
+}
+
 // Two queries as one set: what is pinned, with what a stored function
 // says has gone stale.
 //
-// StatsAttention runs the query stats_attention, which reads. Its rows are given as the server wrote them.
+// StatsAttention runs the query stats_attention, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsAttention(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsAttentionAs[json.RawMessage](ctx, db)
+func StatsAttention(ctx context.Context, db owl.Querier) ([]StatsAttentionRow, error) {
+	return StatsAttentionAs[StatsAttentionRow](ctx, db)
 }
 
 // StatsAttentionAs is StatsAttention with each row decoded as T: json.RawMessage for the row as
@@ -1142,12 +1242,18 @@ const statsSizesQuery = `notes.group_by { size: case { .words > 28 -> "long", .w
   size, n: count()
 }.sort { .n desc, .size }`
 
+// StatsSizesRow is a row the query stats_sizes gives.
+type StatsSizesRow struct {
+	Size string `json:"size"`
+	N    int64  `json:"n"`
+}
+
 // A group key worked out by cases.
 //
-// StatsSizes runs the query stats_sizes, which reads. Its rows are given as the server wrote them.
+// StatsSizes runs the query stats_sizes, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsSizes(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsSizesAs[json.RawMessage](ctx, db)
+func StatsSizes(ctx context.Context, db owl.Querier) ([]StatsSizesRow, error) {
+	return StatsSizesAs[StatsSizesRow](ctx, db)
 }
 
 // StatsSizesAs is StatsSizes with each row decoded as T: json.RawMessage for the row as
@@ -1162,12 +1268,18 @@ const statsOwnersQuery = `users {
   select { name, notebook: nb.name }
 }.sort { .name, .notebook }`
 
+// StatsOwnersRow is a row the query stats_owners gives.
+type StatsOwnersRow struct {
+	Name     string  `json:"name"`
+	Notebook *string `json:"notebook"`
+}
+
 // An optional capture: a user with no notebook still has a row.
 //
-// StatsOwners runs the query stats_owners, which reads. Its rows are given as the server wrote them.
+// StatsOwners runs the query stats_owners, which reads.
 // db is a *owl.Client, or a *owl.Tx to run it in a transaction.
-func StatsOwners(ctx context.Context, db owl.Querier) ([]json.RawMessage, error) {
-	return StatsOwnersAs[json.RawMessage](ctx, db)
+func StatsOwners(ctx context.Context, db owl.Querier) ([]StatsOwnersRow, error) {
+	return StatsOwnersAs[StatsOwnersRow](ctx, db)
 }
 
 // StatsOwnersAs is StatsOwners with each row decoded as T: json.RawMessage for the row as
@@ -1196,18 +1308,19 @@ func SeededAs[T any](ctx context.Context, db owl.Querier) (T, error) {
 	return owl.One[T](ctx, db, seededQuery, nil, owl.Reads())
 }
 
-// made is what each query took and gave when this file was written.
+// made is each query of this file in the order queries.oql has them, with what it
+// took and gave when the file was written.
 var made = []struct{ name, text, signature string }{
 	{"users", usersQuery, "takes() gives(id:String, name:String, email:String, joined:DateTime, notes:Integer, notebooks:Integer)"},
 	{"user_upsert", userUpsertQuery, "takes(email:String, id:String, name:String) gives(id:String, name:String, email:String, joined:DateTime) one writes"},
 	{"notebooks", notebooksQuery, "takes() gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime, owner:String, notes:Integer, below:Integer, all_notes:Integer)"},
 	{"notebook_insert", notebookInsertQuery, "takes(id:String, name:String, owner:Ref(users), parent:Optional(Ref(notebooks))) gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime) one writes"},
 	{"notebook_delete", notebookDeleteQuery, "takes(id:String) gives(id:String) one writes"},
-	{"notes_list", notesListQuery, "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:Any, stale:Any, done:Integer, todo:Integer, links:Integer)"},
+	{"notes_list", notesListQuery, "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:String, stale:Boolean, done:Integer, todo:Integer, links:Integer)"},
 	{"notes_count", notesCountQuery, "takes(author:Optional(Ref(users)), notebook:Optional(Ref(notebooks)), pinned:Optional(Boolean), tag:Optional(String)) gives(count:Integer) one"},
-	{"note_get", noteGetQuery, "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, embedding:Any, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Any, has_vector:Boolean, path:Any, links:Any, backlinks:Any, history:Any) one"},
-	{"note_similar", noteSimilarQuery, "takes(id:String, k:Any) gives(id:String, similar:Any) one"},
-	{"note_graph", noteGraphQuery, "takes(depth:Any, id:String) gives rows"},
+	{"note_get", noteGetQuery, "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Boolean, has_vector:Boolean, path:List({ id: String, name: String }), links:List({ id: String, kind: String, note: String, title: String }), backlinks:List({ id: String, kind: String, note: String, title: String }), history:List({ what: String, at: DateTime, who: String })) one"},
+	{"note_similar", noteSimilarQuery, "takes(id:String, k:Integer) gives(id:String, similar:List({ id: String, title: String, notebook: String, score: Float })) one"},
+	{"note_graph", noteGraphQuery, "takes(depth:Integer, id:String) gives(id:String, title:String, depth:Integer, notebook:String)"},
 	{"note_insert", noteInsertQuery, "takes(author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), embedding:Optional(Vector(64)), id:String, notebook:Ref(notebooks), tags:List(String), title:String, words:Integer) gives(id:String) one writes"},
 	{"note_update", noteUpdateQuery, "takes(body:Optional(String), embedding:Optional(Vector(64)), id:String, notebook:Optional(Ref(notebooks)), title:Optional(String), words:Optional(Integer)) gives(id:String) one writes"},
 	{"note_text", noteTextQuery, "takes(id:String) gives(id:String, title:String, body:String, tags:List(String)) one"},
@@ -1216,28 +1329,46 @@ var made = []struct{ name, text, signature string }{
 	{"note_pin", notePinQuery, "takes(id:String) gives(id:String, pinned:Boolean) one writes"},
 	{"tag_add", tagAddQuery, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"},
 	{"tag_remove", tagRemoveQuery, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"},
-	{"checklist_add", checklistAddQuery, "takes(id:String, text:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"},
-	{"checklist_toggle", checklistToggleQuery, "takes(id:String, place:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"},
+	{"checklist_add", checklistAddQuery, "takes(id:String, text:String) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"},
+	{"checklist_toggle", checklistToggleQuery, "takes(id:String, place:Integer) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"},
 	{"link_insert", linkInsertQuery, "takes(id:String, kind:String, source:Ref(notes), target:Ref(notes)) gives(id:String) one writes"},
 	{"link_delete", linkDeleteQuery, "takes(id:String) gives(id:String) one writes"},
 	{"activity_insert", activityInsertQuery, "takes(id:String, note:Optional(Ref(notes)), what:String, who:Ref(users)) gives(id:String, at:DateTime) one writes"},
 	{"activity_feed", activityFeedQuery, "takes(limit:Integer) gives(id:String, what:String, at:DateTime, who:String, note:Optional(String), title:Optional(String))"},
-	{"search_all", searchAllQuery, "takes(k:Any, q:Any) gives rows"},
-	{"search_in_notebook", searchInNotebookQuery, "takes(k:Any, notebook:Ref(notebooks), q:Any) gives rows"},
-	{"search_words", searchWordsQuery, "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:Any)"},
-	{"tags", tagsQuery, "takes() gives rows"},
-	{"stats_notebooks", statsNotebooksQuery, "takes() gives rows"},
-	{"stats_months", statsMonthsQuery, "takes() gives rows"},
-	{"stats_authors", statsAuthorsQuery, "takes() gives(name:Any, notes:Any, words:Any, tags:Any, rank:Any)"},
-	{"stats_longest", statsLongestQuery, "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Any)"},
-	{"stats_shared_tags", statsSharedTagsQuery, "takes() gives rows"},
+	{"search_all", searchAllQuery, "takes(k:Integer, q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)"},
+	{"search_in_notebook", searchInNotebookQuery, "takes(k:Integer, notebook:Ref(notebooks), q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)"},
+	{"search_words", searchWordsQuery, "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:String)"},
+	{"tags", tagsQuery, "takes() gives(tag:String, n:Integer)"},
+	{"stats_notebooks", statsNotebooksQuery, "takes() gives(notebook:String, notes:Integer, words:Integer, median:Any)"},
+	{"stats_months", statsMonthsQuery, "takes() gives(month:String, n:Integer, running:Any)"},
+	{"stats_authors", statsAuthorsQuery, "takes() gives(name:String, notes:Integer, words:Integer, tags:Integer, rank:Integer)"},
+	{"stats_longest", statsLongestQuery, "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Integer)"},
+	{"stats_shared_tags", statsSharedTagsQuery, "takes() gives(tag:String, a:String, b:String)"},
 	{"stats_themes", statsThemesQuery, "takes() gives(name:String, nearest_elsewhere:Any)"},
-	{"stats_todos", statsTodosQuery, "takes() gives rows"},
-	{"stats_progress", statsProgressQuery, "takes() gives rows"},
-	{"stats_attention", statsAttentionQuery, "takes() gives rows"},
-	{"stats_sizes", statsSizesQuery, "takes() gives rows"},
-	{"stats_owners", statsOwnersQuery, "takes() gives rows"},
+	{"stats_todos", statsTodosQuery, "takes() gives(note:String, title:String, todo:String, author:String)"},
+	{"stats_progress", statsProgressQuery, "takes() gives(done:Boolean, n:Integer)"},
+	{"stats_attention", statsAttentionQuery, "takes() gives(id:String, title:String, pinned:Boolean, stale:Boolean, updated:DateTime)"},
+	{"stats_sizes", statsSizesQuery, "takes() gives(size:String, n:Integer)"},
+	{"stats_owners", statsOwnersQuery, "takes() gives(name:String, notebook:Optional(String))"},
 	{"seeded", seededQuery, "takes() gives(count:Integer) one"},
+}
+
+// Query is one query of queries.oql: the name it has there and its text.
+type Query struct {
+	Name string
+	Text string
+}
+
+// Queries gives every query this file has a function for, in the order
+// queries.oql has them. A program that shows or lists its queries reads them
+// here and has no need of the file when it runs. The slice is the caller's
+// own.
+func Queries() []Query {
+	queries := make([]Query, len(made))
+	for index, query := range made {
+		queries[index] = Query{Name: query.name, Text: query.text}
+	}
+	return queries
 }
 
 // Verify asks the server about every query in this file and compares the

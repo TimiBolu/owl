@@ -19,10 +19,10 @@ import (
 
 const token = "test-token"
 
-// start runs an owl-server on a free port over an empty database and
-// returns a client for it. The server binary is taken from OWL_SERVER_BIN,
-// or from this repository's target directory.
-func start(t testing.TB) *owl.Client {
+// serverBinary finds the owl-server to test against: OWL_SERVER_BIN, or
+// the one in this repository's target directory. With neither, the test
+// is skipped.
+func serverBinary(t testing.TB) string {
 	t.Helper()
 	binary := os.Getenv("OWL_SERVER_BIN")
 	if binary == "" {
@@ -37,12 +37,27 @@ func start(t testing.TB) *owl.Client {
 	if binary == "" {
 		t.Skip("no owl-server binary: run `cargo build -p owl-server` or set OWL_SERVER_BIN")
 	}
+	return binary
+}
+
+// freeAddress gives an address on this machine that nothing listens on.
+func freeAddress(t testing.TB) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	address := listener.Addr().String()
-	listener.Close()
+	defer listener.Close()
+	return listener.Addr().String()
+}
+
+// start runs an owl-server on a free port over an empty database and
+// returns a client for it. The server binary is taken from OWL_SERVER_BIN,
+// or from this repository's target directory.
+func start(t testing.TB) *owl.Client {
+	t.Helper()
+	binary := serverBinary(t)
+	address := freeAddress(t)
 
 	server := exec.Command(binary,
 		"--data", filepath.Join(t.TempDir(), "db.owl"),

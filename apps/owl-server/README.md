@@ -102,13 +102,22 @@ with whether it would write and which `$name` parameters it needs:
   that of the field it is stored in or compared with. One compared with
   `null`, or the first choice of a `coalesce`, is `Optional`.
 - **`gives`** is the fields of each row, in order: what its `select`
-  names, or the whole row of its collection. It is `null` where the rows
-  cannot be told from the statement, as after a grouping or a walk.
+  names, or the whole row of its collection. Rows are followed through a
+  grouping (its keys, and what is counted or added up), a walk (`_depth`),
+  a search for the nearest (`_score`), a scoped block's names, and a
+  `select` inside a `select`, which is a list of objects. It is `null`
+  only where there is no `select` to name the rows after a step that
+  changes them, as after a bare grouping.
 - **`one`** is whether it gives one row at most: it ends in `first()` or
   `count()`, inserts or upserts one row, or asks for a row by its `id`.
 - A type is written as a schema writes it. One that cannot be told is
-  `Any`: the result of a function, or of a division. What is said is
-  read off the names and the schema and is never a guess.
+  `Any`. A function kept in the database gives what its body gives for
+  what it is called with. What is said is read off the names and the
+  schema and is never a guess: on the notes app's forty queries, run on
+  its seeded notes, every value that came back was of the type said, and
+  3 fields of 151 are `Any`.
+- A statement that stores a value in a field the schema does not have is
+  refused, as one that reads a name that is not there is.
 
 This is what a driver's generator reads to write a typed function for
 each query in a file of named queries. Every driver has one: see "Queries

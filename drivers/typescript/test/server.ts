@@ -98,12 +98,21 @@ export interface Proxy {
   loseRequest: (request: Seen) => boolean | Promise<boolean>;
   /** Called after the server answered. True closes the connection without giving the answer. */
   loseAnswer: (request: Seen) => boolean;
+  /** Called after the server answered. The answer is held back this many milliseconds; 0 gives it at once. */
+  delayAnswer: (request: Seen) => number;
   stop(): Promise<void>;
 }
 
-/** Stand in front of the server at `target`, to lose requests and answers on the way. */
+/** Stand in front of the server at `target`, to lose requests and answers on the way, or hold answers back. */
 export async function startProxy(target: string): Promise<Proxy> {
-  const proxy: Proxy = { url: "", seen: [], loseRequest: () => false, loseAnswer: () => false, stop: async () => undefined };
+  const proxy: Proxy = {
+    url: "",
+    seen: [],
+    loseRequest: () => false,
+    loseAnswer: () => false,
+    delayAnswer: () => 0,
+    stop: async () => undefined,
+  };
   const server = createHttpServer(async (request, response) => {
     try {
       const chunks: Buffer[] = [];
@@ -133,6 +142,10 @@ export async function startProxy(target: string): Promise<Proxy> {
         request.socket.destroy();
         return;
       }
+      const held = proxy.delayAnswer(seen);
+      if (held > 0) await sleep(held);
+      // Whoever asked may have given up by now; the answer then goes nowhere.
+      if (response.destroyed) return;
       response.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" });
       response.end(text);
     } catch {

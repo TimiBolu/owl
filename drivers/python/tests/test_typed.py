@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from owl_client import Client, NoRow, OwlError, OwlUnreachable, QueriesChanged, many, one, signature
-from owl_client.gen import Query, Refused, class_name, function_name, generate, main, parameter_name, python_type, read, render
+from owl_client import Client, NoRow, OwlError, OwlUnreachable, QueriesChanged, load_queries, many, one, signature
+from owl_client.gen import Query, Refused, class_name, clashes, function_name, generate, main, parameter_name, python_type, read, render
 
 from .server import REPOSITORY, TOKEN, LossyProxy, start
 from .test_client import SHOP, Shop
@@ -65,8 +65,54 @@ class Types(unittest.TestCase):
         }.items():
             self.assertEqual(python_type(declared), want, declared)
 
+    def test_objects_inside_lists_objects_and_optionals(self):
+        for declared, want in {
+            # A select inside a select.
+            "List({ id: String, name: String })": "list[dict[str, Any]]",
+            "List({ what: String, at: DateTime, who: String })": "list[dict[str, Any]]",
+            # An object that may not be there.
+            "Optional({ id: String, name: String })": "dict[str, Any] | None",
+            "Optional(List({ id: String, name: String }))": "list[dict[str, Any]] | None",
+            "List(Optional({ id: String }))": "list[dict[str, Any] | None]",
+            # Objects inside objects, and lists inside those.
+            "{ id: String, owner: { id: String, name: String } }": "dict[str, Any]",
+            "{ id: String, tags: List(String), owner: Optional({ name: String }) }": "dict[str, Any]",
+            "List({ id: String, tags: List(String), lines: List({ sku: String, parts: List(Integer) }) })": "list[dict[str, Any]]",
+            "Optional({ id: String, lines: List({ sku: String, at: Optional(DateTime) }) })": "dict[str, Any] | None",
+            "List(List({ id: String }))": "list[list[dict[str, Any]]]",
+            "Optional(Optional({ id: String }))": "dict[str, Any] | None",
+            "List(Ref(users))": "list[str]",
+            "List(Vector(3))": "list[list[float]]",
+            # Brackets inside an object do not make it a list or an optional.
+            "{ tags: List(String) }": "dict[str, Any]",
+            "{ note: Optional(String) }": "dict[str, Any]",
+        }.items():
+            self.assertEqual(python_type(declared), want, declared)
+
+    def test_rows_that_hold_objects_are_written_and_are_python(self):
+        code = render("queries.oql", [Query("notebook_get", [], "x", {
+            "one": True, "takes": [{"name": "lines", "type": "List({ sku: String, parts: List(Integer) })"}, {"name": "owner", "type": "Optional({ id: String })"}],
+            "gives": [
+                {"name": "id", "type": "String"},
+                {"name": "children", "type": "List({ id: String, name: String, tags: List(String) })"},
+                {"name": "owner", "type": "{ id: String, name: String, last: Optional({ at: DateTime }) }"},
+                {"name": "parent", "type": "Optional({ id: String, name: String })"},
+            ],
+        })])
+        self.assertIn("from typing import Any, TypedDict\n", code)
+        self.assertIn("class _NotebookGetRowRequired(TypedDict):", code)
+        self.assertIn("    children: list[dict[str, Any]]\n    owner: dict[str, Any]\n", code)
+        # An optional object is a key that may be absent, like any optional field.
+        self.assertIn("class NotebookGetRow(_NotebookGetRowRequired, total=False):", code)
+        self.assertIn("    parent: dict[str, Any] | None\n", code)
+        self.assertIn("def notebook_get(db: Querier, *, lines: list[dict[str, Any]], owner: dict[str, Any] | None = None) -> NotebookGetRow:", code)
+        module: dict = {}
+        exec(compile(code, "queries.py", "exec"), module)
+        self.assertEqual(module["NotebookGetRow"].__optional_keys__, {"parent"})
+        ast.parse(code, feature_version=(3, 10))
+
     def test_names_as_python_writes_them(self):
-        for name, want in {"notes_list": "notes_list", "note-get": "note_get", "class": "class_", "verify": "verify_", "2nd": "x2nd"}.items():
+        for name, want in {"notes_list": "notes_list", "note-get": "note_get", "class": "class_", "None": "None_", "match": "match", "verify": "verify", "2nd": "x2nd"}.items():
             self.assertEqual(function_name(name), want)
         for name, want in {"notes_list": "NotesList", "id": "Id", "note-get": "NoteGet", "k": "K", "2nd": "X2nd"}.items():
             self.assertEqual(class_name(name), want)
@@ -122,13 +168,31 @@ class Types(unittest.TestCase):
             "def note_pin(db: Querier, *, id: str, class_: bool | None = None) -> list[NotePinRow]:",
             # A statement that writes is not marked as a read.
             '    return many(db, _NOTE_PIN, {"class": class_, "id": id})',
-            '    ("note_get", _NOTE_GET, "takes(id:String) gives(id:String, updated:DateTime, parent:Optional(String)) one"),',
+            # The queries themselves, by name, in the order of the file.
+            'QUERIES: dict[str, str] = {\n    "note_get": _NOTE_GET,\n    "tags": _TAGS,\n    "note_pin": _NOTE_PIN,\n}\n"""The text of every query',
+            '    ("note_get", "takes(id:String) gives(id:String, updated:DateTime, parent:Optional(String)) one"),',
             "def verify(db: Client) -> None:",
         ]:
             self.assertIn(want, code)
         module: dict = {}
         exec(compile(code, "queries.py", "exec"), module)
         self.assertEqual(module["_NOTE_PIN"], 'notes.where { .id == $id && .title ~ "\\d" }.update { pinned: $class }')
+        self.assertEqual(list(module["QUERIES"].items()), [
+            ("note_get", "notes.where { .id == $id }.select { id, title }"),
+            ("tags", "notes.group_by { .tags }"),
+            ("note_pin", 'notes.where { .id == $id && .title ~ "\\d" }.update { pinned: $class }'),
+        ])
+        # `verify` asks about the texts of that table, in its order.
+        asked = []
+
+        class Asked:
+            def check(self, text):
+                asked.append(text)
+                return {"ok": True, "takes": [], "gives": None}
+
+        with self.assertRaises(QueriesChanged):
+            module["verify"](Asked())
+        self.assertEqual(asked, list(module["QUERIES"].values()))
         self.assertEqual(module["NoteGetRow"].__required_keys__, {"id", "updated"})
         self.assertEqual(module["NoteGetRow"].__optional_keys__, {"parent"})
         self.assertEqual(list(module["NoteGetRow"].__annotations__), ["id", "updated", "parent"])
@@ -152,15 +216,79 @@ class Types(unittest.TestCase):
         self.assertIn("class QRow(TypedDict):\n", row(("id", "String")))
         self.assertNotIn("_QRowRequired", row(("id", "String")))
 
-    def test_two_queries_cannot_be_one_function(self):
+    def test_two_queries_cannot_be_one_name(self):
+        def told(*names):
+            return clashes([Query(name) for name in names])
+
+        self.assertEqual(told("users", "user_get", "note-get", "class", "Users2"), [])
+        # The same function.
+        self.assertEqual(told("a-b", "x", "a_b"), [
+            "the queries a-b and a_b would both be written as the function a_b: give one of them another name"])
+        # The same row class, though the functions differ.
+        self.assertEqual(told("note_get", "noteGet"), [
+            "the queries note_get and noteGet would both be written as the row class NoteGetRow: give one of them another name"])
+        # The same constant for the text.
+        self.assertEqual(told("tags", "Tags"), [
+            "the queries tags and Tags would both be written as the constant that holds the text _TAGS: give one of them another name"])
+        # One query's function is another's row class.
+        self.assertEqual(told("note", "NoteRow"), [
+            "the queries note and NoteRow would both be written as NoteRow, the row class of note and the function of NoteRow: give one of them another name"])
+        # A word Python keeps gets an underscore, and that name can be taken too.
+        self.assertEqual(told("class", "class_"), [
+            "the queries class and class_ would both be written as the function class_: give one of them another name"])
+        # Every clash is told, each pair once.
+        self.assertEqual(len(told("a-b", "a_b", "a.b", "tags", "Tags")), 3)
+
+    def test_a_query_cannot_take_a_name_the_module_keeps(self):
+        for name, why in {
+            "verify": "the query verify would be written as the function verify, which is the function that checks the queries in every written module: give the query another name",
+            "QUERIES": "the query QUERIES would be written as the function QUERIES, which is the text of every query in every written module: give the query another name",
+            "_signatures": "the function _signatures, which is what `verify` compares",
+            "one": "the function one, which is imported from owl_client",
+            "many": "the function many, which is imported from owl_client",
+            "Row": "the function Row, which is imported from owl_client",
+            "Any": "the function Any, which is imported from typing",
+        }.items():
+            found = clashes([Query("users"), Query(name)])
+            self.assertEqual(len(found), 1, name)
+            self.assertIn(why, found[0])
+        # Names near those are free.
+        self.assertEqual(clashes([Query("queries"), Query("signatures"), Query("verify_"), Query("rows")]), [])
+        # Every name the written module has apart from its queries' is kept.
+        code = render("queries.oql", [
+            Query("a", checked={"takes": [], "gives": None}),
+            Query("b", checked={"one": True, "takes": [{"name": "x", "type": "Any"}], "gives": [{"name": "id", "type": "String"}]}),
+        ])
+        declared: set[str] = set()
+        for node in ast.parse(code).body:
+            if isinstance(node, ast.ImportFrom):
+                declared.update(alias.asname or alias.name for alias in node.names)
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                declared.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                declared.update(target.id for target in (node.targets if isinstance(node, ast.Assign) else [node.target]))
+        for kept in declared - {"a", "_A", "b", "_B", "BRow"}:
+            self.assertEqual(len(clashes([Query(kept)])), 1, kept)
+        self.assertGreaterEqual(declared, {"verify", "QUERIES", "one", "many", "Any", "TypedDict"})
+
+    def test_a_clash_is_refused_before_the_server_is_asked(self):
+        def never(text):
+            self.fail("the server was asked")
+
+        with self.assertRaises(Refused) as raised:
+            generate("-- name: a-b\nx\n-- name: a_b\ny\n-- name: verify\nz\n", "queries.oql", never)
+        self.assertEqual(str(raised.exception), (
+            "queries.oql: the queries a-b and a_b would both be written as the function a_b: give one of them another name\n"
+            "  the query verify would be written as the function verify, which is the function that checks the queries in every written module: give the query another name"))
         with self.assertRaises(Refused):
             render("queries.oql", [Query("a-b", checked={"takes": [], "gives": None}), Query("a_b", checked={"takes": [], "gives": None})])
 
     def test_a_file_with_no_query_or_a_name_twice_is_refused(self):
         with self.assertRaises(Refused):
             generate("-- nothing here\n", "queries.oql", lambda text: {"ok": True})
-        with self.assertRaises(Refused):
+        with self.assertRaises(Refused) as raised:
             generate("-- name: a\nx\n-- name: a\ny\n", "queries.oql", lambda text: {"ok": True})
+        self.assertEqual(str(raised.exception), "queries.oql: the query a is named twice")
 
 
 def load(path: Path):
@@ -268,6 +396,49 @@ class Generated(Shop):
             cwd=DRIVER, env={**os.environ, "OWL_URL": self.url, "OWL_TOKEN": TOKEN}, capture_output=True, text=True)
         self.assertEqual((ran.returncode, ran.stderr), (0, ""))
         self.assertTrue(self.out.read_text(encoding="utf-8").startswith("# Generated by owl_client.gen from queries.oql."))
+
+    def test_a_clash_of_names_stops_the_generator(self):
+        for added, said in {
+            # A name given twice.
+            "-- name: order_get\norders.count()\n": "owl_client.gen: queries.oql: the query order_get is named twice\n",
+            # Two names that are one function in Python.
+            "-- name: order-get\norders.count()\n": (
+                "owl_client.gen: queries.oql: the queries order_get and order-get would both be written as "
+                "the function order_get: give one of them another name\n"),
+            # Two names that are one row class.
+            "-- name: orderGet\norders.count()\n": (
+                "owl_client.gen: queries.oql: the queries order_get and orderGet would both be written as "
+                "the row class OrderGetRow: give one of them another name\n"),
+            # A name the module has for itself.
+            "-- name: verify\norders.count()\n": (
+                "owl_client.gen: queries.oql: the query verify would be written as the function verify, which is "
+                "the function that checks the queries in every written module: give the query another name\n"),
+            "-- name: QUERIES\norders.count()\n": (
+                "owl_client.gen: queries.oql: the query QUERIES would be written as the function QUERIES, which is "
+                "the text of every query in every written module: give the query another name\n"),
+        }.items():
+            with self.subTest(added=added):
+                self.queries.write_text(QUERIES + "\n" + added, encoding="utf-8")
+                ran = subprocess.run(
+                    [sys.executable, "-m", "owl_client.gen", "--queries", str(self.queries), "--out", str(self.out)],
+                    cwd=DRIVER, env={**os.environ, "OWL_URL": self.url, "OWL_TOKEN": TOKEN}, capture_output=True, text=True)
+                self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (1, "", said))
+                self.assertFalse(self.out.exists())
+
+        # A word Python keeps is no clash: it gets an underscore.
+        self.queries.write_text(QUERIES + "\n-- name: class\norders.count()\n", encoding="utf-8")
+        shopdb = self.generate()
+        self.assertEqual(shopdb.class_(self.db), {"count": 2})
+        self.assertEqual(shopdb.QUERIES["class"], "orders.count()")
+
+    def test_the_queries_are_given_by_name_in_the_order_of_the_file(self):
+        shopdb = self.generate()
+        self.assertEqual(list(shopdb.QUERIES), ["open_orders", "order_count", "order_get", "restock", "by_customer"])
+        self.assertEqual(shopdb.QUERIES["order_count"], "orders.count()")
+        # The text is what `load_queries` reads from the file, so the file need not be read.
+        self.assertEqual(shopdb.QUERIES, dict(load_queries(self.queries)))
+        self.assertEqual(self.db.query(shopdb.QUERIES["order_get"], {"id": "o1"}), [{"id": "o1", "total": 12.5}])
+        self.assertIn("in the order of that\nfile", self.out.read_text(encoding="utf-8"))
 
     def test_no_server_is_said_plainly(self):
         said = io.StringIO()

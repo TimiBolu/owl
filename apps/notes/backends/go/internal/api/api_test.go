@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/config"
 	"github.com/TimiBolu/owl/apps/notes/backends/go/internal/store"
+	owl "github.com/TimiBolu/owl/drivers/go"
 	"github.com/gin-gonic/gin"
 )
 
@@ -21,10 +23,9 @@ import (
 func backend(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	// The app's folder is empty: no queries.oql, which the backend does
+	// not read, and no seed or built page until a test puts one there.
 	app := t.TempDir()
-	if err := os.WriteFile(filepath.Join(app, "queries.oql"), []byte("-- name: users\nusers\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	// An address nothing listens on.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -34,11 +35,7 @@ func backend(t *testing.T) (http.Handler, string) {
 	listener.Close()
 
 	settings := config.Config{OwlURL: owlURL, OwlToken: "test-token", App: app}
-	owl, err := store.Open(settings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Router(settings, owl), app
+	return Router(settings, store.Open(settings)), app
 }
 
 type refusal struct {
@@ -187,7 +184,40 @@ func TestEmbedAndQueriesNeedNoOwl(t *testing.T) {
 	if body := ask(t, handler, "GET", "/api/embed?text=of+the", "").Body.String(); strings.TrimSpace(body) != `{"vector":null}` {
 		t.Fatalf("no words: %s", body)
 	}
-	if body := ask(t, handler, "GET", "/api/queries", "").Body.String(); strings.TrimSpace(body) != `{"rows":[{"name":"users","query":"users"}]}` {
-		t.Fatalf("queries: %s", body)
+}
+
+// The queries are those of the generated file, sent by name. queries.oql
+// is read here only to say what the answer should be: the backend was
+// given a folder without it.
+func TestTheQueriesAreAnsweredWithoutTheFile(t *testing.T) {
+	handler, _ := backend(t)
+	answer := ask(t, handler, "GET", "/api/queries", "")
+	var got struct {
+		Rows []struct {
+			Name  string `json:"name"`
+			Query string `json:"query"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(answer.Body.Bytes(), &got); err != nil || answer.Code != 200 {
+		t.Fatalf("%d %s", answer.Code, answer.Body)
+	}
+	file, err := owl.LoadQueries(filepath.Join("..", "..", "..", "..", "queries.oql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := file.Names()
+	sort.Strings(names)
+	if len(got.Rows) != len(names) || len(names) == 0 {
+		t.Fatalf("%d queries answered, %d in queries.oql", len(got.Rows), len(names))
+	}
+	for index, name := range names {
+		text, _ := file.Get(name)
+		if got.Rows[index].Name != name || got.Rows[index].Query != text {
+			t.Errorf("query %d: got %s, want %s:\n%s", index, got.Rows[index].Name, name, got.Rows[index].Query)
+		}
+	}
+	// The shape: an object with rows, each a name and then its query.
+	if start := `{"rows":[{"name":"` + names[0] + `","query":"`; !strings.HasPrefix(answer.Body.String(), start) {
+		t.Errorf("the answer begins %.80s, not %s", answer.Body, start)
 	}
 }

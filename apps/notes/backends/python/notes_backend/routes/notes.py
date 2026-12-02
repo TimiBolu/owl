@@ -171,7 +171,8 @@ def change_checklist(
 
     def work(tx: Transaction) -> Row:
         try:
-            if body.add:
+            # One of the two was given, and not both.
+            if body.toggle is None:
                 row = notesdb.checklist_add(tx, id=ident, text=body.add)
             else:
                 row = notesdb.checklist_toggle(tx, id=ident, place=body.toggle)

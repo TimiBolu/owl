@@ -9,7 +9,7 @@ use owl_client::{Client, Row, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::embedding::note_vector;
+use crate::embedding::{as_stored, note_vector};
 use crate::error::{found, ApiError};
 use crate::extract::{Body, Id, Params, User};
 use crate::ids::new_id;
@@ -52,12 +52,6 @@ async fn whole_note(db: &Client, id: &str) -> Result<Row, ApiError> {
 /// will write the vector.
 async fn note_text(tx: &Transaction, id: &str) -> Result<NoteTextRow, ApiError> {
     notesdb::note_text(tx, &NoteTextParams { id: id.to_string() }).await.map_err(ApiError::or_missing("note", id))
-}
-
-/// A vector as a query takes one. Owl keeps a vector's numbers as `f32`,
-/// which is what the generated parameter is.
-fn as_stored(vector: Option<Vec<f64>>) -> Option<Vec<f32>> {
-    vector.map(|vector| vector.into_iter().map(|number| number as f32).collect())
 }
 
 #[derive(Deserialize)]
@@ -124,7 +118,7 @@ async fn create(
     let note = NoteInsertParams {
         id: new_id("n"),
         words: count_words(&body) as i64,
-        embedding: as_stored(note_vector(&title, &body, &tags)),
+        embedding: note_vector(&title, &body, &tags).map(as_stored),
         title,
         body,
         notebook,
@@ -150,7 +144,7 @@ async fn read(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, 
     // it. Owl would refuse a search by a vector that is not there.
     let mut similar = json!([]);
     if row.get("has_vector") == Some(&Value::Bool(true)) {
-        let like: Option<Row> = found(notesdb::note_similar_as(db, &NoteSimilarParams { id, k: json!(4) }).await)?;
+        let like: Option<Row> = found(notesdb::note_similar_as(db, &NoteSimilarParams { id, k: 4 }).await)?;
         if let Some(like) = like.and_then(|mut like| like.remove("similar")) {
             similar = like;
         }
@@ -190,7 +184,7 @@ async fn edit(
                 body: Some(body.to_string()),
                 notebook: notebook.clone(),
                 words: Some(count_words(body) as i64),
-                embedding: as_stored(note_vector(title, body, &now.tags)),
+                embedding: note_vector(title, body, &now.tags).map(as_stored),
             };
             notesdb::note_update(&tx, &update).await.map_err(ApiError::or_missing("note", id_ref))?;
             record(&tx, user, "edited", Some(id_ref)).await
@@ -260,7 +254,7 @@ async fn change_tags(
             let row: Row = changed.map_err(ApiError::or_missing("note", id_ref))?;
             // The tags are part of what a note is about.
             let now = note_text(&tx, id_ref).await?;
-            let embedding = as_stored(note_vector(&now.title, &now.body, &now.tags));
+            let embedding = note_vector(&now.title, &now.body, &now.tags).map(as_stored);
             notesdb::note_embedding(&tx, &NoteEmbeddingParams { id: id_ref.clone(), embedding })
                 .await
                 .map_err(ApiError::or_missing("note", id_ref))?;
@@ -289,7 +283,7 @@ async fn change_checklist(
     if add.is_empty() != toggle.is_some() {
         return Err(ApiError::invalid("give an item to add or the place of one to toggle"));
     }
-    let place = toggle.map(|place| json!(whole_json(&place, 0, 1, 10_000)));
+    let place = toggle.map(|place| whole_json(&place, 0, 1, 10_000));
     let what = if place.is_some() { "ticked an item" } else { "added an item" };
     let (id_ref, add, place, user) = (&id, &add, &place, &user);
     let row = state
@@ -297,11 +291,11 @@ async fn change_checklist(
         .transaction(|tx| async move {
             let changed = match place {
                 Some(place) => {
-                    let params = ChecklistToggleParams { id: id_ref.clone(), place: place.clone() };
+                    let params = ChecklistToggleParams { id: id_ref.clone(), place: *place };
                     notesdb::checklist_toggle_as(&tx, &params).await
                 }
                 None => {
-                    notesdb::checklist_add_as(&tx, &ChecklistAddParams { id: id_ref.clone(), text: json!(add) }).await
+                    notesdb::checklist_add_as(&tx, &ChecklistAddParams { id: id_ref.clone(), text: add.clone() }).await
                 }
             };
             let row: Row = changed.map_err(ApiError::or_missing("note", id_ref))?;
@@ -325,6 +319,6 @@ async fn graph(
     let db = state.notes().owl();
     whole_note(db, &id).await?;
     let depth = whole(params.depth.as_deref(), 3, 1, 10);
-    let rows: Vec<Row> = notesdb::note_graph_as(db, &NoteGraphParams { id, depth: json!(depth) }).await?;
+    let rows: Vec<Row> = notesdb::note_graph_as(db, &NoteGraphParams { id, depth }).await?;
     Ok(Json(json!({ "rows": rows })))
 }

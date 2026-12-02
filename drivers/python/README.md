@@ -270,6 +270,10 @@ for order in shopdb.orders_of(db, who="c1"):
   `list[float]`, `Optional(T)` `T | None`, and an object a
   `dict[str, Any]`. A type the server cannot tell is `Any`, and a query
   whose rows it cannot tell returns them as `list[Row]`.
+  An object's own fields are not typed, whatever is in it: the rows of a
+  select inside a select, `List({ id: String, name: String })`, are a
+  `list[dict[str, Any]]`, and an object that may not be there,
+  `Optional({ ... })`, is a `dict[str, Any] | None`.
 - **An optional field may be absent or null.** The server gives an
   optional field with no value as null, or leaves its key out of the row,
   so read one with `row.get("note")`. A row with such fields is written as
@@ -277,10 +281,50 @@ for order in shopdb.orders_of(db, who="c1"):
   added, which is how a `TypedDict` says so on Python 3.10. The file
   written needs nothing newer.
 
+The file also has the queries themselves. `QUERIES` is a dict of every
+query's text by its name, in the order of the queries file, so a program
+that lists or shows its queries need not read `queries.oql` when it runs:
+
+```python
+for name, text in shopdb.QUERIES.items():
+    print(name, text)
+```
+
+The text is what `load_queries` gives for the file, and what the functions
+send. Read it and do not change it.
+
 The file also has `verify(db)`. Call it when the program starts: it asks
-the server about every query again and raises `QueriesChanged`, naming the
-ones the schema no longer accepts, or that now take or give something
-else. Then the schema has moved on and the file is to be generated again.
+the server about every query in `QUERIES` again and raises
+`QueriesChanged`, naming the ones the schema no longer accepts, or that now
+take or give something else. Then the schema has moved on and the file is
+to be generated again.
+
+### Names that clash
+
+A query's name is written as it is where Python allows: `note-get` is the
+function `note_get`, its row is `NoteGetRow`, and its text is kept in
+`_NOTE_GET`. A word Python keeps for itself gets an underscore, so `class`
+is the function `class_`. Nothing else is renamed. The generator stops
+with status 1, says why and writes no file when:
+
+- a name is given twice in the queries file:
+  `queries.oql: the query order_get is named twice`;
+- two queries would be written under the same Python name, a function, a
+  row class or the constant for the text:
+  `queries.oql: the queries order_get and order-get would both be written
+  as the function order_get: give one of them another name`. So do
+  `note_get` and `noteGet`, which would both have the row `NoteGetRow`;
+- a query would take a name the file has for itself: `verify`, `QUERIES`,
+  `_signatures`, or one it imports, which are `Any`, `TypedDict`, `Client`,
+  `Querier`, `Row`, `many`, `one` and `verify_queries`:
+  `queries.oql: the query verify would be written as the function verify,
+  which is the function that checks the queries in every written module:
+  give the query another name`.
+
+The row classes count whether or not the server can tell a query's rows,
+so a clash does not come and go with the schema. The remedy is always to
+rename a query in the queries file. The generators for the other languages
+keep the same rule.
 
 `many` and `one` are what the functions are written with, and do the same
 for a statement you hold yourself. `signature(db.check(text))` is the line

@@ -16,7 +16,7 @@ type Config struct {
 	OwlURL string
 	// OwlToken is the bearer token the Owl server expects.
 	OwlToken string
-	// App is the apps/notes folder: queries.oql, seed.json and web/dist.
+	// App is the apps/notes folder: seed.json and web/dist.
 	App string
 }
 
@@ -53,7 +53,7 @@ func env(name, fallback string) string {
 }
 
 // findApp looks for the apps/notes folder, which is the one that holds
-// queries.oql. It tries the place this source file was built from, then
+// seed.json. It tries the place this source file was built from, then
 // two folders above the program, then two above the working directory.
 func findApp() (string, error) {
 	var candidates []string
@@ -66,7 +66,7 @@ func findApp() (string, error) {
 	}
 	candidates = append(candidates, filepath.Join("..", ".."))
 	for _, candidate := range candidates {
-		if _, err := os.Stat(filepath.Join(candidate, "queries.oql")); err == nil {
+		if _, err := os.Stat(filepath.Join(candidate, "seed.json")); err == nil {
 			return candidate, nil
 		}
 	}

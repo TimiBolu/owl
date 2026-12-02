@@ -187,7 +187,11 @@ func (api *API) getNote(c *gin.Context) error {
 	// A note with no words to speak of has no vector, and nothing is like
 	// it. Owl refuses a search for the nearest to nothing, so none is made.
 	if note.HasVector {
-		found, err := notesdb.NoteSimilar(ctx, api.store.DB, notesdb.NoteSimilarParams{ID: id, K: 4})
+		// The notes like it are sent on as Owl wrote them, so they are
+		// not read into the row's own type.
+		found, err := notesdb.NoteSimilarAs[struct {
+			Similar json.RawMessage `json:"similar"`
+		}](ctx, api.store.DB, notesdb.NoteSimilarParams{ID: id, K: 4})
 		if err != nil && !errors.Is(err, owl.ErrNoRow) {
 			return err
 		}
@@ -362,7 +366,7 @@ func (api *API) changeChecklist(c *gin.Context) error {
 			row, err = notesdb.ChecklistAddAs[json.RawMessage](ctx, tx, notesdb.ChecklistAddParams{ID: id, Text: string(request.Add)})
 		} else {
 			what = "ticked an item"
-			place := int(math.Max(1, math.Min(10000, math.Trunc(*request.Toggle))))
+			place := int64(math.Max(1, math.Min(10000, math.Trunc(*request.Toggle))))
 			row, err = notesdb.ChecklistToggleAs[json.RawMessage](ctx, tx, notesdb.ChecklistToggleParams{ID: id, Place: place})
 		}
 		return row, what, noSuchNote(err, id)
@@ -376,7 +380,7 @@ func (api *API) noteGraph(c *gin.Context) error {
 		return err
 	}
 	rows, err := notesdb.NoteGraphAs[json.RawMessage](ctx, api.store.DB, notesdb.NoteGraphParams{
-		ID: id, Depth: queryWhole(c, "depth", 3, 1, 10),
+		ID: id, Depth: int64(queryWhole(c, "depth", 3, 1, 10)),
 	})
 	return sendAll(c, rows, err)
 }

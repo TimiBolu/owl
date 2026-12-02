@@ -1,9 +1,7 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
-import type { Row } from "owl-client";
-
 import { embed } from "../embedding.js";
 import { invalid } from "../errors.js";
-import { searchAll, searchInNotebook, searchWords } from "../notesdb.js";
+import { searchAll, searchInNotebook, searchWords, type SearchAllRow } from "../notesdb.js";
 import { queryValue, textOf, whole } from "../values.js";
 import type { RouteOptions } from "./context.js";
 
@@ -16,7 +14,8 @@ export const searchRoutes: FastifyPluginAsyncTypebox<RouteOptions> = async (app,
     const k = whole(queryValue(request.query, "k"), 5, 1, 50);
     const notebook = queryValue(request.query, "notebook") || null;
     const vector = embed(q);
-    let meaning: Row[] = [];
+    // The search inside a notebook gives rows of the same fields.
+    let meaning: SearchAllRow[] = [];
     if (vector !== null) {
       meaning = notebook
         ? await searchInNotebook(store.db, { q: vector, k, notebook })

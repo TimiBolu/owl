@@ -220,41 +220,284 @@ fn optional(declared: String) -> String {
 /// wrong about what it does say.
 struct Shapes<'a> {
     known: &'a Catalogue,
+    /// The functions written in OQL and kept in the database, by name:
+    /// what one gives is read off its body.
+    stored: HashMap<String, crate::parser::FunctionDefinition>,
+    /// What each parameter has been seen used as, noted as the statement
+    /// is read, wherever in it the parameter is.
+    uses: std::cell::RefCell<Uses>,
+    /// How many kept functions are being read inside one another, so that
+    /// one that calls itself is given up on.
+    inside: std::cell::Cell<u32>,
+}
+
+/// What the names in an expression are read against.
+#[derive(Clone, Debug, PartialEq)]
+enum Rows {
+    /// Rows of a collection.
+    Of(String),
+    /// Rows with these fields: what a `select` made, or the objects of a
+    /// list of objects.
+    With(Vec<Typed>),
+    /// Values of one type, as the elements of a list of text are.
+    Each(String),
+    /// Rows this cannot describe.
+    Unknown,
+}
+
+/// Where a chain of steps has got to.
+#[derive(Clone, Debug)]
+struct Reached {
+    rows: Rows,
+    /// Names a step put on every row besides its own: `_depth` after a
+    /// walk, `_score` after a search for the nearest.
+    carried: Vec<Typed>,
+    /// Names a scoped block gave to the members of something: `item in
+    /// .checklist`. Each with what it is a member of, and whether the row
+    /// is kept when there is none.
+    bound: Vec<(String, Rows, bool)>,
+    /// After a grouping, the names of its keys. The names in the `select`
+    /// that follows are these, and what it counts or adds up is read
+    /// against the rows that were grouped.
+    keys: Option<Vec<Typed>>,
+    /// The fields of each row given, where they can be told.
+    gives: Option<Vec<Typed>>,
+    /// Whether there is one row at most.
+    one: bool,
+}
+
+/// The type each parameter was seen used as, and the ones compared with
+/// null.
+#[derive(Default)]
+struct Uses {
+    found: HashMap<String, String>,
+    nullable: Vec<String>,
+}
+
+impl Uses {
+    /// One used as two things is `Any`.
+    fn note(&mut self, parameter: &Expression, declared: String) {
+        let Expression::Identifier(name) = parameter else { return };
+        let Some(name) = name.strip_prefix('$') else { return };
+        if declared == MAY_BE_NULL {
+            self.nullable.push(name.to_string());
+            return;
+        }
+        if declared == ANY {
+            return;
+        }
+        self.found
+            .entry(name.to_string())
+            .and_modify(|was| {
+                if *was != declared {
+                    *was = ANY.to_string();
+                }
+            })
+            .or_insert(declared);
+    }
+}
+
+/// The fields of an object type written `{ a: T, b: U }`.
+fn object_fields(declared: &str) -> Option<Vec<Typed>> {
+    let inside = declared.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut fields = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    let mut cut = |part: &str| -> Option<()> {
+        if part.trim().is_empty() {
+            return Some(());
+        }
+        let (name, of) = part.split_once(':')?;
+        fields.push(typed(name.trim(), of.trim()));
+        Some(())
+    };
+    for (index, character) in inside.char_indices() {
+        match character {
+            '(' | '{' => depth += 1,
+            ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                cut(&inside[start..index])?;
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    cut(&inside[start..])?;
+    Some(fields)
+}
+
+/// An object type, written as a schema writes one.
+fn object_of(fields: &[Typed]) -> String {
+    let inside: Vec<String> = fields.iter().map(|field| format!("{}: {}", field.name, field.declared)).collect();
+    format!("{{ {} }}", inside.join(", "))
+}
+
+/// `List(T)` as `T`.
+fn element(declared: &str) -> Option<&str> {
+    declared.strip_prefix("List(").and_then(|rest| rest.strip_suffix(')'))
 }
 
 impl Shapes<'_> {
-    /// The type at the end of a path of names from a row of `collection`,
-    /// following references from one collection to the next.
-    fn path(&self, collection: Option<&str>, path: &[String]) -> String {
-        let Some(mut collection) = collection.and_then(|name| self.known.collection(name)) else {
+    fn start(&self, collection: &str) -> Reached {
+        let rows = match self.known.collection(collection) {
+            Some(_) => Rows::Of(collection.to_string()),
+            None => Rows::Unknown,
+        };
+        Reached {
+            gives: self.row(&rows),
+            rows,
+            carried: Vec::new(),
+            bound: Vec::new(),
+            keys: None,
+            one: false,
+        }
+    }
+
+    /// The fields of a whole row: a collection's declared fields, `id`
+    /// first, or the fields rows are known to have.
+    fn row(&self, rows: &Rows) -> Option<Vec<Typed>> {
+        match rows {
+            Rows::Of(collection) => Some(
+                self.known
+                    .collection(collection)?
+                    .fields
+                    .iter()
+                    .map(|field| typed(&field.name, field.declared.clone()))
+                    .collect(),
+            ),
+            Rows::With(fields) => Some(fields.clone()),
+            Rows::Each(_) | Rows::Unknown => None,
+        }
+    }
+
+    /// The type at the end of a path of names, following a reference from
+    /// one collection to the next and a name into an object.
+    fn path(&self, at: &Reached, path: &[String]) -> String {
+        // `.` alone is the value in hand.
+        let Some(first) = path.first() else {
+            return match &at.rows {
+                Rows::Each(declared) => declared.clone(),
+                _ => ANY.to_string(),
+            };
+        };
+        // A name a scoped block gave is written `$in:name` by the parser.
+        let member = first.strip_prefix("$in:");
+        if let Some((_, rows, may_be_none)) = at.bound.iter().find(|(name, _, _)| Some(name.as_str()) == member) {
+            let member = Reached {
+                rows: rows.clone(),
+                carried: Vec::new(),
+            bound: Vec::new(),
+                keys: None,
+                gives: None,
+                one: false,
+            };
+            let declared = match (&path[1..], rows) {
+                ([], Rows::With(fields)) => object_of(fields),
+                (rest, _) => self.path(&member, rest),
+            };
+            return match may_be_none {
+                true => optional(declared),
+                false => declared,
+            };
+        }
+        if path.len() == 1 {
+            let named = at.carried.iter().chain(at.keys.iter().flatten()).find(|field| &field.name == first);
+            if let Some(field) = named {
+                return field.declared.clone();
+            }
+        }
+        // After a grouping only its keys are names; the rest of a row is
+        // reached through what counts or adds it up.
+        if at.keys.is_some() {
             return ANY.to_string();
+        }
+        enum In<'c> {
+            Collection(&'c Collection),
+            Fields(Vec<Typed>),
+        }
+        let mut within = match &at.rows {
+            Rows::Of(collection) => match self.known.collection(collection) {
+                Some(collection) => In::Collection(collection),
+                None => return ANY.to_string(),
+            },
+            Rows::With(fields) => In::Fields(fields.clone()),
+            Rows::Each(_) | Rows::Unknown => return ANY.to_string(),
         };
         let mut may_be_absent = false;
         for (index, name) in path.iter().enumerate() {
-            let Some(field) = collection.fields.iter().find(|field| &field.name == name) else {
-                return ANY.to_string();
+            let (declared, refers_to) = match &within {
+                In::Collection(collection) => match collection.fields.iter().find(|field| &field.name == name) {
+                    Some(field) => (field.declared.clone(), field.refers_to.clone()),
+                    None => return ANY.to_string(),
+                },
+                In::Fields(fields) => match fields.iter().find(|field| &field.name == name) {
+                    Some(field) => (field.declared.clone(), None),
+                    None => return ANY.to_string(),
+                },
             };
             if index + 1 == path.len() {
                 return match may_be_absent {
-                    true => optional(field.declared.clone()),
-                    false => field.declared.clone(),
+                    true => optional(declared),
+                    false => declared,
                 };
             }
-            // Only a single reference is followed: a list of them, or an
-            // object, leads to something this does not type.
-            let inner = required(&field.declared);
-            may_be_absent |= inner != field.declared;
+            // Only a single reference or an object is gone into: a list
+            // leads to something this does not type.
+            let inner = required(&declared);
+            may_be_absent |= inner != declared;
             let next = inner
                 .starts_with("Ref(")
-                .then(|| field.refers_to.as_deref())
+                .then_some(refers_to)
                 .flatten()
-                .and_then(|target| self.known.collection(target));
-            match next {
-                Some(next) => collection = next,
-                None => return ANY.to_string(),
-            }
+                .and_then(|target| self.known.collection(&target));
+            within = match (next, object_fields(inner)) {
+                (Some(collection), _) => In::Collection(collection),
+                (None, Some(fields)) => In::Fields(fields),
+                (None, None) => return ANY.to_string(),
+            };
         }
         ANY.to_string()
+    }
+
+    /// The rows a path of names leads to: through references, back along
+    /// a relationship, or into a list.
+    fn leads_to(&self, rows: &Rows, path: &[String]) -> Rows {
+        let Rows::Of(collection) = rows else {
+            return match path.is_empty() {
+                true => rows.clone(),
+                false => Rows::Unknown,
+            };
+        };
+        let Some(mut at) = self.known.collection(collection) else {
+            return Rows::Unknown;
+        };
+        for (index, name) in path.iter().enumerate() {
+            let last = index + 1 == path.len();
+            let next = match at.fields.iter().find(|field| &field.name == name) {
+                Some(field) => match &field.refers_to {
+                    Some(target) => target.clone(),
+                    // A field that is no reference ends the path: the
+                    // values of that field, or the elements of its list.
+                    None if last => {
+                        let declared = required(&field.declared);
+                        let each = element(declared).unwrap_or(declared);
+                        return match object_fields(each) {
+                            Some(fields) => Rows::With(fields),
+                            None => Rows::Each(each.to_string()),
+                        };
+                    }
+                    None => return Rows::Unknown,
+                },
+                None => match at.relationships.iter().find(|back| &back.name == name) {
+                    Some(back) => back.from.clone(),
+                    None => return Rows::Unknown,
+                },
+            };
+            match self.known.collection(&next) {
+                Some(collection) => at = collection,
+                None => return Rows::Unknown,
+            }
+        }
+        Rows::Of(at.name.clone())
     }
 
     /// The names an expression is a path of, when it is one.
@@ -271,14 +514,59 @@ impl Shapes<'_> {
         }
     }
 
-    fn expression(&self, collection: Option<&str>, expression: &Expression) -> String {
-        if let Some(names) = Self::names(expression) {
-            return self.path(collection, &names);
+    /// What adding up, or taking the least or most of, values of a type
+    /// gives.
+    fn folded(function: &str, of: &str) -> String {
+        let of = required(of);
+        match (function, of) {
+            ("count", _) => "Integer".to_string(),
+            ("sum" | "min" | "max", "Integer" | "Float") => of.to_string(),
+            ("min" | "max", "String" | "DateTime") => of.to_string(),
+            _ => ANY.to_string(),
         }
-        let of = |operations: &[Operation]| match operations.last() {
-            Some(Operation::Count) => "Integer",
-            Some(Operation::Exists) => "Boolean",
-            _ => ANY,
+    }
+
+    /// What a chain of steps on some rows comes to as a value: a number
+    /// where it ends in a count, and otherwise a list of what it gives.
+    fn chain(&self, from: Reached, operations: &[Operation]) -> String {
+        let Some((last, before)) = operations.split_last() else {
+            return match &from.rows {
+                Rows::Each(declared) => format!("List({declared})"),
+                _ => ANY.to_string(),
+            };
+        };
+        let ahead = self.follow(from.clone(), before);
+        let value = |path: &[String]| self.path(&ahead, path);
+        match last {
+            Operation::Count => return "Integer".to_string(),
+            Operation::Exists => return "Boolean".to_string(),
+            Operation::Sum(access) => return Self::folded("sum", &value(&access.path)),
+            Operation::Min(access) => return Self::folded("min", &value(&access.path)),
+            Operation::Max(access) => return Self::folded("max", &value(&access.path)),
+            Operation::AggregateExpr { function, input } => {
+                return Self::folded(function, &self.expression(&ahead, input));
+            }
+            _ => {}
+        }
+        let all = self.follow(from, operations);
+        let each = match (&all.gives, &all.rows) {
+            (Some(fields), _) => object_of(fields),
+            (None, Rows::Each(declared)) => declared.clone(),
+            _ => return ANY.to_string(),
+        };
+        match all.one {
+            true => optional(each),
+            false => format!("List({each})"),
+        }
+    }
+
+    fn expression(&self, at: &Reached, expression: &Expression) -> String {
+        if let Some(names) = Self::names(expression) {
+            return self.path(at, &names);
+        }
+        let same = |types: Vec<String>| match types.split_first() {
+            Some((first, rest)) if first != ANY && rest.iter().all(|other| other == first) => first.clone(),
+            _ => ANY.to_string(),
         };
         match expression {
             Expression::Literal(Literal::String(_)) => "String".to_string(),
@@ -286,10 +574,27 @@ impl Shapes<'_> {
             Expression::Literal(Literal::Float(_)) => "Float".to_string(),
             Expression::Literal(Literal::Boolean(_)) => "Boolean".to_string(),
             Expression::Literal(Literal::Timestamp(_)) => "DateTime".to_string(),
-            Expression::CollectionExpression { operations, .. } => of(operations).to_string(),
-            Expression::QueryExpression { query } => of(&query.operations).to_string(),
-            Expression::ConditionExpr(_)
-            | Expression::LogicalAnd(..)
+            Expression::CollectionExpression { source, operations } => {
+                let rows = match Self::names(source) {
+                    Some(names) if at.keys.is_none() => self.leads_to(&at.rows, &names),
+                    _ => Rows::Unknown,
+                };
+                let from = Reached {
+                    gives: self.row(&rows),
+                    rows,
+                    carried: Vec::new(),
+            bound: Vec::new(),
+                    keys: None,
+                    one: false,
+                };
+                self.chain(from, operations)
+            }
+            Expression::QueryExpression { query } => self.chain(self.start(&query.collection), &query.operations),
+            Expression::ConditionExpr(condition) => {
+                self.compared(at, condition);
+                "Boolean".to_string()
+            }
+            Expression::LogicalAnd(..)
             | Expression::LogicalOr(..)
             | Expression::LogicalNot(_) => "Boolean".to_string(),
             // Whole numbers added, taken away or multiplied are a whole
@@ -297,218 +602,350 @@ impl Shapes<'_> {
             // left unsaid.
             Expression::BinaryOp { left, operator, right }
                 if !matches!(operator, crate::parser::BinaryOperator::Divide)
-                    && self.expression(collection, left) == "Integer"
-                    && self.expression(collection, right) == "Integer" =>
+                    && self.expression(at, left) == "Integer"
+                    && self.expression(at, right) == "Integer" =>
             {
                 "Integer".to_string()
             }
             Expression::IfThenElse {
-                then_expr, else_expr, ..
+                condition,
+                then_expr,
+                else_expr,
             } => {
-                let then = self.expression(collection, then_expr);
-                match then == self.expression(collection, else_expr) {
-                    true => then,
-                    false => ANY.to_string(),
-                }
+                self.compared(at, condition);
+                same(vec![self.expression(at, then_expr), self.expression(at, else_expr)])
             }
+            Expression::Match { arms, .. } => same(arms.iter().map(|arm| self.expression(at, &arm.body)).collect()),
+            Expression::FunctionCall { name, args } => self.call(at, name, args),
             _ => ANY.to_string(),
         }
     }
 
-    /// The whole row of a collection: its declared fields, `id` first.
-    fn row(&self, collection: Option<&str>) -> Option<Vec<Typed>> {
-        let collection = self.known.collection(collection?)?;
-        Some(
-            collection
-                .fields
-                .iter()
-                .map(|field| typed(&field.name, field.declared.clone()))
-                .collect(),
-        )
-    }
-
-    /// The collection a path of names from a row of `collection` leads
-    /// to: through references, or back along a relationship.
-    fn leads_to(&self, collection: Option<&str>, path: &[String]) -> Option<String> {
-        let mut at = self.known.collection(collection?)?;
-        for name in path {
-            let next = match at.fields.iter().find(|field| &field.name == name) {
-                Some(field) => field.refers_to.clone()?,
-                None => at.relationships.iter().find(|back| &back.name == name)?.from.clone(),
-            };
-            at = self.known.collection(&next)?;
+    /// What a call gives, for the functions whose answer has one type
+    /// whatever they are given, and for the ones kept in the database.
+    fn call(&self, at: &Reached, name: &str, args: &[Expression]) -> String {
+        // In the select after a grouping, what is counted or added up is
+        // read against the rows that were grouped.
+        let grouped = Reached {
+            keys: None,
+            ..at.clone()
+        };
+        let of = |index: usize| args.get(index).map(|arg| self.expression(&grouped, arg));
+        match (name, args.len()) {
+            ("count", 0) | ("row_number", 0) => "Integer".to_string(),
+            ("sum" | "min" | "max", 1) => Self::folded(name, &of(0).unwrap_or_default()),
+            ("round", 2) if of(0).is_some_and(|of| matches!(required(&of), "Float" | "Integer")) => "Float".to_string(),
+            ("now", 0) => "DateTime".to_string(),
+            // Text in, text out. Of text that may be absent nothing is said.
+            ("truncate" | "format_date", 2) | ("lower" | "upper" | "trim", 1)
+                if of(0).is_some_and(|of| of == "String" || (name == "format_date" && of == "DateTime")) =>
+            {
+                "String".to_string()
+            }
+            _ => match self.stored.get(name) {
+                // A function kept in the database gives what its body
+                // gives, with each parameter the type it is called with.
+                Some(function) if self.inside.get() < 8 => {
+                    let given = function
+                        .parameters
+                        .iter()
+                        .enumerate()
+                        .map(|(index, parameter)| typed(&parameter.name, of(index).unwrap_or_else(|| ANY.to_string())))
+                        .collect();
+                    let inside = Reached {
+                        rows: Rows::Unknown,
+                        carried: given,
+                        bound: Vec::new(),
+                        keys: None,
+                        gives: None,
+                        one: false,
+                    };
+                    self.inside.set(self.inside.get() + 1);
+                    let gives = self.expression(&inside, &function.body);
+                    self.inside.set(self.inside.get() - 1);
+                    gives
+                }
+                _ => ANY.to_string(),
+            },
         }
-        Some(at.name.clone())
     }
 
-    /// The rows a statement gives, and whether there is one at most.
-    fn gives(&self, query: &OQLQuery) -> (Option<Vec<Typed>>, bool) {
-        let mut collection = Some(query.collection.clone());
-        let mut gives = self.row(collection.as_deref());
-        let mut one = false;
-        for operation in &query.operations {
+    /// Follow a chain of steps from some rows, noting what each parameter
+    /// is used as on the way.
+    fn follow(&self, mut at: Reached, operations: &[Operation]) -> Reached {
+        for operation in operations {
             match operation {
-                Operation::Where(block) => one |= by_id(&block.condition),
-                Operation::Sort(_)
-                | Operation::Limit(_)
-                | Operation::Offset(_)
-                | Operation::LimitExpr(_)
-                | Operation::OffsetExpr(_)
-                | Operation::Distinct
-                | Operation::Having(_)
-                | Operation::PartitionBy(_) => {}
-                Operation::First => one = true,
-                Operation::Insert(_) | Operation::Upsert(_) => one = true,
-                Operation::InsertMany(_) | Operation::Update(_) | Operation::Delete => {}
+                Operation::Where(block) => {
+                    self.compared(&at, &block.condition);
+                    at.one |= matches!(at.rows, Rows::Of(_)) && by_id(&block.condition);
+                }
+                Operation::Having(block) => self.compared(&at, &block.condition),
+                Operation::Sort(_) | Operation::Limit(_) | Operation::Offset(_) | Operation::Distinct | Operation::PartitionBy(_) => {}
+                Operation::LimitExpr(count) | Operation::OffsetExpr(count) | Operation::Last(count) => {
+                    self.uses.borrow_mut().note(count, "Integer".to_string());
+                }
+                Operation::First => at.one = true,
+                Operation::Insert(block) => {
+                    block.fields.iter().for_each(|field| self.stored_in(&at, &field.name, &field.value));
+                    at.one = true;
+                }
+                Operation::Upsert(block) => {
+                    block.fields.iter().for_each(|field| self.stored_in(&at, &field.name, &field.value));
+                    at.one = true;
+                }
+                Operation::InsertMany(blocks) => blocks
+                    .iter()
+                    .flat_map(|block| &block.fields)
+                    .for_each(|field| self.stored_in(&at, &field.name, &field.value)),
+                Operation::Update(block) => {
+                    block.fields.iter().for_each(|field| self.stored_in(&at, &field.name, &field.value));
+                }
+                Operation::Delete => {}
                 Operation::Select(block) => {
-                    let mut fields: Option<Vec<Typed>> = Some(Vec::new());
-                    for field in &block.fields {
-                        let names = Self::names(&field.expression);
-                        // `*` is every field of the row; a field named
-                        // again after it takes the place of that one.
-                        let all = field.alias.is_none() && names.as_deref().is_some_and(|names| names == ["*"]);
-                        let made = match all {
-                            true => self.row(collection.as_deref()),
-                            false => field
-                                .alias
-                                .clone()
-                                .or_else(|| names.and_then(|mut names| names.pop()))
-                                .map(|name| {
-                                    vec![typed(&name, self.expression(collection.as_deref(), &field.expression))]
-                                }),
-                        };
-                        let (Some(fields), Some(made)) = (fields.as_mut(), made) else {
-                            fields = None;
-                            break;
-                        };
-                        for one in made {
-                            match fields.iter_mut().find(|field| field.name == one.name) {
-                                Some(field) => *field = one,
-                                None => fields.push(one),
-                            }
-                        }
-                    }
-                    gives = fields;
-                    // What follows reads the rows the select made, whose
-                    // names are not a collection's.
-                    collection = None;
+                    let gives = self.selected(&at, block);
+                    at = Reached {
+                        rows: gives.clone().map_or(Rows::Unknown, Rows::With),
+                        carried: Vec::new(),
+            bound: Vec::new(),
+                        keys: None,
+                        gives,
+                        one: at.one,
+                    };
                 }
                 Operation::Step(access) => {
-                    collection = self.leads_to(collection.as_deref(), &access.path);
-                    gives = self.row(collection.as_deref());
-                    one = false;
+                    let rows = match at.keys {
+                        None => self.leads_to(&at.rows, &access.path),
+                        Some(_) => Rows::Unknown,
+                    };
+                    at = Reached {
+                        gives: self.row(&rows),
+                        rows,
+                        carried: Vec::new(),
+            bound: Vec::new(),
+                        keys: None,
+                        one: false,
+                    };
+                }
+                // Every row reached, each with how far it was: rows this
+                // leaves to the `select` that follows to describe.
+                Operation::Walk { path, depth, .. } => {
+                    if let Some(depth) = depth {
+                        self.uses.borrow_mut().note(depth, "Integer".to_string());
+                    }
+                    let rows = match self.leads_to(&at.rows, &path.path) {
+                        Rows::Of(collection) if at.keys.is_none() => Rows::Of(collection),
+                        _ => Rows::Unknown,
+                    };
+                    at = Reached {
+                        rows,
+                        carried: vec![typed("_depth", "Integer")],
+                        bound: Vec::new(),
+                        keys: None,
+                        gives: None,
+                        one: false,
+                    };
+                }
+                // The same rows, each with how near it was.
+                Operation::Nearest(block) => {
+                    if let Some(k) = &block.k_expression {
+                        self.uses.borrow_mut().note(k, "Integer".to_string());
+                    }
+                    let field = self.path(&at, &block.field.path);
+                    self.uses.borrow_mut().note(&block.query, required(&field).to_string());
+                    at.carried.push(typed("_score", "Float"));
+                    at.gives = None;
+                    at.one = false;
+                }
+                // Rows of one collection with more rows of it are rows of it.
+                Operation::Combine { other, .. } => {
+                    let theirs = match other {
+                        Expression::QueryExpression { query } => {
+                            Some(self.follow(self.start(&query.collection), &query.operations))
+                        }
+                        _ => None,
+                    };
+                    let alike = theirs.is_some_and(|theirs| {
+                        matches!(&at.rows, Rows::Of(_))
+                            && theirs.rows == at.rows
+                            && theirs.carried.is_empty()
+                            && at.carried.is_empty()
+                            && theirs.keys.is_none()
+                            && at.keys.is_none()
+                    });
+                    if !alike {
+                        at.rows = Rows::Unknown;
+                        at.gives = None;
+                        at.carried.clear();
+                        at.keys = None;
+                    }
+                    at.one = false;
+                }
+                Operation::GroupBy(block) => {
+                    let mut keys: Vec<Typed> = Vec::new();
+                    for access in &block.fields {
+                        if let Some(name) = access.path.last() {
+                            keys.push(typed(name, self.path(&at, &access.path)));
+                        }
+                    }
+                    for key in &block.computed {
+                        keys.push(typed(&key.name, self.expression(&at, &key.expression)));
+                    }
+                    at.keys = Some(keys);
+                    at.gives = None;
+                    at.one = false;
+                }
+                // A name for each member of something, the row once for
+                // each: the rows are the same rows.
+                Operation::Capture { name, source, optional } => {
+                    let rows = match source {
+                        Expression::Identifier(collection) if self.known.collection(collection).is_some() => {
+                            Rows::Of(collection.clone())
+                        }
+                        Expression::FieldAccess(access) if at.keys.is_none() => self.leads_to(&at.rows, &access.path),
+                        _ => Rows::Unknown,
+                    };
+                    at.bound.push((name.clone(), rows, *optional));
+                    at.gives = None;
+                    at.one = false;
                 }
                 // A count is one row with the one field.
                 Operation::Count => {
-                    gives = Some(vec![typed("count", "Integer")]);
-                    one = true;
-                    collection = None;
+                    let gives = vec![typed("count", "Integer")];
+                    at = Reached {
+                        rows: Rows::With(gives.clone()),
+                        carried: Vec::new(),
+            bound: Vec::new(),
+                        keys: None,
+                        gives: Some(gives),
+                        one: true,
+                    };
                 }
-                // A grouping, a walk, rows from a function: rows this
-                // does not describe.
-                _ => return (None, false),
+                // Anything else gives rows this does not describe, until
+                // a `select` names them again.
+                _ => {
+                    at = Reached {
+                        rows: Rows::Unknown,
+                        carried: Vec::new(),
+            bound: Vec::new(),
+                        keys: None,
+                        gives: None,
+                        one: false,
+                    };
+                }
             }
         }
-        (gives, one)
+        at
     }
 
-    /// The type each parameter is used as. One used as two is `Any`.
-    fn takes(&self, query: &OQLQuery, names: &[String]) -> Vec<Typed> {
-        let mut found: HashMap<String, String> = HashMap::new();
-        let mut nullable: Vec<String> = Vec::new();
-        let mut note = |parameter: &Expression, declared: String| {
-            let Expression::Identifier(name) = parameter else { return };
-            let Some(name) = name.strip_prefix('$') else { return };
-            if declared == MAY_BE_NULL {
-                nullable.push(name.to_string());
-                return;
+    /// The fields a `select` makes.
+    fn selected(&self, at: &Reached, block: &crate::parser::SelectBlock) -> Option<Vec<Typed>> {
+        let mut fields: Vec<Typed> = Vec::new();
+        for field in &block.fields {
+            // `-name` leaves a field out.
+            if matches!(&field.expression, Expression::Identifier(mark) if mark == "$omit") {
+                let name = field.alias.as_ref()?;
+                fields.retain(|field| &field.name != name);
+                continue;
             }
-            found
-                .entry(name.to_string())
-                .and_modify(|was| {
-                    if *was != declared {
-                        *was = ANY.to_string();
-                    }
-                })
-                .or_insert(declared);
-        };
-        let mut collection = Some(query.collection.clone());
-        for operation in &query.operations {
-            let at = collection.as_deref();
-            match operation {
-                Operation::Where(block) => self.compared(at, &block.condition, &mut note),
-                Operation::Insert(block) => {
-                    for field in &block.fields {
-                        self.stored(at, &field.name, &field.value, &mut note);
-                    }
+            let names = Self::names(&field.expression);
+            // `*` is every field of the row; a field named again after it
+            // takes the place of that one.
+            let all = field.alias.is_none() && names.as_deref().is_some_and(|names| names == ["*"]);
+            let made = match all {
+                true => match at.keys {
+                    None => self.row(&at.rows)?,
+                    Some(_) => return None,
+                },
+                false => {
+                    let name = field.alias.clone().or_else(|| names.and_then(|mut names| names.pop()))?;
+                    vec![typed(&name, self.expression(at, &field.expression))]
                 }
-                Operation::InsertMany(blocks) => {
-                    for field in blocks.iter().flat_map(|block| &block.fields) {
-                        self.stored(at, &field.name, &field.value, &mut note);
-                    }
+            };
+            for one in made {
+                match fields.iter_mut().find(|field| field.name == one.name) {
+                    Some(field) => *field = one,
+                    None => fields.push(one),
                 }
-                Operation::Upsert(block) => {
-                    for field in &block.fields {
-                        self.stored(at, &field.name, &field.value, &mut note);
-                    }
-                }
-                Operation::Update(block) => {
-                    for field in &block.fields {
-                        self.stored(at, &field.name, &field.value, &mut note);
-                    }
-                }
-                Operation::LimitExpr(count) | Operation::OffsetExpr(count) | Operation::Last(count) => {
-                    note(count, "Integer".to_string());
-                }
-                Operation::Step(access) => collection = self.leads_to(at, &access.path),
-                Operation::Select(_) => collection = None,
-                _ => {}
             }
         }
-        names
+        Some(fields)
+    }
+
+    /// What a statement gives, whether one row at most, and what it takes.
+    fn read(&self, query: &OQLQuery, names: &[String]) -> (Option<Vec<Typed>>, bool, Vec<Typed>) {
+        let reached = self.follow(self.start(&query.collection), &query.operations);
+        let uses = self.uses.borrow();
+        let takes = names
             .iter()
             .map(|name| {
-                let declared = found.get(name).cloned().unwrap_or_else(|| ANY.to_string());
-                match nullable.contains(name) {
+                let declared = uses.found.get(name).cloned().unwrap_or_else(|| ANY.to_string());
+                match uses.nullable.contains(name) {
                     true => typed(name, optional(declared)),
                     false => typed(name, declared),
                 }
             })
-            .collect()
+            .collect();
+        // After a grouping with no select, the rows are not described.
+        let gives = match reached.keys {
+            Some(_) => None,
+            None => reached.gives,
+        };
+        let one = gives.is_some() && reached.one;
+        (gives, one, takes)
     }
 
-    /// Note the type of a parameter stored in a field: the field's own,
-    /// or, where the parameter is the first choice of a `coalesce`, that
-    /// type or nothing, since the next choice is there for when it is null.
-    fn stored(
-        &self,
-        collection: Option<&str>,
-        field: &str,
-        value: &Expression,
-        note: &mut impl FnMut(&Expression, String),
-    ) {
-        let declared = self.path(collection, &[field.to_string()]);
+    /// Note the type of a parameter stored in a field: the field's own;
+    /// where the parameter is a choice of a `coalesce`, that type or
+    /// nothing, since the next choice is there for when it is null; and
+    /// where it is in a list added to the field's list, an element's.
+    fn stored_in(&self, at: &Reached, field: &str, value: &Expression) {
+        let declared = self.path(at, &[field.to_string()]);
         if declared == ANY {
             return;
         }
         match value {
             Expression::FunctionCall { name, args } if name == "coalesce" => {
                 for choice in args {
-                    note(choice, optional(declared.clone()));
+                    self.uses.borrow_mut().note(choice, optional(declared.clone()));
                 }
             }
-            _ => note(value, declared),
+            Expression::BinaryOp { left, right, .. } => {
+                let Some(each) = element(required(&declared)) else { return };
+                let inside = object_fields(each).unwrap_or_default();
+                for side in [left, right] {
+                    let Expression::ArrayLiteral(items) = side.as_ref() else { continue };
+                    for item in items {
+                        match item {
+                            // An object added to a list of objects: each of
+                            // its values is the type of that field.
+                            Expression::ObjectLiteral(fields) => {
+                                for field in fields {
+                                    if let Some(of) = inside.iter().find(|of| of.name == field.name) {
+                                        self.uses.borrow_mut().note(&field.value, of.declared.clone());
+                                    }
+                                }
+                            }
+                            _ => self.uses.borrow_mut().note(item, each.to_string()),
+                        }
+                    }
+                }
+            }
+            Expression::Identifier(_) => self.uses.borrow_mut().note(value, declared),
+            // Anything else is read for the parameters inside it.
+            _ => {
+                self.expression(at, value);
+            }
         }
     }
 
     /// Note the type of every parameter a condition compares with a field.
-    fn compared(&self, collection: Option<&str>, condition: &Condition, note: &mut impl FnMut(&Expression, String)) {
+    fn compared(&self, at: &Reached, condition: &Condition) {
         match condition {
             Condition::And(left, right) | Condition::Or(left, right) => {
-                self.compared(collection, left, note);
-                self.compared(collection, right, note);
+                self.compared(at, left);
+                self.compared(at, right);
             }
-            Condition::Not(inner) => self.compared(collection, inner, note),
+            Condition::Not(inner) => self.compared(at, inner),
             Condition::Comparison { left, operator, right } => {
                 for (parameter, other, on_the_right) in [(right, left, true), (left, right, false)] {
                     if !matches!(parameter, Expression::Identifier(name) if name.starts_with('$')) {
@@ -517,26 +954,26 @@ impl Shapes<'_> {
                     // Compared with null, it may be null: that is how a
                     // statement makes a filter one that can be left out.
                     if matches!(other, Expression::Literal(Literal::Null)) {
-                        note(parameter, MAY_BE_NULL.to_string());
+                        self.uses.borrow_mut().note(parameter, MAY_BE_NULL.to_string());
                         continue;
                     }
-                    let field = self.expression(collection, other);
+                    let field = self.expression(at, other);
                     let field = required(&field);
-                    let element = field.strip_prefix("List(").and_then(|rest| rest.strip_suffix(')'));
-                    // Compared with something of no known type, such
-                    // as `null`, it is told nothing about itself.
+                    // Compared with something of no known type, it is
+                    // told nothing about itself.
                     if field == ANY {
                         continue;
                     }
+                    let each = element(field);
                     let declared = match operator {
                         ComparisonOperator::StartsWith | ComparisonOperator::EndsWith => "String".to_string(),
                         // A list contains one of its elements; text contains text.
-                        ComparisonOperator::Contains => element.unwrap_or("String").to_string(),
+                        ComparisonOperator::Contains => each.unwrap_or("String").to_string(),
                         ComparisonOperator::In if on_the_right => format!("List({field})"),
-                        ComparisonOperator::In => element.unwrap_or(ANY).to_string(),
+                        ComparisonOperator::In => each.unwrap_or(ANY).to_string(),
                         _ => field.to_string(),
                     };
-                    note(parameter, declared);
+                    self.uses.borrow_mut().note(parameter, declared);
                 }
             }
         }
@@ -577,16 +1014,84 @@ pub fn check<S: DocumentStore>(executor: &QueryExecutor<S>, text: &str) -> Resul
     })?;
     let parameters: Vec<String> = crate::parser::query_parameters(&query).into_iter().collect();
     let known = catalogue(executor).unwrap_or_default();
-    let shapes = Shapes { known: &known };
-    let (gives, one) = shapes.gives(&query);
+    if let Some(error) = written_to_no_field(&query, &known) {
+        return Err(Problem::of_error(&error, &known));
+    }
+    let stored = executor
+        .functions()
+        .oql_functions()
+        .into_iter()
+        .filter(|function| !function.library)
+        .map(|function| (function.definition.name.clone(), function.definition.clone()))
+        .collect();
+    let shapes = Shapes {
+        known: &known,
+        stored,
+        uses: Default::default(),
+        inside: Default::default(),
+    };
+    let (gives, one, takes) = shapes.read(&query, &parameters);
     Ok(Checked {
         collection: query.collection.clone(),
         writes: QueryExecutor::<S>::writes(&query),
-        takes: shapes.takes(&query, &parameters),
+        takes,
         parameters,
         gives,
         one,
     })
+}
+
+/// A statement that stores a value in a field its collection's schema does
+/// not have. The engine refuses such a write when it runs, for every row
+/// it is tried on, so it is refused here, in the words a misspelt name
+/// that is read is refused in.
+fn written_to_no_field(query: &OQLQuery, known: &Catalogue) -> Option<OQLError> {
+    let collection = known.collection(&query.collection)?;
+    let mut written: Vec<&str> = Vec::new();
+    for operation in &query.operations {
+        match operation {
+            Operation::Insert(block) => written.extend(block.fields.iter().map(|field| field.name.as_str())),
+            Operation::Upsert(block) => written.extend(block.fields.iter().map(|field| field.name.as_str())),
+            Operation::InsertMany(blocks) => {
+                written.extend(blocks.iter().flat_map(|block| &block.fields).map(|field| field.name.as_str()));
+            }
+            Operation::Update(block) => written.extend(block.fields.iter().map(|field| field.name.as_str())),
+            // Past a step to other rows the collection is another one.
+            Operation::Step(_) | Operation::Walk { .. } | Operation::Select(_) => break,
+            _ => {}
+        }
+    }
+    let name = written
+        .into_iter()
+        .find(|name| !collection.fields.iter().any(|field| field.name == *name))?;
+    let closest = collection
+        .fields
+        .iter()
+        .map(|field| (edit_distance(&field.name, name), &field.name))
+        .filter(|(distance, _)| *distance <= 2)
+        .min()
+        .map(|(_, field)| format!(". Did you mean '{field}'?"))
+        .unwrap_or_default();
+    Some(OQLError::SchemaValidation {
+        message: format!("'{}' has no field '{name}'{closest}", collection.name),
+    })
+}
+
+/// How many letters must be changed, added or dropped to turn one name
+/// into another.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let (left, right): (Vec<char>, Vec<char>) = (left.chars().collect(), right.chars().collect());
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, from) in left.iter().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, to) in right.iter().enumerate() {
+            let next = (before + usize::from(from != to)).min(row[j] + 1).min(row[j + 1] + 1);
+            before = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[right.len()]
 }
 
 /// What is in a database.

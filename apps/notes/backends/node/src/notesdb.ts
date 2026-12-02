@@ -4,7 +4,7 @@
 // as types. A DateTime is a string: RFC 3339 text, as the driver gives it.
 // A reference is the id of the row it points at.
 
-import { many, one, signature, type Client, type Querier, type Row } from "owl-client";
+import { many, one, signature, type Client, type Querier } from "owl-client";
 
 /** The text of the query users. */
 const usersQuery = `users.sort { .name }.select {
@@ -190,8 +190,8 @@ export interface NotesListRow {
   notebook_name: string;
   author: string;
   author_name: string;
-  preview: unknown;
-  stale: unknown;
+  preview: string;
+  stale: boolean;
   done: number;
   todo: number;
   links: number;
@@ -265,7 +265,6 @@ export interface NoteGetRow {
   body: string;
   checklist: { text: string; done: boolean }[];
   created: string;
-  embedding: unknown;
   notebook: string;
   pinned: boolean;
   tags: string[];
@@ -274,12 +273,12 @@ export interface NoteGetRow {
   words: number;
   notebook_name: string;
   author_name: string;
-  stale: unknown;
+  stale: boolean;
   has_vector: boolean;
-  path: unknown;
-  links: unknown;
-  backlinks: unknown;
-  history: unknown;
+  path: { id: string; name: string }[];
+  links: { id: string; kind: string; note: string; title: string }[];
+  backlinks: { id: string; kind: string; note: string; title: string }[];
+  history: { what: string; at: string; who: string }[];
 }
 
 /**
@@ -306,13 +305,13 @@ const noteSimilarQuery = `notes.where { .id == $id }.select {
 /** What the query note_similar takes. */
 export interface NoteSimilarParams {
   id: string;
-  k: unknown;
+  k: number;
 }
 
 /** A row the query note_similar gives. */
 export interface NoteSimilarRow {
   id: string;
-  similar: unknown;
+  similar: { id: string; title: string; notebook: string; score: number }[];
 }
 
 /**
@@ -331,19 +330,27 @@ const noteGraphQuery = `notes.where { .id == $id }.walk(.outgoing.target, $depth
 
 /** What the query note_graph takes. */
 export interface NoteGraphParams {
-  depth: unknown;
+  depth: number;
   id: string;
+}
+
+/** A row the query note_graph gives. */
+export interface NoteGraphRow {
+  id: string;
+  title: string;
+  depth: number;
+  notebook: string;
 }
 
 /**
  * A walk along links between notes, to a depth given as a parameter,
  * with how far each note is.
  *
- * Runs the query note_graph, which reads. Its rows are given as the server wrote them.
+ * Runs the query note_graph, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function noteGraph(db: Querier, p: NoteGraphParams): Promise<Row[]> {
-  return many<Row>(db, noteGraphQuery, { depth: p.depth, id: p.id }, { reads: true });
+export function noteGraph(db: Querier, p: NoteGraphParams): Promise<NoteGraphRow[]> {
+  return many<NoteGraphRow>(db, noteGraphQuery, { depth: p.depth, id: p.id }, { reads: true });
 }
 
 /** The text of the query note_insert. */
@@ -571,7 +578,7 @@ const checklistAddQuery = `notes.where { .id == $id }.update { checklist: .check
 /** What the query checklist_add takes. */
 export interface ChecklistAddParams {
   id: string;
-  text: unknown;
+  text: string;
 }
 
 /** A row the query checklist_add gives. */
@@ -599,7 +606,7 @@ const checklistToggleQuery = `notes.where { .id == $id }.update {
 /** What the query checklist_toggle takes. */
 export interface ChecklistToggleParams {
   id: string;
-  place: unknown;
+  place: number;
 }
 
 /** A row the query checklist_toggle gives. */
@@ -724,19 +731,29 @@ const searchAllQuery = `notes.nearest { field: .embedding, query: $q, metric: "c
 
 /** What the query search_all takes. */
 export interface SearchAllParams {
-  k: unknown;
-  q: unknown;
+  k: number;
+  q: number[];
+}
+
+/** A row the query search_all gives. */
+export interface SearchAllRow {
+  id: string;
+  title: string;
+  notebook: string;
+  author: string;
+  preview: string;
+  score: number;
 }
 
 /**
  * The nearest by meaning, over the whole collection: answered from the
  * vector index.
  *
- * Runs the query search_all, which reads. Its rows are given as the server wrote them.
+ * Runs the query search_all, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function searchAll(db: Querier, p: SearchAllParams): Promise<Row[]> {
-  return many<Row>(db, searchAllQuery, { k: p.k, q: p.q }, { reads: true });
+export function searchAll(db: Querier, p: SearchAllParams): Promise<SearchAllRow[]> {
+  return many<SearchAllRow>(db, searchAllQuery, { k: p.k, q: p.q }, { reads: true });
 }
 
 /** The text of the query search_in_notebook. */
@@ -746,20 +763,30 @@ const searchInNotebookQuery = `notes.where { .notebook == $notebook || .notebook
 
 /** What the query search_in_notebook takes. */
 export interface SearchInNotebookParams {
-  k: unknown;
+  k: number;
   notebook: string;
-  q: unknown;
+  q: number[];
+}
+
+/** A row the query search_in_notebook gives. */
+export interface SearchInNotebookRow {
+  id: string;
+  title: string;
+  notebook: string;
+  author: string;
+  preview: string;
+  score: number;
 }
 
 /**
  * The nearest by meaning among the notes of one notebook and everything
  * below it: a filter first, then the search ranks only what passed.
  *
- * Runs the query search_in_notebook, which reads. Its rows are given as the server wrote them.
+ * Runs the query search_in_notebook, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function searchInNotebook(db: Querier, p: SearchInNotebookParams): Promise<Row[]> {
-  return many<Row>(db, searchInNotebookQuery, { k: p.k, notebook: p.notebook, q: p.q }, { reads: true });
+export function searchInNotebook(db: Querier, p: SearchInNotebookParams): Promise<SearchInNotebookRow[]> {
+  return many<SearchInNotebookRow>(db, searchInNotebookQuery, { k: p.k, notebook: p.notebook, q: p.q }, { reads: true });
 }
 
 /** The text of the query search_words. */
@@ -779,7 +806,7 @@ export interface SearchWordsRow {
   title: string;
   notebook: string;
   author: string;
-  preview: unknown;
+  preview: string;
 }
 
 /**
@@ -795,14 +822,20 @@ export function searchWords(db: Querier, p: SearchWordsParams): Promise<SearchWo
 /** The text of the query tags. */
 const tagsQuery = `notes.tags.group_by { tag: . }.select { tag, n: count() }.sort { .n desc, .tag }`;
 
+/** A row the query tags gives. */
+export interface TagsRow {
+  tag: string;
+  n: number;
+}
+
 /**
  * A step into a list of text makes a row of each tag; `.` is the tag.
  *
- * Runs the query tags, which reads. Its rows are given as the server wrote them.
+ * Runs the query tags, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function tags(db: Querier): Promise<Row[]> {
-  return many<Row>(db, tagsQuery, undefined, { reads: true });
+export function tags(db: Querier): Promise<TagsRow[]> {
+  return many<TagsRow>(db, tagsQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_notebooks. */
@@ -810,14 +843,22 @@ const statsNotebooksQuery = `notes.group_by { notebook: .notebook.name }.select 
   notebook, notes: count(), words: sum(.words), median: median(.words)
 }.sort { .notes desc, .notebook }`;
 
+/** A row the query stats_notebooks gives. */
+export interface StatsNotebooksRow {
+  notebook: string;
+  notes: number;
+  words: number;
+  median: unknown;
+}
+
 /**
  * Groups by a path through a reference, with a median beside the sums.
  *
- * Runs the query stats_notebooks, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_notebooks, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsNotebooks(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsNotebooksQuery, undefined, { reads: true });
+export function statsNotebooks(db: Querier): Promise<StatsNotebooksRow[]> {
+  return many<StatsNotebooksRow>(db, statsNotebooksQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_months. */
@@ -825,15 +866,22 @@ const statsMonthsQuery = `notes.group_by { month: format_date(.created, "%Y-%m")
   month, n, running: so_far().n.sum()
 }`;
 
+/** A row the query stats_months gives. */
+export interface StatsMonthsRow {
+  month: string;
+  n: number;
+  running: unknown;
+}
+
 /**
  * Groups by a date cut to its month, then a running total: `so_far()` is
  * the rows up to this one.
  *
- * Runs the query stats_months, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_months, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsMonths(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsMonthsQuery, undefined, { reads: true });
+export function statsMonths(db: Querier): Promise<StatsMonthsRow[]> {
+  return many<StatsMonthsRow>(db, statsMonthsQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_authors. */
@@ -843,11 +891,11 @@ const statsAuthorsQuery = `users.select { name, notes: .written.count(), words: 
 
 /** A row the query stats_authors gives. */
 export interface StatsAuthorsRow {
-  name: unknown;
-  notes: unknown;
-  words: unknown;
-  tags: unknown;
-  rank: unknown;
+  name: string;
+  notes: number;
+  words: number;
+  tags: number;
+  rank: number;
 }
 
 /**
@@ -871,7 +919,7 @@ export interface StatsLongestRow {
   title: string;
   notebook: string;
   words: number;
-  place: unknown;
+  place: number;
 }
 
 /**
@@ -892,15 +940,22 @@ const statsSharedTagsQuery = `notes {
   select { tag, a: title, b: other.title }
 }.sort { .tag, .a, .b }`;
 
+/** A row the query stats_shared_tags gives. */
+export interface StatsSharedTagsRow {
+  tag: string;
+  a: string;
+  b: string;
+}
+
 /**
  * Captures: every pair of notes, and each tag of the first, kept where
  * the second has the tag too. Two collections joined on a list.
  *
- * Runs the query stats_shared_tags, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_shared_tags, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsSharedTags(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsSharedTagsQuery, undefined, { reads: true });
+export function statsSharedTags(db: Querier): Promise<StatsSharedTagsRow[]> {
+  return many<StatsSharedTagsRow>(db, statsSharedTagsQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_themes. */
@@ -935,25 +990,39 @@ const statsTodosQuery = `notes {
   select { note: id, title, todo: item.text, author: .author.name }
 }.sort { .title, .todo }`;
 
+/** A row the query stats_todos gives. */
+export interface StatsTodosRow {
+  note: string;
+  title: string;
+  todo: string;
+  author: string;
+}
+
 /**
  * A capture over a list inside each row: one row for every open item.
  *
- * Runs the query stats_todos, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_todos, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsTodos(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsTodosQuery, undefined, { reads: true });
+export function statsTodos(db: Querier): Promise<StatsTodosRow[]> {
+  return many<StatsTodosRow>(db, statsTodosQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_progress. */
 const statsProgressQuery = `notes.checklist.group_by { done: .done }.select { done, n: count() }.sort { .done }`;
 
+/** A row the query stats_progress gives. */
+export interface StatsProgressRow {
+  done: boolean;
+  n: number;
+}
+
 /**
- * Runs the query stats_progress, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_progress, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsProgress(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsProgressQuery, undefined, { reads: true });
+export function statsProgress(db: Querier): Promise<StatsProgressRow[]> {
+  return many<StatsProgressRow>(db, statsProgressQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_attention. */
@@ -961,15 +1030,24 @@ const statsAttentionQuery = `notes.where { .pinned }.union(notes.where { stale(.
   id, title, pinned, stale: stale(.updated), updated
 }`;
 
+/** A row the query stats_attention gives. */
+export interface StatsAttentionRow {
+  id: string;
+  title: string;
+  pinned: boolean;
+  stale: boolean;
+  updated: string;
+}
+
 /**
  * Two queries as one set: what is pinned, with what a stored function
  * says has gone stale.
  *
- * Runs the query stats_attention, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_attention, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsAttention(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsAttentionQuery, undefined, { reads: true });
+export function statsAttention(db: Querier): Promise<StatsAttentionRow[]> {
+  return many<StatsAttentionRow>(db, statsAttentionQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_sizes. */
@@ -977,14 +1055,20 @@ const statsSizesQuery = `notes.group_by { size: case { .words > 28 -> "long", .w
   size, n: count()
 }.sort { .n desc, .size }`;
 
+/** A row the query stats_sizes gives. */
+export interface StatsSizesRow {
+  size: string;
+  n: number;
+}
+
 /**
  * A group key worked out by cases.
  *
- * Runs the query stats_sizes, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_sizes, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsSizes(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsSizesQuery, undefined, { reads: true });
+export function statsSizes(db: Querier): Promise<StatsSizesRow[]> {
+  return many<StatsSizesRow>(db, statsSizesQuery, undefined, { reads: true });
 }
 
 /** The text of the query stats_owners. */
@@ -993,14 +1077,20 @@ const statsOwnersQuery = `users {
   select { name, notebook: nb.name }
 }.sort { .name, .notebook }`;
 
+/** A row the query stats_owners gives. */
+export interface StatsOwnersRow {
+  name: string;
+  notebook?: string | null;
+}
+
 /**
  * An optional capture: a user with no notebook still has a row.
  *
- * Runs the query stats_owners, which reads. Its rows are given as the server wrote them.
+ * Runs the query stats_owners, which reads.
  * `db` is a Client, or a Transaction to run it inside one.
  */
-export function statsOwners(db: Querier): Promise<Row[]> {
-  return many<Row>(db, statsOwnersQuery, undefined, { reads: true });
+export function statsOwners(db: Querier): Promise<StatsOwnersRow[]> {
+  return many<StatsOwnersRow>(db, statsOwnersQuery, undefined, { reads: true });
 }
 
 /** The text of the query seeded. */
@@ -1019,48 +1109,53 @@ export function seeded(db: Querier): Promise<SeededRow> {
   return one<SeededRow>(db, seededQuery, undefined, { reads: true });
 }
 
-/** What each query took and gave when this file was written. */
-const made: ReadonlyArray<readonly [name: string, text: string, signature: string]> = [
-  ["users", usersQuery, "takes() gives(id:String, name:String, email:String, joined:DateTime, notes:Integer, notebooks:Integer)"],
-  ["user_upsert", userUpsertQuery, "takes(email:String, id:String, name:String) gives(id:String, name:String, email:String, joined:DateTime) one writes"],
-  ["notebooks", notebooksQuery, "takes() gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime, owner:String, notes:Integer, below:Integer, all_notes:Integer)"],
-  ["notebook_insert", notebookInsertQuery, "takes(id:String, name:String, owner:Ref(users), parent:Optional(Ref(notebooks))) gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime) one writes"],
-  ["notebook_delete", notebookDeleteQuery, "takes(id:String) gives(id:String) one writes"],
-  ["notes_list", notesListQuery, "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:Any, stale:Any, done:Integer, todo:Integer, links:Integer)"],
-  ["notes_count", notesCountQuery, "takes(author:Optional(Ref(users)), notebook:Optional(Ref(notebooks)), pinned:Optional(Boolean), tag:Optional(String)) gives(count:Integer) one"],
-  ["note_get", noteGetQuery, "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, embedding:Any, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Any, has_vector:Boolean, path:Any, links:Any, backlinks:Any, history:Any) one"],
-  ["note_similar", noteSimilarQuery, "takes(id:String, k:Any) gives(id:String, similar:Any) one"],
-  ["note_graph", noteGraphQuery, "takes(depth:Any, id:String) gives rows"],
-  ["note_insert", noteInsertQuery, "takes(author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), embedding:Optional(Vector(64)), id:String, notebook:Ref(notebooks), tags:List(String), title:String, words:Integer) gives(id:String) one writes"],
-  ["note_update", noteUpdateQuery, "takes(body:Optional(String), embedding:Optional(Vector(64)), id:String, notebook:Optional(Ref(notebooks)), title:Optional(String), words:Optional(Integer)) gives(id:String) one writes"],
-  ["note_text", noteTextQuery, "takes(id:String) gives(id:String, title:String, body:String, tags:List(String)) one"],
-  ["note_embedding", noteEmbeddingQuery, "takes(embedding:Optional(Vector(64)), id:String) gives(id:String) one writes"],
-  ["note_delete", noteDeleteQuery, "takes(id:String) gives(id:String, title:String) one writes"],
-  ["note_pin", notePinQuery, "takes(id:String) gives(id:String, pinned:Boolean) one writes"],
-  ["tag_add", tagAddQuery, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"],
-  ["tag_remove", tagRemoveQuery, "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes"],
-  ["checklist_add", checklistAddQuery, "takes(id:String, text:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"],
-  ["checklist_toggle", checklistToggleQuery, "takes(id:String, place:Any) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes"],
-  ["link_insert", linkInsertQuery, "takes(id:String, kind:String, source:Ref(notes), target:Ref(notes)) gives(id:String) one writes"],
-  ["link_delete", linkDeleteQuery, "takes(id:String) gives(id:String) one writes"],
-  ["activity_insert", activityInsertQuery, "takes(id:String, note:Optional(Ref(notes)), what:String, who:Ref(users)) gives(id:String, at:DateTime) one writes"],
-  ["activity_feed", activityFeedQuery, "takes(limit:Integer) gives(id:String, what:String, at:DateTime, who:String, note:Optional(String), title:Optional(String))"],
-  ["search_all", searchAllQuery, "takes(k:Any, q:Any) gives rows"],
-  ["search_in_notebook", searchInNotebookQuery, "takes(k:Any, notebook:Ref(notebooks), q:Any) gives rows"],
-  ["search_words", searchWordsQuery, "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:Any)"],
-  ["tags", tagsQuery, "takes() gives rows"],
-  ["stats_notebooks", statsNotebooksQuery, "takes() gives rows"],
-  ["stats_months", statsMonthsQuery, "takes() gives rows"],
-  ["stats_authors", statsAuthorsQuery, "takes() gives(name:Any, notes:Any, words:Any, tags:Any, rank:Any)"],
-  ["stats_longest", statsLongestQuery, "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Any)"],
-  ["stats_shared_tags", statsSharedTagsQuery, "takes() gives rows"],
-  ["stats_themes", statsThemesQuery, "takes() gives(name:String, nearest_elsewhere:Any)"],
-  ["stats_todos", statsTodosQuery, "takes() gives rows"],
-  ["stats_progress", statsProgressQuery, "takes() gives rows"],
-  ["stats_attention", statsAttentionQuery, "takes() gives rows"],
-  ["stats_sizes", statsSizesQuery, "takes() gives rows"],
-  ["stats_owners", statsOwnersQuery, "takes() gives rows"],
-  ["seeded", seededQuery, "takes() gives(count:Integer) one"],
+/**
+ * The queries of this file, in the order queries.oql has them: the name of
+ * each, its text, and what it took and gave when this file was written, on
+ * one line as `signature` writes it. A program that lists its queries reads
+ * them here, and needs no queries file when it runs.
+ */
+export const queries: ReadonlyArray<{ readonly name: string; readonly text: string; readonly signature: string }> = [
+  { name: "users", text: usersQuery, signature: "takes() gives(id:String, name:String, email:String, joined:DateTime, notes:Integer, notebooks:Integer)" },
+  { name: "user_upsert", text: userUpsertQuery, signature: "takes(email:String, id:String, name:String) gives(id:String, name:String, email:String, joined:DateTime) one writes" },
+  { name: "notebooks", text: notebooksQuery, signature: "takes() gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime, owner:String, notes:Integer, below:Integer, all_notes:Integer)" },
+  { name: "notebook_insert", text: notebookInsertQuery, signature: "takes(id:String, name:String, owner:Ref(users), parent:Optional(Ref(notebooks))) gives(id:String, name:String, parent:Optional(Ref(notebooks)), created:DateTime) one writes" },
+  { name: "notebook_delete", text: notebookDeleteQuery, signature: "takes(id:String) gives(id:String) one writes" },
+  { name: "notes_list", text: notesListQuery, signature: "takes(author:Optional(Ref(users)), limit:Integer, notebook:Optional(Ref(notebooks)), offset:Integer, pinned:Optional(Boolean), tag:Optional(String)) gives(id:String, title:String, pinned:Boolean, tags:List(String), words:Integer, created:DateTime, updated:DateTime, notebook:String, notebook_name:String, author:String, author_name:String, preview:String, stale:Boolean, done:Integer, todo:Integer, links:Integer)" },
+  { name: "notes_count", text: notesCountQuery, signature: "takes(author:Optional(Ref(users)), notebook:Optional(Ref(notebooks)), pinned:Optional(Boolean), tag:Optional(String)) gives(count:Integer) one" },
+  { name: "note_get", text: noteGetQuery, signature: "takes(id:String) gives(id:String, author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), created:DateTime, notebook:Ref(notebooks), pinned:Boolean, tags:List(String), title:String, updated:DateTime, words:Integer, notebook_name:String, author_name:String, stale:Boolean, has_vector:Boolean, path:List({ id: String, name: String }), links:List({ id: String, kind: String, note: String, title: String }), backlinks:List({ id: String, kind: String, note: String, title: String }), history:List({ what: String, at: DateTime, who: String })) one" },
+  { name: "note_similar", text: noteSimilarQuery, signature: "takes(id:String, k:Integer) gives(id:String, similar:List({ id: String, title: String, notebook: String, score: Float })) one" },
+  { name: "note_graph", text: noteGraphQuery, signature: "takes(depth:Integer, id:String) gives(id:String, title:String, depth:Integer, notebook:String)" },
+  { name: "note_insert", text: noteInsertQuery, signature: "takes(author:Ref(users), body:String, checklist:List({ text: String, done: Boolean }), embedding:Optional(Vector(64)), id:String, notebook:Ref(notebooks), tags:List(String), title:String, words:Integer) gives(id:String) one writes" },
+  { name: "note_update", text: noteUpdateQuery, signature: "takes(body:Optional(String), embedding:Optional(Vector(64)), id:String, notebook:Optional(Ref(notebooks)), title:Optional(String), words:Optional(Integer)) gives(id:String) one writes" },
+  { name: "note_text", text: noteTextQuery, signature: "takes(id:String) gives(id:String, title:String, body:String, tags:List(String)) one" },
+  { name: "note_embedding", text: noteEmbeddingQuery, signature: "takes(embedding:Optional(Vector(64)), id:String) gives(id:String) one writes" },
+  { name: "note_delete", text: noteDeleteQuery, signature: "takes(id:String) gives(id:String, title:String) one writes" },
+  { name: "note_pin", text: notePinQuery, signature: "takes(id:String) gives(id:String, pinned:Boolean) one writes" },
+  { name: "tag_add", text: tagAddQuery, signature: "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes" },
+  { name: "tag_remove", text: tagRemoveQuery, signature: "takes(id:String, tag:Any) gives(id:String, tags:List(String)) one writes" },
+  { name: "checklist_add", text: checklistAddQuery, signature: "takes(id:String, text:String) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes" },
+  { name: "checklist_toggle", text: checklistToggleQuery, signature: "takes(id:String, place:Integer) gives(id:String, checklist:List({ text: String, done: Boolean })) one writes" },
+  { name: "link_insert", text: linkInsertQuery, signature: "takes(id:String, kind:String, source:Ref(notes), target:Ref(notes)) gives(id:String) one writes" },
+  { name: "link_delete", text: linkDeleteQuery, signature: "takes(id:String) gives(id:String) one writes" },
+  { name: "activity_insert", text: activityInsertQuery, signature: "takes(id:String, note:Optional(Ref(notes)), what:String, who:Ref(users)) gives(id:String, at:DateTime) one writes" },
+  { name: "activity_feed", text: activityFeedQuery, signature: "takes(limit:Integer) gives(id:String, what:String, at:DateTime, who:String, note:Optional(String), title:Optional(String))" },
+  { name: "search_all", text: searchAllQuery, signature: "takes(k:Integer, q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)" },
+  { name: "search_in_notebook", text: searchInNotebookQuery, signature: "takes(k:Integer, notebook:Ref(notebooks), q:Vector(64)) gives(id:String, title:String, notebook:String, author:String, preview:String, score:Float)" },
+  { name: "search_words", text: searchWordsQuery, signature: "takes(k:Integer, pattern:Any) gives(id:String, title:String, notebook:String, author:String, preview:String)" },
+  { name: "tags", text: tagsQuery, signature: "takes() gives(tag:String, n:Integer)" },
+  { name: "stats_notebooks", text: statsNotebooksQuery, signature: "takes() gives(notebook:String, notes:Integer, words:Integer, median:Any)" },
+  { name: "stats_months", text: statsMonthsQuery, signature: "takes() gives(month:String, n:Integer, running:Any)" },
+  { name: "stats_authors", text: statsAuthorsQuery, signature: "takes() gives(name:String, notes:Integer, words:Integer, tags:Integer, rank:Integer)" },
+  { name: "stats_longest", text: statsLongestQuery, signature: "takes() gives(id:String, title:String, notebook:String, words:Integer, place:Integer)" },
+  { name: "stats_shared_tags", text: statsSharedTagsQuery, signature: "takes() gives(tag:String, a:String, b:String)" },
+  { name: "stats_themes", text: statsThemesQuery, signature: "takes() gives(name:String, nearest_elsewhere:Any)" },
+  { name: "stats_todos", text: statsTodosQuery, signature: "takes() gives(note:String, title:String, todo:String, author:String)" },
+  { name: "stats_progress", text: statsProgressQuery, signature: "takes() gives(done:Boolean, n:Integer)" },
+  { name: "stats_attention", text: statsAttentionQuery, signature: "takes() gives(id:String, title:String, pinned:Boolean, stale:Boolean, updated:DateTime)" },
+  { name: "stats_sizes", text: statsSizesQuery, signature: "takes() gives(size:String, n:Integer)" },
+  { name: "stats_owners", text: statsOwnersQuery, signature: "takes() gives(name:String, notebook:Optional(String))" },
+  { name: "seeded", text: seededQuery, signature: "takes() gives(count:Integer) one" },
 ];
 
 /**
@@ -1071,10 +1166,10 @@ const made: ReadonlyArray<readonly [name: string, text: string, signature: strin
  * it once when the program starts.
  */
 export async function verify(db: Client): Promise<void> {
-  const answers = await Promise.all(made.map(([, text]) => db.check(text)));
+  const answers = await Promise.all(queries.map((query) => db.check(query.text)));
   const changed: string[] = [];
   answers.forEach((checked, index) => {
-    const [name, , was] = made[index]!;
+    const { name, signature: was } = queries[index]!;
     if (!checked.ok) changed.push(`${name}: the server does not accept it: ${checked.problem.message}`);
     else if (signature(checked) !== was) changed.push(`${name}: was ${was}; is ${signature(checked)}`);
   });

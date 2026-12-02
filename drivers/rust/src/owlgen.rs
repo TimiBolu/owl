@@ -14,9 +14,15 @@
 //! request runs. The server is read from `--url` and `--token`, or
 //! `OWL_URL` and `OWL_TOKEN`.
 //!
+//! Names that clash stop it too, and nothing is written: a name given
+//! twice in the file, two queries that would be written under one name,
+//! and a query that would take a name the file has for itself. See
+//! [`clashes`].
+//!
 //! The queries stay in OQL, in the one file every language reads. Nothing
 //! here builds a query.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -79,7 +85,8 @@ impl Settings {
 }
 
 /// Read the queries file, ask the server about each query and write the
-/// Rust file. Nothing is written unless every query is accepted.
+/// Rust file. Nothing is written unless every query is accepted and no
+/// two names clash.
 pub async fn run(settings: &Settings) -> Result<(), Failure> {
     if settings.url.is_empty() {
         return Err("no server: give --url or set OWL_URL to an Owl server that holds the schema".into());
@@ -105,6 +112,8 @@ pub async fn generate(db: &Client, source: &str, path: &str) -> Result<String, F
     if found.is_empty() {
         return Err(format!("{path} has no query: one begins at a line `-- name: <name>`").into());
     }
+    // What can be told from the names alone is told before the server is asked.
+    clash_free(&found, path)?;
     let mut refused = Vec::new();
     for query in &mut found {
         let checked =
@@ -126,6 +135,8 @@ pub async fn generate(db: &Client, source: &str, path: &str) -> Result<String, F
         )
         .into());
     }
+    // The objects inside what a query takes and gives have names too.
+    clash_free(&found, path)?;
     let file = Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(render(&file, &found))
 }
@@ -134,6 +145,8 @@ pub async fn generate(db: &Client, source: &str, path: &str) -> Result<String, F
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
     pub name: String,
+    /// The line of the file its name is on, counted from one.
+    pub line: usize,
     /// The comment that stands above its text, a line at a time.
     pub doc: Vec<String>,
     pub text: String,
@@ -142,15 +155,15 @@ pub struct Query {
 
 /// The queries of a file in the order they are written, each with the
 /// comment that stands above its text. The text of a query is what
-/// [`Queries::parse`] gives for it. What the server says is still to be
-/// asked.
+/// [`Queries::parse`] gives for it. A name given twice is here twice, for
+/// [`clashes`] to refuse. What the server says is still to be asked.
 pub fn read(source: &str) -> Vec<Query> {
     let texts = Queries::parse(source);
     let mut found: Vec<Query> = Vec::new();
     let mut in_comment = false;
-    for line in source.lines() {
+    for (index, line) in source.lines().enumerate() {
         if let Some(name) = line.strip_prefix("-- name:") {
-            found.push(Query { name: name.trim().to_string(), ..Query::default() });
+            found.push(Query { name: name.trim().to_string(), line: index + 1, ..Query::default() });
             in_comment = true;
         } else if let (Some(query), Some(comment), true) = (found.last_mut(), line.strip_prefix("--"), in_comment) {
             query.doc.push(comment.trim().to_string());
@@ -158,15 +171,137 @@ pub fn read(source: &str) -> Vec<Query> {
             in_comment = false;
         }
     }
-    // A name given twice is one query: its first place and its last text.
-    let mut unique: Vec<Query> = Vec::new();
-    for mut query in found {
-        if unique.iter().all(|seen| seen.name != query.name) {
-            query.text = texts.get(&query.name).unwrap_or_default().to_string();
-            unique.push(query);
+    for query in &mut found {
+        query.text = texts.get(&query.name).unwrap_or_default().to_string();
+    }
+    found
+}
+
+/// The names the written file has for itself, which no query may take:
+/// what it declares and what it brings in from elsewhere.
+const OWN: &[(&str, &str)] = &[
+    ("verify", "its check against the schema"),
+    ("QUERIES", "its list of the queries"),
+    ("Client", "a type of the driver"),
+    ("Error", "a type of the driver"),
+    ("Querier", "a type of the driver"),
+    ("QueryOptions", "a type of the driver"),
+    ("DeserializeOwned", "a trait of serde"),
+];
+
+/// Every clash of names among the queries, one line each, naming the
+/// queries. There are three kinds, and each stops owlgen:
+///
+/// - a name given twice in the file;
+/// - two queries that would be written under one name: a function, the
+///   function named with `_as`, the constant of a text, a `Params` or `Row`
+///   struct, or the struct of an object inside one, as `x_as` beside `x`,
+///   or `noteGet` beside `note_get`;
+/// - a query that would take a name the file has for itself, as `verify`.
+///
+/// Two fields of one struct that would be written alike are a clash as
+/// well. Before the server has been asked, only the names that do not
+/// hang on what a query takes and gives are compared.
+pub fn clashes(queries: &[Query]) -> Vec<String> {
+    let mut said = Vec::new();
+    // Who has each name, and as what.
+    let mut taken: HashMap<String, (&str, String)> = HashMap::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    // Two queries that clash are said once, by the first name they share.
+    let mut paired: Vec<(&str, &str)> = Vec::new();
+    for query in queries {
+        let name = query.name.as_str();
+        if let Some(first) = seen.get(name) {
+            said.push(format!("{name} is given twice, at lines {first} and {}", query.line));
+            continue;
+        }
+        seen.insert(name, query.line);
+        for (written, what) in names_of(query, &mut said) {
+            if let Some((_, own)) = OWN.iter().find(|(own, _)| *own == written) {
+                said.push(format!("{name} would be written as {what} `{written}`, which the file has for {own}"));
+                continue;
+            }
+            match taken.get(&written) {
+                Some((other, as_what)) if *other == name => {
+                    said.push(format!("{name} would be written as `{written}` twice: {as_what} and {what}"));
+                }
+                Some((other, _)) if paired.contains(&(*other, name)) => {}
+                Some((other, as_what)) => {
+                    paired.push((*other, name));
+                    said.push(format!(
+                        "{other} and {name} would both be written as `{written}`: {as_what} of {other} and {what} of {name}"
+                    ));
+                }
+                None => {
+                    taken.insert(written, (name, what));
+                }
+            }
         }
     }
-    unique
+    said
+}
+
+/// Stops with every clash among the queries of the file at `path`.
+fn clash_free(queries: &[Query], path: &str) -> Result<(), Failure> {
+    let said = clashes(queries);
+    if said.is_empty() {
+        return Ok(());
+    }
+    Err(format!("names clash in {path}, and nothing is written:\n  {}", said.join("\n  ")).into())
+}
+
+/// Every name a query is written under, with what it names. The `Params`
+/// and `Row` structs are counted whether or not this query has them, so
+/// that a parameter added later cannot bring a clash with it. Fields of
+/// one struct that would be written alike are added to `said`.
+fn names_of(query: &Query, said: &mut Vec<String>) -> Vec<(String, String)> {
+    let (name, checked) = (&query.name, &query.checked);
+    let function = function_name(name);
+    let mut names = vec![
+        (function.trim_start_matches("r#").to_string(), "the function".to_string()),
+        (as_name(&function), "the function named with `_as`".to_string()),
+        (constant(name), "the constant".to_string()),
+    ];
+    let pairs = |fields: &[crate::Typed]| -> Vec<(String, String)> {
+        fields.iter().map(|field| (field.name.clone(), field.of.clone())).collect()
+    };
+    let (params, row) = (format!("{}Params", type_name(name)), format!("{}Row", type_name(name)));
+    let mut structs = Vec::new();
+    inside_of(&params, &pairs(&checked.takes), &mut structs);
+    inside_of(&row, &pairs(checked.gives.as_deref().unwrap_or_default()), &mut structs);
+    for (written, fields) in structs {
+        let what = if written == params {
+            "the struct of parameters"
+        } else if written == row {
+            "the struct of a row"
+        } else {
+            "the struct of an object"
+        };
+        let mut fields_seen: HashMap<String, &str> = HashMap::new();
+        for (field, _) in &fields {
+            let as_field = field_name(field);
+            if let Some(other) = fields_seen.get(&as_field) {
+                said.push(format!("{name}: the fields {other} and {field} would both be `{as_field}` in `{written}`"));
+            } else {
+                fields_seen.insert(as_field, field);
+            }
+        }
+        names.push((written, what.to_string()));
+    }
+    names
+}
+
+/// The struct named `name` with these fields, and after it the structs of
+/// the objects inside it, as [`render`] writes them.
+fn inside_of(name: &str, fields: &[(String, String)], found: &mut Vec<(String, Vec<(String, String)>)>) {
+    let mut inside = Vec::new();
+    for (field, declared) in fields {
+        rust_type(declared, &format!("{name}{}", type_name(field)), &mut inside);
+    }
+    found.push((name.to_string(), fields.to_vec()));
+    for object in inside {
+        inside_of(&object.name, &object.fields, found);
+    }
 }
 
 /// The Rust file for queries the server has described. `file` is the name
@@ -180,9 +315,11 @@ pub fn render(file: &str, queries: &[Query]) -> String {
     for query in queries {
         render_query(&mut out, query);
     }
-    out.push_str("/// What each query took and gave when this file was written: its name, its\n");
-    out.push_str("/// text and its signature.\n");
-    out.push_str("const MADE: &[(&str, &str, &str)] = &[\n");
+    out.push_str("/// The queries, in the order of the file they were read from: for each its\n");
+    out.push_str("/// name, its text, and its signature, which is what it took and gave when\n");
+    out.push_str("/// this file was written. A program that lists its queries reads them here,\n");
+    out.push_str("/// and needs no queries file when it runs.\n");
+    out.push_str("pub const QUERIES: &[(&str, &str, &str)] = &[\n");
     for query in queries {
         let _ = writeln!(out, "    ({:?}, {}, {:?}),", query.name, constant(&query.name), query.checked.signature());
     }
@@ -194,7 +331,7 @@ pub fn render(file: &str, queries: &[Query]) -> String {
 /// schema has moved on, and this file is to be made again. Call it once
 /// when the program starts.
 pub async fn verify(db: &Client) -> Result<(), Error> {
-    owl_client::verify(db, MADE).await
+    owl_client::verify(db, QUERIES).await
 }
 ",
     );
@@ -238,11 +375,7 @@ fn render_query(out: &mut String, query: &Query) {
     };
     out.push_str("/// `db` is a `Client`, or a `Transaction` to run it in a transaction.\n");
 
-    let function = match field_name(name).as_str() {
-        // The name of the check this file ends with.
-        "verify" => "verify_".to_string(),
-        function => function.to_string(),
-    };
+    let function = function_name(name);
     let taken = params.as_ref().map(|params| format!(", p: &{params}")).unwrap_or_default();
     let given = if checked.one { row } else { format!("Vec<{row}>") };
     let call = if checked.one { "one" } else { "many" };
@@ -264,6 +397,14 @@ fn render_query(out: &mut String, query: &Query) {
         "pub async fn {function_as}<T: DeserializeOwned + Send>(db: &impl Querier{taken}) -> Result<{given}, Error> {{"
     );
     let _ = writeln!(out, "    owl_client::{call}(db, {constant}, {arguments}, {options}).await\n}}\n");
+}
+
+/// The name of the function that runs a query: that of the query, written
+/// as Rust writes a function's. Only a word Rust keeps for itself is
+/// changed, `type` into `r#type`: a name the file has for itself, such as
+/// `verify`, is a clash and stops owlgen.
+fn function_name(name: &str) -> String {
+    field_name(name)
 }
 
 /// The name of the function that leaves the row's type to its caller:
@@ -440,7 +581,11 @@ pub fn field_name(name: &str) -> String {
 
 /// The name of the constant that holds a query's text.
 fn constant(name: &str) -> String {
-    format!("{}_QUERY", words(name).join("_").to_ascii_uppercase())
+    let mut out = format!("{}_QUERY", words(name).join("_").to_ascii_uppercase());
+    if out.starts_with(|first: char| first.is_ascii_digit() || first == '_') {
+        out.insert(0, 'X');
+    }
+    out
 }
 
 /// Writes text as a Rust string that needs no escapes.
@@ -536,7 +681,10 @@ mod tests {
             assert_eq!(field_name(name), a_field, "{name}");
         }
         assert_eq!(constant("notes_list"), "NOTES_LIST_QUERY");
-        for (function, with_as) in [("notes_list", "notes_list_as"), ("r#type", "type_as"), ("verify_", "verify_as")] {
+        assert_eq!(constant("2nd"), "X2ND_QUERY");
+        // Only a word Rust keeps for itself is written another way.
+        assert_eq!((function_name("type"), function_name("verify")), ("r#type".to_string(), "verify".to_string()));
+        for (function, with_as) in [("notes_list", "notes_list_as"), ("r#type", "type_as"), ("self_", "self_as")] {
             assert_eq!(as_name(function), with_as, "{function}");
         }
         assert_eq!(literal("notes.count()"), "r\"notes.count()\"");
@@ -549,12 +697,108 @@ mod tests {
         let found = read(
             "-- A file.\n\n-- name: one\n-- What it is for,\n-- on two lines.\nnotes.select { id }\n-- not its doc\n\n-- name: two\r\nnotes.count()\n-- name: one\nnotes.select { title }\n",
         );
-        assert_eq!(found.iter().map(|query| query.name.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        // A name given twice is there twice, with the line of each, to be refused.
+        assert_eq!(found.iter().map(|query| (query.name.as_str(), query.line)).collect::<Vec<_>>(), [("one", 3), ("two", 9), ("one", 11)]);
         assert_eq!(found[0].doc.join(" "), "What it is for, on two lines.");
-        // A name given twice keeps its first place and its last text.
-        assert_eq!(found[0].text, "notes.select { title }");
         assert!(found[1].doc.is_empty());
         assert_eq!(found[1].text, "notes.count()");
+        assert_eq!(clashes(&found), ["one is given twice, at lines 3 and 11"]);
+    }
+
+    /// A query the server accepted, with what it takes and gives.
+    fn asked(name: &str, takes: &[(&str, &str)], gives: &[(&str, &str)]) -> Query {
+        let typed = |fields: &[(&str, &str)]| fields.iter().map(|(name, of)| Typed::new(*name, *of)).collect::<Vec<_>>();
+        Query {
+            name: name.into(),
+            text: format!("{name}.select {{ id }}"),
+            checked: Checked { ok: true, takes: typed(takes), gives: Some(typed(gives)), ..Checked::default() },
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn objects_inside_lists_objects_and_optionals_are_structs() {
+        let query = asked(
+            "notebook_tree",
+            &[("at", "Optional({ x: Float, y: Float })")],
+            &[
+                ("id", "String"),
+                // A select inside a select.
+                ("notes", "List({ id: String, name: String })"),
+                // An object that may not be there, with an object and a list of objects inside it.
+                ("owner", "Optional({ id: String, place: { city: String, tags: List(String) }, marks: List({ n: Integer, by: Optional({ id: String }) }) })"),
+                ("grid", "List(List({ n: Integer }))"),
+            ],
+        );
+        assert_eq!(clashes(std::slice::from_ref(&query)), [] as [String; 0]);
+        let code = render("queries.oql", &[query]);
+        const ROW: &str = "#[derive(Debug, Clone, PartialEq, serde::Deserialize)]\npub struct ";
+        const PARAMS: &str = "#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]\npub struct ";
+        for want in [
+            format!("{PARAMS}NotebookTreeParams {{\n    pub at: Option<NotebookTreeParamsAt>,\n}}"),
+            format!("/// An object inside NotebookTreeParams.\n{PARAMS}NotebookTreeParamsAt {{\n    pub x: f64,\n    pub y: f64,\n}}"),
+            format!(
+                "{ROW}NotebookTreeRow {{\n    pub id: String,\n    pub notes: Vec<NotebookTreeRowNotes>,\n    #[serde(default)]\n    pub owner: Option<NotebookTreeRowOwner>,\n    pub grid: Vec<Vec<NotebookTreeRowGrid>>,\n}}"
+            ),
+            format!("{ROW}NotebookTreeRowNotes {{\n    pub id: String,\n    pub name: String,\n}}"),
+            format!(
+                "/// An object inside NotebookTreeRow.\n{ROW}NotebookTreeRowOwner {{\n    pub id: String,\n    pub place: NotebookTreeRowOwnerPlace,\n    pub marks: Vec<NotebookTreeRowOwnerMarks>,\n}}"
+            ),
+            format!(
+                "/// An object inside NotebookTreeRowOwner.\n{ROW}NotebookTreeRowOwnerPlace {{\n    pub city: String,\n    pub tags: Vec<String>,\n}}"
+            ),
+            format!(
+                "{ROW}NotebookTreeRowOwnerMarks {{\n    pub n: i64,\n    #[serde(default)]\n    pub by: Option<NotebookTreeRowOwnerMarksBy>,\n}}"
+            ),
+            format!("/// An object inside NotebookTreeRowOwnerMarks.\n{ROW}NotebookTreeRowOwnerMarksBy {{\n    pub id: String,\n}}"),
+            format!("{ROW}NotebookTreeRowGrid {{\n    pub n: i64,\n}}"),
+        ] {
+            assert!(code.contains(&want), "the code does not have:\n{want}\n\n{code}");
+        }
+        // Each struct is written once.
+        assert_eq!(code.matches("pub struct ").count(), 9, "{code}");
+    }
+
+    #[test]
+    fn names_that_clash_are_all_said() {
+        let named = |name: &str| asked(name, &[], &[]);
+        let none: [String; 0] = [];
+        assert_eq!(clashes(&[named("notes_list"), named("note_get"), named("type"), named("self")]), none);
+
+        // Two queries under one name: as written, and the `_as` function of one beside the other.
+        assert_eq!(
+            clashes(&[named("x"), named("x_as")]),
+            ["x and x_as would both be written as `x_as`: the function named with `_as` of x and the function of x_as"]
+        );
+        let alike = clashes(&[named("note_get"), named("tags"), named("noteGet")]);
+        // Said once, though every name of the two is the same.
+        assert_eq!(alike, ["note_get and noteGet would both be written as `note_get`: the function of note_get and the function of noteGet"]);
+        let structs = clashes(&[named("a_b"), named("ab"), named("a__b")]);
+        assert_eq!(structs, ["a_b and a__b would both be written as `a_b`: the function of a_b and the function of a__b"]);
+
+        // A name the file has for itself. It is not written another way.
+        assert_eq!(
+            clashes(&[named("tags"), named("verify")]),
+            ["verify would be written as the function `verify`, which the file has for its check against the schema"]
+        );
+        assert_eq!(clashes(&[named("Verify")]).len(), 1);
+        assert_eq!(clashes(&[named("verify_as"), named("queries"), named("client"), named("error")]), none);
+
+        // The struct of an object inside one query's rows, and a struct of another query.
+        let inside = clashes(&[
+            asked("note", &[], &[("id", "String"), ("links_row", "List({ id: String })")]),
+            asked("note_row_links", &[], &[("id", "String")]),
+        ]);
+        assert_eq!(
+            inside,
+            ["note and note_row_links would both be written as `NoteRowLinksRow`: the struct of an object of note and the struct of a row of note_row_links"]
+        );
+        // Before the server is asked nothing is known of the objects, and the same two pass.
+        assert_eq!(clashes(&[named("note"), named("note_row_links")]), none);
+
+        // Two fields of one struct that Rust would write alike.
+        let fields = clashes(&[asked("people", &[], &[("fullName", "String"), ("full_name", "String")])]);
+        assert_eq!(fields, ["people: the fields fullName and full_name would both be `full_name` in `PeopleRow`"]);
     }
 
     #[test]
@@ -580,6 +824,7 @@ mod tests {
     fn the_code_written_is_rust() {
         let query = |name: &str, doc: &[&str], text: &str, checked: Checked| Query {
             name: name.into(),
+            line: 0,
             doc: doc.iter().map(|line| line.to_string()).collect(),
             text: text.into(),
             checked,
@@ -638,6 +883,9 @@ mod tests {
             // A statement that writes is not marked as a read.
             "pub async fn note_pin_as<T: DeserializeOwned + Send>(db: &impl Querier, p: &NotePinParams) -> Result<Vec<T>, Error> {",
             "    owl_client::many(db, NOTE_PIN_QUERY, p, QueryOptions::new()).await",
+            // The queries are there to be listed, in the order of the file, and are what verify asks about.
+            "/// this file was written. A program that lists its queries reads them here,\n/// and needs no queries file when it runs.\npub const QUERIES: &[(&str, &str, &str)] = &[\n    (\"note_get\", NOTE_GET_QUERY, ",
+            "    owl_client::verify(db, QUERIES).await",
             "    (\"tags\", TAGS_QUERY, \"takes() gives rows\"),",
             "    (\"note_pin\", NOTE_PIN_QUERY, \"takes(id:String) gives(id:String) writes\"),",
             "pub async fn verify(db: &Client) -> Result<(), Error> {",

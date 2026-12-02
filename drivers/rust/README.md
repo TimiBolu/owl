@@ -256,15 +256,47 @@ is installed.
   `Boolean` `bool`, `DateTime` a `String` of RFC 3339 text (the driver
   depends on no time library), a reference the `String` id it points at,
   `List(T)` a `Vec`, `Optional(T)` an `Option`, a vector `Vec<f32>`, and an
-  object a struct of its own, named after the field it is in. A type the
-  server cannot tell is `serde_json::Value`, and a query whose rows it
-  cannot tell returns them as `Vec<serde_json::Value>`.
+  object a struct of its own, named after the struct and the field it is
+  in: `OpenOrdersRowItems`. That holds for an object inside a list, inside
+  another object, and for one that may not be there, which is an `Option`
+  of its struct. A type the server cannot tell is `serde_json::Value`, and
+  a query whose rows it cannot tell returns them as
+  `Vec<serde_json::Value>`.
+- **Names that clash stop `owlgen`.** It writes nothing and ends with
+  status 1 when a name is given twice in the queries file, when two
+  queries would be written under one name, or when a query would take a
+  name the file has for itself. The message names both queries:
+
+  ```text
+  owlgen: names clash in queries.oql, and nothing is written:
+    order_count is given twice, at lines 1 and 7
+    orders and orders_as would both be written as `orders_as`: the function named with `_as` of orders and the function of orders_as
+    verify would be written as the function `verify`, which the file has for its check against the schema
+  ```
+
+  What is compared is everything a query is written as: its function, the
+  one named with `_as`, the constant of its text, its `Params` and `Row`
+  structs and the structs of the objects inside them. So `noteGet`
+  clashes with `note_get`, and no query can be called `verify`. No name
+  is changed to make room; only a word Rust keeps for itself is written
+  another way, `type` as `r#type`.
 
 The file also has `verify(&db)`. Call it when the program starts: it asks
 the server about every query again and says which ones the schema no
 longer accepts, or now takes or gives something else, as
 `Error::QueriesChanged`. Then the schema has moved on and the file is to
 be made again.
+
+The queries themselves are in the file too, as `QUERIES`: for each its
+name, its text and its signature, in the order of the queries file. A
+program that lists its queries reads them there and needs no
+`queries.oql` when it runs. `verify` asks about the same list.
+
+```rust
+for (name, text, _signature) in shopdb::QUERIES {
+    println!("{name}: {text}");
+}
+```
 
 `owl_client::many` and `owl_client::one` are what the functions are
 written with, and do the same for a statement you hold yourself.

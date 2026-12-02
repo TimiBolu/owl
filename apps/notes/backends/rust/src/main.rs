@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env();
     let address = format!("127.0.0.1:{}", config.port);
     let owl_url = config.owl_url.clone();
-    let state = AppState::new(config)?;
+    let state = AppState::new(config);
     // Ask Owl whether the queries still fit its schema, and say so now if
     // they do not: a field renamed in the schema is then read in this log,
     // and not found by whoever makes the first request that needs it. The
