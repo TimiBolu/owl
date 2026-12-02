@@ -63,11 +63,19 @@ function PlayHud() {
 }
 
 /** What the engine gave back: rows, nothing, or what it refused. */
-function AnswerCard({ answer, run }: { answer: Answer | null; run: number }) {
+function AnswerCard({ answer, run, alive }: { answer: Answer | null; run: number; alive: boolean }) {
   if (!answer) {
     return (
       <div className="verdict waiting play-verdict">
         <p>The engine is waking up.</p>
+        {/* What the server sent says this until the page's own script takes over. If that
+            script never arrives nothing here can run, so the styles alone show this after
+            a while; the script, once it runs, takes it away. */}
+        {!alive && (
+          <p className="not-alive">
+            This page has not finished loading: part of it did not arrive. <a href="/try">Load it again.</a>
+          </p>
+        )}
       </div>
     );
   }
@@ -138,6 +146,9 @@ export function Playground() {
   const [stopped, setStopped] = useState<Stopped | null>(null);
   // Each try at waking the engine is a new worker.
   const [attempt, setAttempt] = useState(0);
+  // Whether the page's own script is running: not so in what the server sent.
+  const [alive, setAlive] = useState(false);
+  useEffect(() => setAlive(true), []);
   const [run, setRun] = useState(0);
   const [found, setFound] = useState<"new" | "kept" | null>(null);
   // Keep the last words in the bubble while it shrinks away.
@@ -413,7 +424,7 @@ export function Playground() {
                       </div>
                     </div>
                   ) : (
-                    <AnswerCard answer={answer} run={run} />
+                    <AnswerCard answer={answer} run={run} alive={alive} />
                   )}
                 </div>
 

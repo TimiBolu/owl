@@ -688,6 +688,14 @@ h3 { margin: 0 0 10px; font: 800 21px/1.2 var(--body); }
 .fetch-bar { height: 12px; margin-top: 14px; border: 3px solid var(--ink); border-radius: 999px; overflow: hidden; background: var(--paper-2); }
 .fetch-bar i { display: block; height: 100%; background: var(--tape); transition: width .15s linear; }
 .play-again { margin-top: 14px; }
+/* Shown by the styles alone, a while after the page came, if its script has not taken it away. */
+.verdict.waiting p.not-alive {
+  max-height: 0; overflow: hidden; opacity: 0; margin-top: 0;
+  font: 400 14.5px/1.55 var(--mono); color: var(--red);
+  animation: not-alive .4s ease-out 20s forwards;
+}
+.verdict.waiting p.not-alive a { color: inherit; }
+@keyframes not-alive { to { max-height: 8em; opacity: 1; margin-top: 12px; } }
 .stamp-mark {
   position: absolute; top: -17px; right: 18px; transform: rotate(3deg);
   font: 400 18px/1 var(--display); letter-spacing: .06em; text-transform: uppercase;
