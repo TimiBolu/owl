@@ -13,7 +13,8 @@ const crate = join(site, "..", "apps", "owl-wasm");
 const built = join(crate, "pkg-site");
 const served = join(site, "public", "owl");
 
-execFileSync("wasm-pack", ["build", crate, "--target", "web", "--release", "--out-dir", built], { stdio: "inherit" });
+// The `browser` profile, in the workspace's Cargo.toml, is a release build made small.
+execFileSync("wasm-pack", ["build", crate, "--target", "web", "--profile", "browser", "--out-dir", built], { stdio: "inherit" });
 
 // Only what the page loads: the module, the engine, and the few lines of
 // JavaScript the engine calls for the browser's files.
