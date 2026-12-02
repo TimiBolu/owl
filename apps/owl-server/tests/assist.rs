@@ -443,10 +443,113 @@ async fn check_says_what_a_statement_takes_and_gives() {
     assert_eq!(names_and_types(&answer["gives"]), pairs(&[("count", "Integer")]));
     assert_eq!(answer["one"], true);
     let answer = shape(&service, "people.group_by { .level }.select { level, n: count() }").await;
-    assert_eq!(answer["gives"], Value::Null);
+    assert_eq!(names_and_types(&answer["gives"]), pairs(&[("level", "Integer"), ("n", "Integer")]));
+    // Rows from a call are rows this does not describe.
+    assert_eq!(shape(&service, "people.explain()").await["gives"], Value::Null);
     let answer = shape(&service, "people.select { name, twice: .level * 2, half: .level / 2 }").await;
     assert_eq!(
         names_and_types(&answer["gives"]),
         pairs(&[("name", "String"), ("twice", "Integer"), ("half", "Any")])
     );
+}
+
+#[tokio::test]
+async fn check_follows_rows_through_groupings_walks_and_nested_selects() {
+    let service = Service::start(Options::default()).await;
+    service
+        .ok(
+            "/v1/script",
+            json!({ "source": r#"
+                schema tasks { id: String, project: Ref(projects) as tasks, tags: List(String),
+                               steps: List({ text: String, done: Boolean }), hours: Integer, spot: Optional(Vector(3)) }
+                fn long(hours) { hours > 8 }
+                fn short_name(name) { truncate(name, 3) }
+            "# }),
+        )
+        .await;
+    let gives = |answer: &Value| names_and_types(&answer["gives"]);
+
+    // A grouping: its keys, and what is counted and added up.
+    let answer = shape(&service, "tasks.group_by { project: .project.name }.select { project, n: count(), hours: sum(.hours) }").await;
+    assert_eq!(gives(&answer), pairs(&[("project", "String"), ("n", "Integer"), ("hours", "Integer")]));
+    // The elements of a list, grouped.
+    let answer = shape(&service, "tasks.tags.group_by { tag: . }.select { tag, n: count() }").await;
+    assert_eq!(gives(&answer), pairs(&[("tag", "String"), ("n", "Integer")]));
+    let answer = shape(&service, "tasks.steps.group_by { done: .done }.select { done, n: count() }").await;
+    assert_eq!(gives(&answer), pairs(&[("done", "Boolean"), ("n", "Integer")]));
+    // A grouping with no select is rows this does not describe.
+    assert_eq!(shape(&service, "tasks.group_by { .hours }").await["gives"], Value::Null);
+
+    // A walk and a search carry a name of their own.
+    let answer = shape(&service, "people.where { .id == $id }.walk(.manager, $far).select { id, far: ._depth }").await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("far", "Integer")]));
+    assert_eq!(names_and_types(&answer["takes"]), pairs(&[("far", "Integer"), ("id", "String")]));
+    assert_eq!(answer["one"], false);
+    let answer = shape(
+        &service,
+        r#"tasks.nearest { field: .spot, query: $q, metric: "cosine", k: $k }.select { id, score: round(._score, 3) }"#,
+    )
+    .await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("score", "Float")]));
+    assert_eq!(names_and_types(&answer["takes"]), pairs(&[("k", "Integer"), ("q", "Vector(3)")]));
+
+    // A select inside a select is a list of objects; a count is a number.
+    let answer = shape(
+        &service,
+        "projects.select { name, tasks: .tasks.sort { .id }.select { id, hours }, chain: .owner.walk(.manager).select { name }, n: .tasks.count() + 1 }",
+    )
+    .await;
+    assert_eq!(
+        gives(&answer),
+        pairs(&[
+            ("name", "String"),
+            ("tasks", "List({ id: String, hours: Integer })"),
+            ("chain", "List({ name: String })"),
+            ("n", "Integer"),
+        ])
+    );
+
+    // `-name` leaves a field out, and a select after a select reads the first.
+    let answer = shape(&service, "tasks.select { *, -spot, -steps }.select { id, hours }").await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("hours", "Integer")]));
+    let answer = shape(&service, "projects.select { *, -owner }").await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("name", "String")]));
+
+    // A function kept in the database gives what its body gives for what it is called with.
+    let answer = shape(&service, "tasks.select { long: long(.hours), short: short_name(.project.name), odd: short_name(.hours) }").await;
+    assert_eq!(gives(&answer), pairs(&[("long", "Boolean"), ("short", "String"), ("odd", "Any")]));
+
+    // A scoped block's names.
+    let answer = shape(&service, "tasks {\n step in .steps\n tag in .tags\n where { !step.done }\n select { id, todo: step.text, tag } }").await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("todo", "String"), ("tag", "String")]));
+    let answer = shape(&service, "people {\n p? in .owned\n select { name, project: p.name } }").await;
+    assert_eq!(gives(&answer), pairs(&[("name", "String"), ("project", "Optional(String)")]));
+
+    // Rows of a collection with more rows of it; rows of two are not described.
+    let answer = shape(&service, "people.where { .level > 2 }.union(people.where { .level < 1 }).select { id, level }").await;
+    assert_eq!(gives(&answer), pairs(&[("id", "String"), ("level", "Integer")]));
+
+    // Parameters inside what is stored.
+    let answer = shape(&service, r#"tasks.where { .id == $id }.update { steps: .steps + [{ text: $text, done: false }], tags: .tags + [$tag] }"#).await;
+    assert_eq!(names_and_types(&answer["takes"]), pairs(&[("id", "String"), ("tag", "String"), ("text", "String")]));
+}
+
+#[tokio::test]
+async fn check_refuses_a_write_to_a_field_the_schema_does_not_have() {
+    let service = Service::start(Options::default()).await;
+    for query in [
+        r#"people.where { .id == "kim" }.update { nmae: "Kim" }"#,
+        r#"people.insert { id: "zed", nmae: "Zed", level: 1 }"#,
+        r#"people.upsert on id { id: "zed", nmae: "Zed", level: 1 }"#,
+    ] {
+        let answer = service.ok("/v1/check", json!({ "query": query })).await;
+        assert_eq!(answer["ok"], false, "{query} => {answer}");
+        assert_eq!(answer["problem"]["code"], "unknown_name", "{answer}");
+        assert_eq!(answer["problem"]["message"], "'people' has no field 'nmae'. Did you mean 'name'?");
+        assert_eq!(answer["problem"]["suggestion"], "name");
+    }
+    // A write to fields it has passes, as before.
+    let answer = service.ok("/v1/check", json!({ "query": r#"people.where { .id == "kim" }.update { name: "Kim" }"# })).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(service.count("people").await, 3);
 }
