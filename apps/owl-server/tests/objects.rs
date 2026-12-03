@@ -329,3 +329,39 @@ async fn a_reader_started_again_still_has_the_parts_it_fetched() {
     assert_eq!(Service { store, app }.count().await, 200);
     assert_eq!(reader.cached_bytes(), held, "and nothing more had to be fetched");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_is_not_answered_from_a_commit_that_could_not_be_shipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let (bucket, here) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let store = owl_server::open_in_objects_with_wal_replication(
+        &here.path().join("shop.owl"),
+        64 << 20,
+        &ObjectOptions {
+            objects: Objects::Directory(bucket.path().to_path_buf()),
+            role: Role::Writer,
+            cache_bytes: 8 << 20,
+        },
+        true,
+    )
+    .unwrap();
+    let (app, _janitor) = router(store.clone(), Options::default());
+    let writer = Service { store, app };
+    writer.insert(0..10).await;
+    assert_eq!(writer.count().await, 10);
+
+    // Nothing more can be put in the bucket, so the next write is refused.
+    // Its rows are in memory all the same, where a read would find them.
+    std::fs::set_permissions(bucket.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let documents: Vec<Value> = (10..20).map(|n| json!({ "id": format!("n{n:04}"), "n": n })).collect();
+    let (status, body) = writer.post("/v1/insert", json!({ "collection": "notes", "documents": documents })).await;
+    assert_ne!(status, StatusCode::OK, "a write that was not shipped was acknowledged: {body}");
+
+    // A read is refused rather than answered with rows that were never
+    // acknowledged and that a restart would not have.
+    let (status, body) = writer.post("/v1/query", json!({ "query": "notes.count()" })).await;
+    std::fs::set_permissions(bucket.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("could not be made durable"), "{body}");
+}

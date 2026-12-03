@@ -132,3 +132,6 @@ Thumbs.db
 docs/reference_queries/sql/dsb/
 docs/reference_queries/sql/jaffle-shop/
 docs/reference_queries/sql/join-order-benchmark/
+
+# Claude Code session files
+.claude/
