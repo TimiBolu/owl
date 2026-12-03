@@ -89,6 +89,12 @@ pub trait ObjectStore: Send + Sync {
     /// Remove the object only if it is still the one with this mark.
     /// Says whether it was removed.
     fn delete_if(&self, key: &str, expected: &str) -> io::Result<bool>;
+
+    /// How many reads it is worth making at once. One, unless reading is
+    /// a round trip to somewhere else, where several waits can be one.
+    fn at_once(&self) -> usize {
+        1
+    }
 }
 
 fn not_found(key: &str) -> io::Error {
@@ -431,8 +437,23 @@ const BLOCK: u64 = 1 << 20;
 /// block's number.
 const CACHED: &str = ".cached.";
 
+/// What follows a block's bytes in its file: a checksum of them.
+const SUM: usize = 4;
+
+/// When a part is read in order, how many blocks past the one asked for
+/// are fetched with it.
+const AHEAD: u64 = 4;
+
+/// The most blocks fetched with one request, and at one time for one read.
+const RUN: u64 = 8;
+const TOGETHER: usize = 64;
+
 /// Blocks of parts fetched from the object store, kept as files on the
-/// local disk up to a budget, the least recently read dropped first.
+/// local disk up to a budget.
+///
+/// A block not read since it was last passed over is the one dropped: a
+/// read sets a mark and costs no more than that, and making room passes
+/// over the marked blocks once, clearing the marks, before it drops one.
 struct BlockCache {
     local: Arc<dyn FileSystem>,
     directory: PathBuf,
@@ -440,12 +461,50 @@ struct BlockCache {
     held: Mutex<Held>,
 }
 
+/// One block kept.
+struct Kept {
+    /// Its open file. A block found on the disk when the cache was made is
+    /// not opened until it is read.
+    file: Option<Arc<dyn FileHandle>>,
+    len: u64,
+    /// Read since making room last passed over it.
+    read: bool,
+    /// Its bytes are known to be the ones that were fetched: it was kept
+    /// in this run, or was found on the disk and has since been summed.
+    sound: bool,
+}
+
 #[derive(Default)]
 struct Held {
-    blocks: HashMap<(String, u64), (Arc<dyn FileHandle>, u64)>,
-    /// Least recently read first. A block read again is moved to the end.
+    blocks: HashMap<(String, u64), Kept>,
+    /// The order making room goes in: the next to be looked at first.
     order: VecDeque<(String, u64)>,
     bytes: u64,
+}
+
+impl Held {
+    /// Drop blocks until what is held fits, and give the ones dropped.
+    fn fit(&mut self, budget: u64) -> Vec<(String, u64)> {
+        let mut dropped = Vec::new();
+        while self.bytes > budget {
+            let Some(next) = self.order.pop_front() else { break };
+            match self.blocks.get_mut(&next) {
+                // Read since last time: it is passed over once.
+                Some(kept) if kept.read => {
+                    kept.read = false;
+                    self.order.push_back(next);
+                }
+                Some(_) => {
+                    if let Some(kept) = self.blocks.remove(&next) {
+                        self.bytes -= kept.len;
+                    }
+                    dropped.push(next);
+                }
+                None => {}
+            }
+        }
+        dropped
+    }
 }
 
 impl BlockCache {
@@ -453,15 +512,71 @@ impl BlockCache {
         self.directory.join(format!("{key}{CACHED}{block}"))
     }
 
+    /// Whether a block is kept, without counting as a read of it.
+    fn has(&self, key: &str, block: u64) -> bool {
+        self.held.lock().unwrap().blocks.contains_key(&(key.to_string(), block))
+    }
+
+    /// How many blocks the budget has room for.
+    fn room(&self) -> u64 {
+        self.budget / BLOCK
+    }
+
     fn get(&self, key: &str, block: u64) -> Option<Arc<dyn FileHandle>> {
-        let mut held = self.held.lock().unwrap();
         let name = (key.to_string(), block);
-        let handle = held.blocks.get(&name)?.0.clone();
-        if let Some(at) = held.order.iter().position(|other| *other == name) {
-            held.order.remove(at);
+        let (file, len, sound) = {
+            let mut held = self.held.lock().unwrap();
+            let kept = held.blocks.get_mut(&name)?;
+            kept.read = true;
+            (kept.file.clone(), kept.len, kept.sound)
+        };
+        if let (Some(file), true) = (&file, sound) {
+            return Some(file.clone());
         }
-        held.order.push_back(name);
-        Some(handle)
+        // A block from an earlier run. Its file was not synced, so a crash
+        // may have left it short or empty under its name: it is summed
+        // before it is believed, once.
+        let opened = file.or_else(|| {
+            let options = FileOptions {
+                read: true,
+                write: false,
+                create: false,
+                truncate: false,
+                append: false,
+            };
+            self.local.open_with_options(&self.path(key, block), &options).ok().map(Arc::from)
+        });
+        let whole = opened.as_ref().and_then(|file| {
+            let mut bytes = vec![0u8; len as usize + SUM];
+            let mut done = 0;
+            while done < bytes.len() {
+                match file.read_at(&mut bytes[done..], done as u64) {
+                    Ok(count) if count > 0 => done += count,
+                    _ => return None,
+                }
+            }
+            let (block, sum) = bytes.split_at(len as usize);
+            (crc32fast::hash(block).to_le_bytes() == sum).then_some(())
+        });
+        let mut held = self.held.lock().unwrap();
+        match (opened, whole) {
+            (Some(file), Some(())) => {
+                if let Some(kept) = held.blocks.get_mut(&name) {
+                    kept.file = Some(file.clone());
+                    kept.sound = true;
+                }
+                Some(file)
+            }
+            _ => {
+                if let Some(kept) = held.blocks.remove(&name) {
+                    held.bytes -= kept.len;
+                    held.order.retain(|other| *other != name);
+                }
+                drop(held);
+                let _ = self.local.remove(&self.path(key, block));
+                None
+            }
+        }
     }
 
     /// Keep a block. A cache that cannot write to its disk keeps nothing
@@ -481,34 +596,37 @@ impl BlockCache {
         let Ok(mut file) = self.local.open_with_options(&path, &options) else {
             return;
         };
-        let mut done = 0;
-        while done < bytes.len() {
-            match file.write(&bytes[done..]) {
-                Ok(count) if count > 0 => done += count,
-                _ => {
-                    let _ = self.local.remove(&path);
-                    return;
+        let sum = crc32fast::hash(bytes).to_le_bytes();
+        for part in [bytes, &sum[..]] {
+            let mut done = 0;
+            while done < part.len() {
+                match file.write(&part[done..]) {
+                    Ok(count) if count > 0 => done += count,
+                    _ => {
+                        let _ = self.local.remove(&path);
+                        return;
+                    }
                 }
             }
         }
         let _ = file.flush();
 
-        let mut dropped = Vec::new();
-        {
+        let dropped = {
             let mut held = self.held.lock().unwrap();
             let name = (key.to_string(), block);
-            if held.blocks.insert(name.clone(), (Arc::from(file), bytes.len() as u64)).is_none() {
-                held.order.push_back(name);
-                held.bytes += bytes.len() as u64;
+            let kept = Kept {
+                file: Some(Arc::from(file)),
+                len: bytes.len() as u64,
+                read: false,
+                sound: true,
+            };
+            match held.blocks.insert(name.clone(), kept) {
+                Some(before) => held.bytes -= before.len,
+                None => held.order.push_back(name),
             }
-            while held.bytes > self.budget {
-                let Some(oldest) = held.order.pop_front() else { break };
-                if let Some((_, len)) = held.blocks.remove(&oldest) {
-                    held.bytes -= len;
-                    dropped.push(oldest);
-                }
-            }
-        }
+            held.bytes += bytes.len() as u64;
+            held.fit(self.budget)
+        };
         for (key, block) in dropped {
             let _ = self.local.remove(&self.path(&key, block));
         }
@@ -520,8 +638,8 @@ impl BlockCache {
             let mut held = self.held.lock().unwrap();
             let names: Vec<_> = held.blocks.keys().filter(|(other, _)| other == key).cloned().collect();
             for name in &names {
-                if let Some((_, len)) = held.blocks.remove(name) {
-                    held.bytes -= len;
+                if let Some(kept) = held.blocks.remove(name) {
+                    held.bytes -= kept.len;
                 }
             }
             held.order.retain(|(other, _)| other != key);
@@ -548,22 +666,58 @@ pub struct PartCache(Arc<BlockCache>);
 
 impl PartCache {
     /// A cache in `directory` on `local` that holds at most `bytes`.
-    /// Blocks an earlier run left there are dropped: this run does not
-    /// know them, and the cache must hold what it counts.
+    ///
+    /// The blocks an earlier run left there are kept, so that a node
+    /// started again does not fetch again what it had: a part put by a
+    /// writer with a claim is named with that writer's number and is never
+    /// put again under the name, so a block of it is true for as long as
+    /// the name is. Each is summed the first time it is read, since a
+    /// crash may have left its file short. Blocks of a part put without a
+    /// claim, whose name can be put again, are dropped as they always
+    /// were, and so is anything over the budget.
     pub fn new(local: Arc<dyn FileSystem>, directory: impl Into<PathBuf>, bytes: u64) -> io::Result<Self> {
         let directory = directory.into();
         local.create_dir_all(&directory)?;
-        for path in local.list_dir(&directory)? {
-            let cached = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains(CACHED));
-            if cached {
-                let _ = local.remove(&path);
+        let mut held = Held::default();
+        let mut found = local.list_dir(&directory)?;
+        found.sort();
+        for path in found {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some((key, block)) = name.rsplit_once(CACHED) else {
+                continue;
+            };
+            let size = local.file_size(&path).unwrap_or(0);
+            let known = key.contains('~') && size > SUM as u64 && size <= BLOCK + SUM as u64;
+            match (known, block.parse::<u64>()) {
+                (true, Ok(block)) => {
+                    let len = size - SUM as u64;
+                    held.blocks.insert(
+                        (key.to_string(), block),
+                        Kept {
+                            file: None,
+                            len,
+                            read: false,
+                            sound: false,
+                        },
+                    );
+                    held.order.push_back((key.to_string(), block));
+                    held.bytes += len;
+                }
+                _ => {
+                    let _ = local.remove(&path);
+                }
             }
+        }
+        for (key, block) in held.fit(bytes) {
+            let _ = local.remove(&directory.join(format!("{key}{CACHED}{block}")));
         }
         Ok(Self(Arc::new(BlockCache {
             local,
             directory,
             budget: bytes,
-            held: Mutex::new(Held::default()),
+            held: Mutex::new(held),
         })))
     }
 
@@ -595,9 +749,82 @@ struct RemotePart {
     objects: Arc<dyn ObjectStore>,
     cache: Arc<BlockCache>,
     position: u64,
+    /// The block after the last one read, to tell a part read in order.
+    next: AtomicU64,
 }
 
 impl RemotePart {
+    /// The bytes of `count` blocks from `first`, in one read.
+    fn fetch(&self, first: u64, count: u64) -> io::Result<Vec<u8>> {
+        let start = first * BLOCK;
+        let mut bytes = vec![0u8; (count * BLOCK).min(self.len - start) as usize];
+        let mut fetched = 0;
+        while fetched < bytes.len() {
+            let got = self.objects.read_at(&self.key, start + fetched as u64, &mut bytes[fetched..])?;
+            if got == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("'{}' is shorter in the object store than it was", self.key),
+                ));
+            }
+            fetched += got;
+        }
+        Ok(bytes)
+    }
+
+    /// Fetch the blocks of a read that are not kept, together: blocks
+    /// next to one another with one request, and several requests at once
+    /// where the object store takes them. A read of many blocks, or of a
+    /// part in order, is then a few round trips and not one for each
+    /// block.
+    ///
+    /// What is fetched is kept, in order and by this thread, and the read
+    /// then finds it. A fetch that fails here is left to the read itself,
+    /// which fetches what it must have and says what went wrong.
+    fn fetch_together(&self, first: u64, last: u64) {
+        // No more than the cache can hold beside the block being read.
+        let room = self.cache.room().saturating_sub(1).min(TOGETHER as u64);
+        if room < 2 {
+            return;
+        }
+        let missing: Vec<u64> = (first..=last)
+            .filter(|block| !self.cache.has(&self.key, *block))
+            .take(room as usize)
+            .collect();
+        if missing.len() < 2 {
+            return;
+        }
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for block in missing {
+            match runs.last_mut() {
+                Some((start, count)) if *start + *count == block && *count < RUN => *count += 1,
+                _ => runs.push((block, 1)),
+            }
+        }
+        let at_once = self.objects.at_once().max(1);
+        let mut fetched: Vec<Option<Vec<u8>>> = Vec::with_capacity(runs.len());
+        for group in runs.chunks(at_once) {
+            match group {
+                [(start, count)] => fetched.push(self.fetch(*start, *count).ok()),
+                _ => std::thread::scope(|scope| {
+                    let asked: Vec<_> = group
+                        .iter()
+                        .map(|(start, count)| scope.spawn(move || self.fetch(*start, *count).ok()))
+                        .collect();
+                    for one in asked {
+                        fetched.push(one.join().ok().flatten());
+                    }
+                }),
+            }
+        }
+        for ((start, _), bytes) in runs.iter().zip(fetched) {
+            let Some(bytes) = bytes else { continue };
+            for (index, block) in bytes.chunks(BLOCK as usize).enumerate() {
+                self.cache.keep(&self.key, start + index as u64, block);
+            }
+        }
+    }
+
     /// Read from one block, fetching it if it is not kept.
     fn read_block(&self, block: u64, within: u64, buffer: &mut [u8]) -> io::Result<usize> {
         if let Some(file) = self.cache.get(&self.key, block) {
@@ -617,19 +844,7 @@ impl RemotePart {
                 return Ok(done);
             }
         }
-        let start = block * BLOCK;
-        let mut bytes = vec![0u8; BLOCK.min(self.len - start) as usize];
-        let mut fetched = 0;
-        while fetched < bytes.len() {
-            let count = self.objects.read_at(&self.key, start + fetched as u64, &mut bytes[fetched..])?;
-            if count == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("'{}' is shorter in the object store than it was", self.key),
-                ));
-            }
-            fetched += count;
-        }
+        let bytes = self.fetch(block, 1)?;
         let count = buffer.len().min(bytes.len() - within as usize);
         buffer[..count].copy_from_slice(&bytes[within as usize..within as usize + count]);
         self.cache.keep(&self.key, block, &bytes);
@@ -645,6 +860,17 @@ impl FileHandle for RemotePart {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if !buf.is_empty() && offset < self.len {
+            let end = (offset + buf.len() as u64).min(self.len);
+            let (first, last) = (offset / BLOCK, (end - 1) / BLOCK);
+            // A read that begins where the last one ended is a part being
+            // read in order, and the blocks after it are wanted next. They
+            // are fetched when the one just after is not yet kept, so a
+            // few at a time and not one more with every read.
+            let in_order = self.next.swap(last + 1, Ordering::Relaxed) == first;
+            let ahead = if in_order && !self.cache.has(&self.key, last + 1) { AHEAD } else { 0 };
+            self.fetch_together(first, (last + ahead).min((self.len - 1) / BLOCK));
+        }
         let mut done = 0;
         while done < buf.len() && offset + (done as u64) < self.len {
             let at = offset + done as u64;
@@ -1563,6 +1789,7 @@ impl ObjectFileSystem {
             objects: self.objects.clone(),
             cache: self.cache.clone(),
             position: 0,
+            next: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -2788,6 +3015,200 @@ mod tests {
         );
         // The first copy is untouched by the second.
         assert_eq!(codes(&first), (0..=300).collect::<Vec<_>>());
+    }
+
+    /// A part of `blocks` megabytes in the store, each byte told from its
+    /// place, and a way to read it through a cache on `machine`.
+    fn remote_part(blocks: u64) -> (Arc<MemoryObjectStore>, Vec<u8>) {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let bytes: Vec<u8> = (0..blocks * BLOCK + 777).map(|at| (at % 251) as u8 ^ (at / BLOCK) as u8).collect();
+        objects.put("shop.owl.part.7~3", &mut &bytes[..], bytes.len() as u64).unwrap();
+        (objects, bytes)
+    }
+
+    fn through(objects: &Arc<dyn ObjectStore>, cache: &PartCache, key: &str, len: u64) -> RemotePart {
+        RemotePart {
+            key: key.to_string(),
+            len,
+            objects: objects.clone(),
+            cache: cache.0.clone(),
+            position: 0,
+            next: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn read_whole(part: &RemotePart, step: usize) -> Vec<u8> {
+        let mut out = vec![0u8; part.len as usize];
+        let mut at = 0;
+        while at < out.len() {
+            let room = step.min(out.len() - at);
+            let count = part.read_at(&mut out[at..at + room], at as u64).unwrap();
+            assert!(count > 0);
+            at += count;
+        }
+        out
+    }
+
+    #[test]
+    fn a_cache_made_again_still_has_its_blocks() {
+        let (memory, bytes) = remote_part(6);
+        let objects: Arc<dyn ObjectStore> = memory.clone();
+        let machine = Arc::new(SimulatedFileSystem::new(880));
+        let cache = PartCache::new(machine.clone(), "cache", 32 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        assert_eq!(read_whole(&part, 300_000), bytes);
+        let (held, fetched) = (cache.bytes(), memory.reads());
+        assert_eq!(held, bytes.len() as u64);
+        drop((part, cache));
+
+        // The node starts again. Its cache has what it had, and the part is
+        // read without one request to the store.
+        let cache = PartCache::new(machine.clone(), "cache", 32 << 20).unwrap();
+        assert_eq!(cache.bytes(), held);
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        assert_eq!(read_whole(&part, 300_000), bytes);
+        assert_eq!(memory.reads(), fetched, "nothing was fetched again");
+
+        // Made again with room for less, it keeps what fits and no more.
+        drop((part, cache));
+        let cache = PartCache::new(machine, "cache", 2 << 20).unwrap();
+        assert!(cache.bytes() <= 2 << 20 && cache.bytes() > 0, "{}", cache.bytes());
+    }
+
+    #[test]
+    fn a_block_a_crash_left_short_is_fetched_again_and_one_without_a_claim_is_dropped() {
+        let (memory, bytes) = remote_part(3);
+        memory.put("shop.owl.part.9", &mut &bytes[..], bytes.len() as u64).unwrap();
+        let objects: Arc<dyn ObjectStore> = memory.clone();
+        let machine = Arc::new(SimulatedFileSystem::new(881));
+        let cache = PartCache::new(machine.clone(), "cache", 32 << 20).unwrap();
+        for key in ["shop.owl.part.7~3", "shop.owl.part.9"] {
+            assert_eq!(read_whole(&through(&objects, &cache, key, bytes.len() as u64), 1 << 20), bytes);
+        }
+        drop(cache);
+
+        // Power is lost, and a block's file is there with half its bytes.
+        let torn = Path::new("cache").join(format!("shop.owl.part.7~3{CACHED}1"));
+        let options = FileOptions { read: true, write: true, create: false, truncate: false, append: false };
+        machine.open_with_options(&torn, &options).unwrap().set_len(BLOCK / 2).unwrap();
+        // And another has every byte but one as it was.
+        let wrong = Path::new("cache").join(format!("shop.owl.part.7~3{CACHED}2"));
+        machine.open_with_options(&wrong, &options).unwrap().write_at(&[0xff], 12).unwrap();
+
+        let cache = PartCache::new(machine.clone(), "cache", 32 << 20).unwrap();
+        // The part put without a claim can be put again under its name, so
+        // nothing of it is believed.
+        assert!(!cache.0.has("shop.owl.part.9", 0));
+        assert!(cache.0.has("shop.owl.part.7~3", 0));
+        let before = memory.reads();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        assert_eq!(read_whole(&part, 100_000), bytes, "what is read is what is in the store");
+        assert_eq!(memory.reads(), before + 2, "the two blocks that were not sound, and no other");
+        // What was fetched again is sound, and is kept.
+        assert_eq!(read_whole(&part, 100_000), bytes);
+        assert_eq!(memory.reads(), before + 2);
+    }
+
+    #[test]
+    fn making_room_drops_a_block_not_read_lately() {
+        let (memory, bytes) = remote_part(5);
+        let objects: Arc<dyn ObjectStore> = memory.clone();
+        let cache = PartCache::new(Arc::new(SimulatedFileSystem::new(882)), "cache", 3 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        let mut one = [0u8; 1];
+        for block in [0, 1, 2] {
+            part.read_block(block, 0, &mut one).unwrap();
+        }
+        // The first is read again, and then there is one more than fits.
+        part.read_block(0, 5, &mut one).unwrap();
+        part.read_block(3, 0, &mut one).unwrap();
+        let kept: Vec<u64> = (0..5).filter(|block| cache.0.has("shop.owl.part.7~3", *block)).collect();
+        assert_eq!(kept, [0, 2, 3], "the one read again was passed over, and the next was dropped");
+        assert!(cache.bytes() <= 3 << 20);
+    }
+
+    #[test]
+    fn a_part_read_in_order_is_fetched_several_blocks_to_a_request() {
+        let (memory, bytes) = remote_part(20);
+        let objects: Arc<dyn ObjectStore> = memory.clone();
+        let cache = PartCache::new(Arc::new(SimulatedFileSystem::new(883)), "cache", 64 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        let before = memory.reads();
+        assert_eq!(read_whole(&part, 64 * 1024), bytes);
+        let requests = memory.reads() - before;
+        assert!(requests <= 8, "{requests} requests for 21 blocks read in order");
+
+        // A read of many blocks at once asks for them eight to a request.
+        let cache = PartCache::new(Arc::new(SimulatedFileSystem::new(884)), "cache", 64 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        let before = memory.reads();
+        assert_eq!(read_whole(&part, 16 << 20), bytes);
+        let requests = memory.reads() - before;
+        assert!(requests <= 4, "{requests} requests for 21 blocks read sixteen at a time");
+
+        // With a cache that holds one block, it is one block to a request,
+        // as it has to be.
+        let cache = PartCache::new(Arc::new(SimulatedFileSystem::new(885)), "cache", 1 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        assert_eq!(read_whole(&part, 64 * 1024), bytes);
+    }
+
+    /// A store where a read takes a while and several may be made at once.
+    struct Far {
+        near: Arc<MemoryObjectStore>,
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ObjectStore for Far {
+        fn put(&self, key: &str, source: &mut dyn Read, len: u64) -> io::Result<()> {
+            self.near.put(key, source, len)
+        }
+        fn read_at(&self, key: &str, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let read = self.near.read_at(key, offset, buffer);
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            read
+        }
+        fn len(&self, key: &str) -> io::Result<Option<u64>> {
+            self.near.len(key)
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.near.delete(key)
+        }
+        fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+            self.near.list(prefix)
+        }
+        fn version(&self, key: &str) -> io::Result<Option<String>> {
+            self.near.version(key)
+        }
+        fn put_if(&self, key: &str, source: &mut dyn Read, len: u64, expected: Option<&str>) -> io::Result<Option<String>> {
+            self.near.put_if(key, source, len, expected)
+        }
+        fn delete_if(&self, key: &str, expected: &str) -> io::Result<bool> {
+            self.near.delete_if(key, expected)
+        }
+        fn at_once(&self) -> usize {
+            4
+        }
+    }
+
+    #[test]
+    fn a_store_that_is_far_away_is_asked_for_several_runs_at_once() {
+        let (memory, bytes) = remote_part(40);
+        let far = Arc::new(Far { near: memory.clone(), now: Default::default(), most: Default::default() });
+        let objects: Arc<dyn ObjectStore> = far.clone();
+        let cache = PartCache::new(Arc::new(SimulatedFileSystem::new(886)), "cache", 128 << 20).unwrap();
+        let part = through(&objects, &cache, "shop.owl.part.7~3", bytes.len() as u64);
+        let before = memory.reads();
+        assert_eq!(read_whole(&part, 64 << 20), bytes);
+        let requests = memory.reads() - before;
+        // Counted, not timed: how long it takes depends on what else the
+        // machine is doing.
+        assert_eq!(far.most.load(Ordering::SeqCst), 4, "as many at once as the store takes, and no more");
+        assert!(requests <= 7, "{requests} requests for 41 blocks, where one each would be 41");
     }
 
     #[test]

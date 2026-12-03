@@ -93,6 +93,13 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// all the same.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> io::Result<Response>;
+
+    /// Whether a request that failed should wait before it is sent again.
+    /// It should over a network, where what failed is as likely as not a
+    /// service asking for less; a stand-in for one answers at once.
+    fn waits_between_tries(&self) -> bool {
+        true
+    }
 }
 
 /// Where the objects are and who is asking.
@@ -223,7 +230,16 @@ impl S3ObjectStore {
     fn send(&self, request: &Request) -> io::Result<(Response, bool)> {
         let mut unanswered = false;
         let mut last = String::from("no answer");
-        for _ in 0..self.config.attempts.max(1) {
+        for tried in 0..self.config.attempts.max(1) {
+            // A request sent again at once meets what it met: a service
+            // that answered 503 to say slow down is asked again in the
+            // same instant, by every caller it said it to. So each try
+            // after the first waits, longer each time, and by an amount
+            // of its own so that callers do not all come back together.
+            if tried > 0 && self.transport.waits_between_tries() {
+                let most = std::time::Duration::from_millis(50u64 << (tried - 1).min(5));
+                std::thread::sleep(most.mul_f64(0.5 + rand::random::<f64>() / 2.0));
+            }
             let mut signed = request.clone();
             sign(&mut signed, &self.config, &amz_date((self.clock)()));
             let response = match self.transport.send(&signed) {
@@ -418,6 +434,11 @@ impl S3ObjectStore {
 }
 
 impl ObjectStore for S3ObjectStore {
+    /// Each read is a request to the service and most of it is waiting.
+    fn at_once(&self) -> usize {
+        8
+    }
+
     fn put(&self, key: &str, source: &mut dyn Read, len: u64) -> io::Result<()> {
         self.put_object(key, source, len, Condition::None).map(|_| ())
     }
@@ -1056,6 +1077,11 @@ impl SimulatedS3 {
 }
 
 impl Transport for SimulatedS3 {
+    /// It answers at once, so there is nothing to wait for.
+    fn waits_between_tries(&self) -> bool {
+        false
+    }
+
     fn send(&self, request: &Request) -> io::Result<Response> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         // A request that is not signed, or whose body is not the one it
@@ -1287,6 +1313,43 @@ mod tests {
     /// The case the token is for: a put that must happen once, whose
     /// answer is lost. Tried again it is refused, and that refusal must
     /// not be read as someone else's write.
+    /// A request that fails is sent again after a wait, a longer one each
+    /// time; a stand-in that answers at once is not waited for.
+    #[test]
+    fn a_request_sent_again_waits_first_over_a_network_and_not_in_a_test() {
+        struct Fails {
+            s3: SimulatedS3,
+            left: Mutex<u32>,
+            waits: bool,
+        }
+        impl Transport for Fails {
+            fn send(&self, request: &Request) -> io::Result<Response> {
+                let mut left = self.left.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
+                }
+                self.s3.send(request)
+            }
+            fn waits_between_tries(&self) -> bool {
+                self.waits
+            }
+        }
+        let took = |waits: bool| {
+            let transport = Arc::new(Fails { s3: SimulatedS3::new("owl-test", false, 31), left: Mutex::new(2), waits });
+            let config = S3Config::aws("owl-test", "us-east-1", "key", "secret");
+            let store = S3ObjectStore::new(config, transport, Arc::new(|| 1_700_000_000), 31);
+            let began = std::time::Instant::now();
+            store.put("a", &mut &b"one"[..], 3).unwrap();
+            began.elapsed()
+        };
+        // Two failures: a wait of 25 to 50 ms, then one of 50 to 100.
+        let waited = took(true);
+        assert!(waited >= std::time::Duration::from_millis(75), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+        assert!(took(false) < std::time::Duration::from_millis(60));
+    }
+
     #[test]
     fn a_conditional_put_whose_answer_was_lost_is_known_to_have_happened() {
         struct LosesOne {

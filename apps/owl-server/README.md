@@ -328,7 +328,14 @@ directory of its own, and removes one once two newer ones have been
 fetched. A request under way when a newer one is swapped in finishes
 against the copy it began with.
 The parts it has read from the bucket are cached in one place for all of
-them, so a newer publication reads again only what is new.
+them, so a newer publication reads again only what is new. The cache is
+kept when the server stops: started again, a reader has what it had
+fetched, and each block is checked against a sum of its bytes the first
+time it is read, so one a crash cut short is fetched again. Blocks that
+are wanted together are asked for together, up to eight megabytes to a
+request and eight requests at once, and a part read in order is fetched a
+few blocks ahead. A request the bucket refuses or does not answer is sent
+again after a wait that doubles each time.
 
 With both timers, a reader is behind the writer by at most about the two
 intervals added together, plus the time to publish and fetch.
