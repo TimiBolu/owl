@@ -187,7 +187,7 @@ async fn main() -> Result<()> {
         (Some(objects), _) => {
             let store = match objects.role {
                 Role::Reader => {
-                    let (opened, store) =
+                    let (mut opened, store) =
                         Reader::open(&arguments.data, max_size, objects).map_err(|error| anyhow!(error))?;
                     if arguments.replicate_wal {
                         let _ = opened.catch_up(&store);

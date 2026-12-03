@@ -95,6 +95,125 @@ pub trait ObjectStore: Send + Sync {
     fn at_once(&self) -> usize {
         1
     }
+
+    /// The whole of a small object and its mark, read together; or, given
+    /// the mark the caller last saw, word that it is still that object.
+    ///
+    /// It is what following a pointer asks again and again. Made of the
+    /// other reads it is four of them: the mark, the length, the bytes,
+    /// and the mark once more to know the bytes are that object's. A
+    /// store that is a request away answers it in one, and answers that
+    /// nothing has changed without sending the object.
+    fn whole(&self, key: &str, unless: Option<&str>) -> io::Result<Whole> {
+        loop {
+            let Some(mark) = self.version(key)? else {
+                return Ok(Whole::Gone);
+            };
+            if unless == Some(mark.as_str()) {
+                return Ok(Whole::Same);
+            }
+            let Some(len) = self.len(key)? else {
+                continue;
+            };
+            let mut bytes = vec![0u8; len as usize];
+            let mut read = 0;
+            while read < bytes.len() {
+                match self.read_at(key, read as u64, &mut bytes[read..])? {
+                    0 => break,
+                    count => read += count,
+                }
+            }
+            bytes.truncate(read);
+            // The mark is of what was read only if it has not moved.
+            if self.version(key)?.as_deref() == Some(mark.as_str()) {
+                return Ok(Whole::Is(bytes, mark));
+            }
+        }
+    }
+}
+
+/// One that follows a database in an object store: it remembers the
+/// pointer as it last read it, so that looking again, when nothing has
+/// been published or claimed since, asks the store only whether the
+/// pointer has moved.
+#[derive(Default)]
+pub struct Follower {
+    known: Option<(Published, String)>,
+    /// The pointer was read by `newest` and nothing has used that yet:
+    /// the catching up that follows need not ask about it again.
+    looked: bool,
+}
+
+impl Follower {
+    /// The newest publication of `database`, if it has been published.
+    pub fn newest(&mut self, objects: &dyn ObjectStore, database: &str) -> io::Result<Option<Published>> {
+        self.looked = false;
+        self.known = Published::with_mark_unless(objects, database, self.known.as_ref())?;
+        self.looked = true;
+        Ok(self.known.as_ref().map(|(published, _)| published.clone()).filter(|published| published.number > 0))
+    }
+
+    /// Bring a read-only copy up to the last commit shipped to `objects`,
+    /// as [`ObjectFileSystem::catch_up_reader`] does.
+    ///
+    /// When there is nothing new this is two requests: whether the
+    /// pointer has moved, and the names of the pieces of log. Each new
+    /// piece is one more, and the pointer is asked about once again
+    /// before anything is applied. Straight after [`Follower::newest`]
+    /// the pointer it read is used, which saves the first request.
+    pub fn catch_up(
+        &mut self,
+        objects: &dyn ObjectStore,
+        database: &str,
+        store: &super::store::RustStore,
+    ) -> OQLResult<u64> {
+        let failed = |what: &str, error: io::Error| OQLError::storage_error(&format!("{what}: {error}"), None);
+        let current_lsn = store.committed_lsn();
+        if !std::mem::take(&mut self.looked) {
+            self.known = Published::with_mark_unless(objects, database, self.known.as_ref())
+                .map_err(|error| failed("read the pointer", error))?;
+        }
+        let Some((pointer, mark)) = &self.known else {
+            return Ok(current_lsn);
+        };
+        if pointer.log_starts.iter().any(|start| start.after.is_none()) {
+            return Ok(current_lsn);
+        }
+        let frames = shipped_frames(objects, database, &pointer.log_starts, current_lsn)
+            .map_err(|error| failed("read WAL chunks", error))?;
+        let mut next = current_lsn + 1;
+        let mut bytes = Vec::new();
+        while let Some((_, frame)) = frames.get(&next) {
+            bytes.extend_from_slice(frame);
+            next += 1;
+        }
+        if bytes.is_empty() {
+            return Ok(current_lsn);
+        }
+        // Which pieces count was read off the pointer. If it moved while
+        // they were read, a writer may have taken over and what counts is
+        // no longer that: nothing is applied, and the next look reads the
+        // pointer afresh.
+        let unmoved = objects
+            .whole(&Published::pointer(database), Some(mark.as_str()))
+            .map_err(|error| failed("read the pointer", error))?;
+        if unmoved != Whole::Same {
+            self.known = None;
+            return Ok(current_lsn);
+        }
+        store.apply_wal_chunk(&bytes)
+    }
+}
+
+/// What reading a whole object found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whole {
+    /// Nothing is there.
+    Gone,
+    /// It is still the object with the mark the caller gave.
+    Same,
+    /// Its bytes and its mark.
+    Is(Vec<u8>, String),
 }
 
 fn not_found(key: &str) -> io::Error {
@@ -1037,20 +1156,10 @@ fn parse_wal_chunk_key(database: &str, key: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn read_whole_object(objects: &dyn ObjectStore, key: &str) -> io::Result<Vec<u8>> {
-    let Some(len) = objects.len(key)? else {
-        return Err(not_found(key));
-    };
-    let mut buf = vec![0u8; len as usize];
-    let mut at = 0usize;
-    while at < buf.len() {
-        let count = objects.read_at(key, at as u64, &mut buf[at..])?;
-        if count == 0 {
-            break;
-        }
-        at += count;
+    match objects.whole(key, None)? {
+        Whole::Is(bytes, _) => Ok(bytes),
+        Whole::Gone | Whole::Same => Err(not_found(key)),
     }
-    buf.truncate(at);
-    Ok(buf)
 }
 
 /// The frames of the shipped log after commit `after` that count, by
@@ -1703,34 +1812,7 @@ impl ObjectFileSystem {
         database: &str,
         store: &super::store::RustStore,
     ) -> OQLResult<u64> {
-        let failed = |what: &str, error: io::Error| OQLError::storage_error(&format!("{what}: {error}"), None);
-        let current_lsn = store.committed_lsn();
-        let Some((pointer, mark)) =
-            Published::with_mark(objects, database).map_err(|error| failed("read the pointer", error))?
-        else {
-            return Ok(current_lsn);
-        };
-        if pointer.log_starts.iter().any(|start| start.after.is_none()) {
-            return Ok(current_lsn);
-        }
-        let frames = shipped_frames(objects, database, &pointer.log_starts, current_lsn)
-            .map_err(|error| failed("read WAL chunks", error))?;
-        let unmoved = objects
-            .version(&Published::pointer(database))
-            .map_err(|error| failed("read the pointer", error))?;
-        if unmoved.as_deref() != Some(mark.as_str()) {
-            return Ok(current_lsn);
-        }
-        let mut next = current_lsn + 1;
-        let mut bytes = Vec::new();
-        while let Some((_, frame)) = frames.get(&next) {
-            bytes.extend_from_slice(frame);
-            next += 1;
-        }
-        if bytes.is_empty() {
-            return Ok(current_lsn);
-        }
-        store.apply_wal_chunk(&bytes)
+        Follower::default().catch_up(objects, database, store)
     }
 
     /// Remove the local copy of every part that is in the object store,
@@ -2127,24 +2209,27 @@ impl Published {
 
     /// The pointer as it is now, with its mark.
     fn with_mark(objects: &dyn ObjectStore, database: &str) -> io::Result<Option<(Self, String)>> {
+        Self::with_mark_unless(objects, database, None)
+    }
+
+    /// The pointer as it is now, with its mark. Given the pointer as the
+    /// caller last read it, that one is given back when it has not moved,
+    /// and the store is only asked whether it has.
+    fn with_mark_unless(
+        objects: &dyn ObjectStore,
+        database: &str,
+        known: Option<&(Self, String)>,
+    ) -> io::Result<Option<(Self, String)>> {
         let key = Self::pointer(database);
-        loop {
-            let Some(mark) = objects.version(&key)? else {
-                return Ok(None);
-            };
-            let Some(len) = objects.len(&key)? else {
-                continue;
-            };
-            let mut encoded = vec![0u8; len as usize];
-            let read = objects.read_at(&key, 0, &mut encoded)?;
-            // The mark is of what was read only if it has not moved.
-            if objects.version(&key)?.as_deref() != Some(mark.as_str()) {
-                continue;
+        match objects.whole(&key, known.map(|(_, mark)| mark.as_str()))? {
+            Whole::Gone => Ok(None),
+            Whole::Same => Ok(known.cloned()),
+            Whole::Is(encoded, mark) => {
+                let published = serde_json::from_slice(&encoded).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("'{key}' cannot be read: {error}"))
+                })?;
+                Ok(Some((published, mark)))
             }
-            let published = serde_json::from_slice(&encoded[..read]).map_err(|error| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("'{key}' cannot be read: {error}"))
-            })?;
-            return Ok(Some((published, mark)));
         }
     }
 
@@ -2554,6 +2639,32 @@ mod tests {
         assert_eq!(codes(&reopened), (0..50).collect::<Vec<_>>());
         reopened.checkpoint().unwrap();
         assert!(objects.puts() > 0);
+    }
+
+    #[test]
+    fn what_a_read_saw_is_not_given_out_if_its_commit_could_not_be_made_safe() {
+        let objects = Arc::new(MemoryObjectStore::new());
+        let filesystem =
+            ObjectFileSystem::writer(Arc::new(SimulatedFileSystem::new(806)), objects.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let store = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, filesystem.clone()).unwrap();
+        store.replicate_wal(filesystem.clone()).unwrap();
+        for number in 0..3 {
+            store.put_document(&event(number)).unwrap();
+        }
+        store.wait_until_durable().expect("every commit so far was acknowledged");
+
+        // The log cannot be shipped, so this commit is refused. It is
+        // already where a read finds it.
+        objects.fail(true);
+        assert!(store.put_document(&event(3)).is_err());
+        assert_eq!(codes(&store), [0, 1, 2, 3]);
+
+        // Whoever read it asks before answering, and is told no. That
+        // stays so once the object store is back: the store has stopped.
+        assert!(store.wait_until_durable().is_err());
+        objects.fail(false);
+        assert!(store.wait_until_durable().is_err());
     }
 
     #[test]
@@ -3318,6 +3429,82 @@ mod tests {
             ObjectFileSystem::take_over(third_machine, objects.clone(), "", "shop.owl", 8 << 20).unwrap();
         let third = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, third_filesystem).unwrap();
         assert_eq!(codes(&third), (0..31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_reader_that_follows_asks_the_bucket_little_when_nothing_is_new() {
+        use super::super::s3::{S3Config, S3ObjectStore, SimulatedS3};
+
+        let s3 = Arc::new(SimulatedS3::new("owl-test", false, 890));
+        let config = S3Config::aws("owl-test", "us-east-1", "key", "secret");
+        let objects: Arc<dyn ObjectStore> =
+            Arc::new(S3ObjectStore::new(config, s3.clone(), Arc::new(|| 1_700_000_000), 890));
+        let filesystem =
+            ObjectFileSystem::writer(Arc::new(SimulatedFileSystem::new(891)), objects.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let writer = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, filesystem.clone()).unwrap();
+        writer.replicate_wal(filesystem.clone()).unwrap();
+        for number in 0..20 {
+            writer.put_document(&event(number)).unwrap();
+        }
+        writer.checkpoint().unwrap();
+        writer.publish(&filesystem).unwrap();
+
+        let (reading, _) =
+            ObjectFileSystem::reader(Arc::new(SimulatedFileSystem::new(892)), objects.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let reader = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, reading).unwrap();
+        reader.set_read_only(true);
+        let mut follower = Follower::default();
+        let requests = |work: &mut dyn FnMut()| {
+            let before = s3.requests().0;
+            work();
+            s3.requests().0 - before
+        };
+
+        // The first look reads the pointer. After it, a look that finds
+        // nothing new is two requests: has the pointer moved, and the
+        // names of the pieces of log.
+        follower.catch_up(objects.as_ref(), "shop.owl", &reader).unwrap();
+        let idle = requests(&mut || {
+            follower.catch_up(objects.as_ref(), "shop.owl", &reader).unwrap();
+        });
+        assert_eq!(idle, 2);
+
+        // Three commits are three pieces: one request each, and the
+        // pointer asked about once more before they are applied.
+        for number in 20..23 {
+            writer.put_document(&event(number)).unwrap();
+        }
+        let busy = requests(&mut || {
+            follower.catch_up(objects.as_ref(), "shop.owl", &reader).unwrap();
+        });
+        assert_eq!(busy, 2 + 3 + 1);
+        assert_eq!(codes(&reader), (0..23).collect::<Vec<_>>());
+
+        // One that remembers nothing reads the pointer whole each time,
+        // and is still far from the six requests an idle look once took.
+        let forgetful = requests(&mut || {
+            ObjectFileSystem::catch_up_reader(objects.as_ref(), "shop.owl", &reader).unwrap();
+        });
+        assert_eq!(forgetful, 2);
+
+        // A publication moves the pointer, and the next look sees it.
+        writer.checkpoint().unwrap();
+        writer.publish(&filesystem).unwrap();
+        assert_eq!(follower.newest(objects.as_ref(), "shop.owl").unwrap().map(|published| published.number), Some(2));
+        let unmoved = requests(&mut || {
+            follower.newest(objects.as_ref(), "shop.owl").unwrap();
+        });
+        assert_eq!(unmoved, 1);
+
+        // A server looks for a publication and then catches up. The two
+        // together ask about the pointer once.
+        let both = requests(&mut || {
+            follower.newest(objects.as_ref(), "shop.owl").unwrap();
+            follower.catch_up(objects.as_ref(), "shop.owl", &reader).unwrap();
+        });
+        assert_eq!(both, 2);
     }
 
     #[test]
