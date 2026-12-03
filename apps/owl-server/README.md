@@ -214,6 +214,13 @@ commit changed a document this transaction wrote after it began. The
 transaction is over, and the client runs it again from the start. Only
 documents a transaction wrote are checked, not ones it only read.
 
+An answer is given only from what is safe. A commit can be read a moment
+before it is on disk, so that commits made together share one sync. An
+answer read in that moment is held until the sync is done, and with
+`--replicate-wal` until the log is shipped: a client is never shown a row
+that a restart would not have. When nothing is waiting to be synced, which
+is nearly always, a read is not held at all.
+
 ## Sending a write again
 
 A client that sent a write and heard no answer, because the connection
@@ -336,6 +343,11 @@ are wanted together are asked for together, up to eight megabytes to a
 request and eight requests at once, and a part read in order is fetched a
 few blocks ahead. A request the bucket refuses or does not answer is sent
 again after a wait that doubles each time.
+
+A look that finds nothing new costs one request to the bucket: the reader
+asks for the pointer only if it has changed. With `--replicate-wal` it
+costs two, the pointer and a listing of the shipped log, and each new
+piece of log is one more.
 
 With both timers, a reader is behind the writer by at most about the two
 intervals added together, plus the time to publish and fetch.

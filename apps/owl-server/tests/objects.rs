@@ -288,3 +288,44 @@ async fn replicated_wal_keeps_live_reader_fresh_between_checkpoints_and_survives
     };
     assert_eq!(standby_service.count().await, 90);
 }
+
+#[tokio::test]
+async fn a_reader_started_again_still_has_the_parts_it_fetched() {
+    let (bucket, here, there) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let writer_options = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Writer,
+        cache_bytes: 8 << 20,
+    };
+    let writer_store =
+        owl_server::open_in_objects(&here.path().join("shop.owl"), 64 << 20, &writer_options).unwrap();
+    let (writer_app, _writer_janitor) = router(writer_store.clone(), Options::default());
+    let writer = Service {
+        store: writer_store,
+        app: writer_app,
+    };
+    writer.insert(0..200).await;
+    assert!(checkpoint_if_written(&writer.store).unwrap());
+
+    let reader_options = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Reader,
+        cache_bytes: 8 << 20,
+    };
+    let data = there.path().join("shop.owl");
+    let held = {
+        let (reader, store) = Reader::open(&data, 64 << 20, &reader_options).unwrap();
+        let (app, _janitor) = router(store.clone(), Options::default());
+        assert_eq!(Service { store, app }.count().await, 200);
+        reader.cached_bytes()
+    };
+    assert!(held > 0, "the rows came through the cache");
+
+    // The reader stops and is started again on the same directory. The
+    // copy it had made is gone; the parts it had fetched are not.
+    let (reader, store) = Reader::open(&data, 64 << 20, &reader_options).unwrap();
+    assert_eq!(reader.cached_bytes(), held, "what it had fetched is still there");
+    let (app, _janitor) = router(store.clone(), Options::default());
+    assert_eq!(Service { store, app }.count().await, 200);
+    assert_eq!(reader.cached_bytes(), held, "and nothing more had to be fetched");
+}

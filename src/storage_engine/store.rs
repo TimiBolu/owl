@@ -3881,6 +3881,25 @@ impl RustStore {
         self.state.read().map(|s| s.committed_lsn).unwrap_or(0)
     }
 
+    /// Wait until every commit that can be seen is as safe as an
+    /// acknowledged one: on disk, and shipped where the log is shipped.
+    ///
+    /// A commit is put where readers see it before it is synced, so that
+    /// commits made together can share one sync. What a read saw in that
+    /// moment may still be lost: if the sync fails, the store stops and
+    /// the commit was never acknowledged. So a read that is to be given
+    /// to someone waits here first, and is refused if the sync failed.
+    /// When nothing is waiting to be synced this is a look at a number.
+    ///
+    /// A read-only copy commits nothing of its own. What it applies from
+    /// a shipped log was safe before it was shipped, so it never waits.
+    pub fn wait_until_durable(&self) -> OQLResult<()> {
+        if self.read_only.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.sync_through(self.committed_lsn())
+    }
+
     /// Replace the automatic checkpoint thresholds for subsequent commits.
     pub fn configure_auto_checkpoint(&self, policy: AutoCheckpointPolicy) -> OQLResult<()> {
         *self
@@ -12142,6 +12161,19 @@ fn typed_value_less(left: &Value, right: TypedCell<'_>) -> bool {
     }
 }
 
+/// Whether one cell stands to `value` as `operator` asks.
+fn typed_cell_keeps(left: TypedCell<'_>, operator: &ComparisonOperator, value: &Value) -> bool {
+    match operator {
+        ComparisonOperator::Equal => typed_cell_equal(left, value),
+        ComparisonOperator::NotEqual => !typed_cell_equal(left, value),
+        ComparisonOperator::LessThan => typed_cell_less(left, value),
+        ComparisonOperator::LessEqual => typed_cell_equal(left, value) || typed_cell_less(left, value),
+        ComparisonOperator::GreaterThan => typed_value_less(value, left),
+        ComparisonOperator::GreaterEqual => typed_cell_equal(left, value) || typed_value_less(value, left),
+        _ => false,
+    }
+}
+
 fn typed_scan_predicate_matches(
     segment: &TypedSegment,
     row: usize,
@@ -12168,19 +12200,7 @@ fn typed_scan_predicate_matches(
                     .map(TypedCell::Integer)
                     .unwrap_or(TypedCell::Null),
             };
-            Ok(match operator {
-                ComparisonOperator::Equal => typed_cell_equal(left, value),
-                ComparisonOperator::NotEqual => !typed_cell_equal(left, value),
-                ComparisonOperator::LessThan => typed_cell_less(left, value),
-                ComparisonOperator::LessEqual => {
-                    typed_cell_equal(left, value) || typed_cell_less(left, value)
-                }
-                ComparisonOperator::GreaterThan => typed_value_less(value, left),
-                ComparisonOperator::GreaterEqual => {
-                    typed_cell_equal(left, value) || typed_value_less(value, left)
-                }
-                _ => false,
-            })
+            Ok(typed_cell_keeps(left, operator, value))
         }
         TypedScanPredicate::And(left, right) => {
             Ok(typed_scan_predicate_matches(segment, row, schema, left)?
@@ -12191,6 +12211,143 @@ fn typed_scan_predicate_matches(
                 || typed_scan_predicate_matches(segment, row, schema, right)?)
         }
     }
+}
+
+/// Which rows of a segment a filter keeps, a row at a time in its order.
+///
+/// It gives what [`typed_scan_predicate_matches`] gives for each row. The
+/// difference is the work: a comparison of a column of numbers, times or
+/// strings with a value of the same kind is one pass over the column,
+/// with nothing decided again for each row. Anything else is asked of
+/// each row as before.
+fn typed_filter_rows(
+    segment: &TypedSegment,
+    schema: &str,
+    predicate: &TypedScanPredicate,
+) -> OQLResult<Vec<bool>> {
+    let rows = segment.row_count();
+    let kept = match predicate {
+        TypedScanPredicate::And(left, right) => {
+            let mut kept = typed_filter_rows(segment, schema, left)?;
+            if kept.contains(&true) {
+                let other = typed_filter_rows(segment, schema, right)?;
+                kept.iter_mut().zip(other).for_each(|(kept, other)| *kept &= other);
+            }
+            return Ok(kept);
+        }
+        TypedScanPredicate::Or(left, right) => {
+            let mut kept = typed_filter_rows(segment, schema, left)?;
+            if kept.contains(&false) {
+                let other = typed_filter_rows(segment, schema, right)?;
+                kept.iter_mut().zip(other).for_each(|(kept, other)| *kept |= other);
+            }
+            return Ok(kept);
+        }
+        TypedScanPredicate::Comparison {
+            field: TypedScanField::User(Some(field_id)),
+            operator,
+            value,
+        } => {
+            let column = segment
+                .column(*field_id)
+                .expect("typed predicate columns were prevalidated");
+            typed_column_rows(column, operator, value)
+        }
+        TypedScanPredicate::Comparison { .. } => None,
+    };
+    let kept = match kept {
+        Some(kept) => kept,
+        None => (0..rows)
+            .map(|row| typed_scan_predicate_matches(segment, row, schema, predicate))
+            .collect::<OQLResult<Vec<_>>>()?,
+    };
+    debug_assert!(
+        (0..rows).all(|row| {
+            typed_scan_predicate_matches(segment, row, schema, predicate).ok() == Some(kept[row])
+        }),
+        "a column compared at once gave other rows than the same rows compared one at a time"
+    );
+    Ok(kept)
+}
+
+/// One comparison over a whole column, where the column and the value are
+/// of one kind. `None` where they are not, or for an operator that is not
+/// a comparison of order.
+fn typed_column_rows(
+    column: &TypedColumn,
+    operator: &ComparisonOperator,
+    value: &Value,
+) -> Option<Vec<bool>> {
+    use crate::storage_engine::column_segment::ColumnValues;
+    use std::cmp::Ordering as Order;
+
+    // The same six answers as the row at a time, from how the row's value
+    // stands to the one asked about. Two that cannot be ordered, as a
+    // number that is not one, are neither equal nor less.
+    let keeps: fn(Option<Order>) -> bool = match operator {
+        ComparisonOperator::Equal => |order| order == Some(Order::Equal),
+        ComparisonOperator::NotEqual => |order| order != Some(Order::Equal),
+        ComparisonOperator::LessThan => |order| order == Some(Order::Less),
+        ComparisonOperator::LessEqual => |order| matches!(order, Some(Order::Less | Order::Equal)),
+        ComparisonOperator::GreaterThan => |order| order == Some(Order::Greater),
+        ComparisonOperator::GreaterEqual => |order| matches!(order, Some(Order::Greater | Order::Equal)),
+        _ => return None,
+    };
+    let mut kept: Vec<bool> = match (&column.values, value) {
+        (ColumnValues::Integers(values), Value::Integer(against)) => {
+            values.iter().map(|value| keeps(Some(value.cmp(against)))).collect()
+        }
+        (ColumnValues::Floats(values), Value::Float(against)) => {
+            values.iter().map(|value| keeps(value.partial_cmp(against))).collect()
+        }
+        (ColumnValues::DateTimes(values), Value::DateTime(against)) => {
+            values.iter().map(|value| keeps(Some(value.cmp(against)))).collect()
+        }
+        (ColumnValues::Strings { offsets, bytes }, Value::String(against)) => {
+            // Text is ordered as its bytes are, so nothing is read as
+            // text here.
+            let against = against.as_bytes();
+            offsets
+                .windows(2)
+                .map(|range| keeps(Some(bytes[range[0] as usize..range[1] as usize].cmp(against))))
+                .collect()
+        }
+        _ => return None,
+    };
+    // A row with no value is equal to nothing and less than nothing, so
+    // only "is not" keeps it.
+    if !column.is_full() {
+        let without = matches!(operator, ComparisonOperator::NotEqual);
+        for (row, kept) in kept.iter_mut().enumerate() {
+            if !column.holds(row) {
+                *kept = without;
+            }
+        }
+    }
+    Some(kept)
+}
+
+/// The rows of a segment that every filter keeps, or `None` when all do:
+/// `modes` says which filters the segment's statistics already settled.
+fn typed_filters_rows(
+    segment: &TypedSegment,
+    schema: &str,
+    filters: &[TypedScanPredicate],
+    modes: &[SegmentMatch],
+) -> OQLResult<Option<Vec<bool>>> {
+    let mut kept: Option<Vec<bool>> = None;
+    for (filter, mode) in filters.iter().zip(modes) {
+        let rows = match mode {
+            SegmentMatch::All => continue,
+            SegmentMatch::None => vec![false; segment.row_count()],
+            SegmentMatch::Rows => typed_filter_rows(segment, schema, filter)?,
+        };
+        match &mut kept {
+            None => kept = Some(rows),
+            Some(kept) => kept.iter_mut().zip(rows).for_each(|(kept, other)| *kept &= other),
+        }
+    }
+    Ok(kept)
 }
 
 fn compile_scan_predicate(
@@ -12479,6 +12636,7 @@ fn scan_typed_base_with_row_delta(
     }
 
     let batch_rows = batch_rows.max(1);
+    let mut kept_rows: Vec<Option<Option<Vec<bool>>>> = vec![None; segments.len()];
     let mut batches = Vec::new();
     let mut pending = None;
     let mut segment_index = 0usize;
@@ -12545,21 +12703,20 @@ fn scan_typed_base_with_row_delta(
 
         if let Some((typed_segment_index, row)) = typed_location {
             let segment = &segments[typed_segment_index];
-            let mut matches = true;
-            for (filter, mode) in typed_filters.iter().zip(&filter_modes[typed_segment_index]) {
-                if *mode == SegmentMatch::Rows
-                    && !typed_scan_predicate_matches(segment, row, schema, filter)?
-                {
-                    matches = false;
-                    break;
-                }
-                if *mode == SegmentMatch::None {
-                    matches = false;
-                    break;
-                }
+            // The filters are run over a segment once, when the scan
+            // first comes to one of its rows.
+            if kept_rows[typed_segment_index].is_none() {
+                kept_rows[typed_segment_index] = Some(typed_filters_rows(
+                    segment,
+                    schema,
+                    &typed_filters,
+                    &filter_modes[typed_segment_index],
+                )?);
             }
-            if !matches {
-                continue;
+            if let Some(Some(kept)) = &kept_rows[typed_segment_index] {
+                if !kept[row] {
+                    continue;
+                }
             }
 
             if typed_projection_supported {
@@ -13987,19 +14144,14 @@ impl DocumentStore for RustStore {
                             if filter_modes.contains(&SegmentMatch::None) {
                                 continue;
                             }
+                            let kept = typed_filters_rows(
+                                &segment,
+                                schema,
+                                &typed_filters,
+                                &filter_modes,
+                            )?;
                             for row in 0..segment.row_count() {
-                                let mut matches = true;
-                                for (filter, mode) in typed_filters.iter().zip(&filter_modes) {
-                                    if *mode == SegmentMatch::Rows
-                                        && !typed_scan_predicate_matches(
-                                            &segment, row, schema, filter,
-                                        )?
-                                    {
-                                        matches = false;
-                                        break;
-                                    }
-                                }
-                                if !matches {
+                                if kept.as_ref().is_some_and(|kept| !kept[row]) {
                                     continue;
                                 }
                                 if typed_projection_supported {
@@ -15028,6 +15180,80 @@ fn storage_io(action: &str, path: &Path, error: std::io::Error) -> OQLError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_compared_at_once_keeps_the_rows_compared_one_at_a_time() {
+        use chrono::TimeZone;
+        let at = |second: i64| Value::DateTime(chrono::Utc.timestamp_opt(second, 0).unwrap());
+        // Each column has rows on both sides of the values asked about, a
+        // row equal to one of them, a row with no value and a null.
+        let columns: [(&str, FieldType, Vec<Option<Value>>, Vec<Value>); 4] = [
+            (
+                "integer",
+                FieldType::Integer,
+                [i64::MIN, -3, 0, 7, 7, i64::MAX].map(|n| Some(Value::Integer(n))).to_vec(),
+                vec![Value::Integer(7), Value::Integer(-4), Value::Integer(i64::MAX)],
+            ),
+            (
+                "float",
+                FieldType::Float,
+                [-1.5, -0.0, 0.0, 2.25, f64::NAN, f64::INFINITY].map(|n| Some(Value::Float(n))).to_vec(),
+                vec![Value::Float(0.0), Value::Float(2.25), Value::Float(f64::NAN), Value::Float(9.0)],
+            ),
+            (
+                "time",
+                FieldType::DateTime,
+                [5, 60, 60, 4_000].map(|second| Some(at(second))).to_vec(),
+                vec![at(60), at(0), at(5_000)],
+            ),
+            (
+                "text",
+                FieldType::String,
+                ["", "open", "opened", "shut", "été"].map(|text| Some(Value::String(text.into()))).to_vec(),
+                vec![Value::String("open".into()), Value::String(String::new()), Value::String("p".into())],
+            ),
+        ];
+        let operators = [
+            ComparisonOperator::Equal,
+            ComparisonOperator::NotEqual,
+            ComparisonOperator::LessThan,
+            ComparisonOperator::LessEqual,
+            ComparisonOperator::GreaterThan,
+            ComparisonOperator::GreaterEqual,
+        ];
+        let mut compared = 0;
+        for (name, kind, mut held, asked) in columns {
+            held.insert(2, None);
+            held.push(Some(Value::Null));
+            let rows = held
+                .iter()
+                .enumerate()
+                .map(|(row, value)| {
+                    let fields = value.iter().map(|value| (name.to_string(), value.clone()));
+                    Arc::new(Document::with_id(
+                        format!("{row:03}").into(),
+                        "things".into(),
+                        crate::document::Fields::from_iter(fields),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let column = TypedColumn::of_rows(name, &kind, &rows, false).unwrap().expect("a column of one kind");
+            for value in &asked {
+                for operator in &operators {
+                    let at_once = typed_column_rows(&column, operator, value)
+                        .unwrap_or_else(|| panic!("{name} {operator:?} {value:?} was not compared at once"));
+                    let one_at_a_time = (0..rows.len())
+                        .map(|row| typed_cell_keeps(column.cell(row).unwrap(), operator, value))
+                        .collect::<Vec<_>>();
+                    assert_eq!(at_once, one_at_a_time, "{name} {operator:?} {value:?}");
+                    compared += 1;
+                }
+            }
+            // A value of another kind is left to the rows.
+            assert!(typed_column_rows(&column, &ComparisonOperator::Equal, &Value::Boolean(true)).is_none());
+        }
+        assert_eq!(compared, 13 * 6);
+    }
     use crate::schema::FieldType;
     use crate::simulation::filesystem::SimulatedFileSystem;
     use std::collections::HashMap;

@@ -29,7 +29,7 @@
 //! those apart: a part is the same part, and a pointer names its writer
 //! and its publication, which only ever go up.
 
-use super::object_store::ObjectStore;
+use super::object_store::{ObjectStore, Whole};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
@@ -511,6 +511,23 @@ impl ObjectStore for S3ObjectStore {
         Ok(self.head(key)?.map(|head| head.mark))
     }
 
+    /// One request: the object comes with its mark, and a request that
+    /// names the mark last seen is answered "not modified", with no
+    /// object, when it is still that one.
+    fn whole(&self, key: &str, unless: Option<&str>) -> io::Result<Whole> {
+        let mut request = self.request("GET", Some(key));
+        if let Some(mark) = unless {
+            request.headers.push(("if-none-match".into(), mark.to_string()));
+        }
+        let (response, _) = self.send(&request)?;
+        match response.status {
+            200 => Ok(Whole::Is(response.body.clone(), response.header("etag").unwrap_or_default().to_string())),
+            304 => Ok(Whole::Same),
+            404 => Ok(Whole::Gone),
+            _ => Err(failed("read an object", &response)),
+        }
+    }
+
     fn put_if(
         &self,
         key: &str,
@@ -967,6 +984,10 @@ impl SimulatedS3 {
                 let mut headers = vec![("etag", held.mark.clone())];
                 if let Some(token) = &held.token {
                     headers.push((TOKEN, token.clone()));
+                }
+                // Asked for unless it is still the object with this mark.
+                if request.header("if-none-match") == Some(held.mark.as_str()) {
+                    return answer(304, &headers, Vec::new());
                 }
                 if request.method == "HEAD" {
                     headers.push(("content-length", held.bytes.len().to_string()));

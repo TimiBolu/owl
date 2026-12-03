@@ -713,6 +713,18 @@ fn decode_timestamp_at(bytes: &[u8], offset: usize) -> OQLResult<DateTime<Utc>> 
 }
 
 impl TypedColumn {
+    /// Whether every row holds a value: none is missing and none is null.
+    pub(crate) fn is_full(&self) -> bool {
+        let rows = self.values.len();
+        self.nulls.iter().all(|byte| *byte == 0)
+            && self.presence.iter().map(|byte| byte.count_ones() as usize).sum::<usize>() == rows
+    }
+
+    /// Whether `row` holds a value, rather than being missing or null.
+    pub(crate) fn holds(&self, row: usize) -> bool {
+        bit(&self.presence, row) && !bit(&self.nulls, row)
+    }
+
     pub(crate) fn is_reference(&self) -> bool {
         matches!(self.values, ColumnValues::References(_))
     }

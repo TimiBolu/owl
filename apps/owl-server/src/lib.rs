@@ -199,6 +199,9 @@ pub struct Reader {
     published: u64,
     /// How many copies have been made.
     made: u64,
+    /// The pointer as it was last read, so that looking for something new
+    /// asks the store only whether it has moved.
+    follower: owl_db::storage_engine::Follower,
 }
 
 impl Reader {
@@ -210,9 +213,22 @@ impl Reader {
     ) -> Result<(Self, Arc<RustStore>), String> {
         let (directory, name) = directory_and_name(data)?;
         let copies = directory.join(format!("{name}.copies"));
-        // Copies an earlier run left are of no use to this one.
+        // Copies an earlier run left are of no use to this one. The parts
+        // it fetched are: they are kept, in the cache beside the copies,
+        // so that a reader started again does not fetch them again.
         if copies.exists() {
-            std::fs::remove_dir_all(&copies).map_err(|error| format!("clear {}: {error}", copies.display()))?;
+            let left = std::fs::read_dir(&copies).map_err(|error| format!("read {}: {error}", copies.display()))?;
+            for entry in left.flatten() {
+                if entry.file_name() == "cache" {
+                    continue;
+                }
+                let path = entry.path();
+                let removed = match path.is_dir() {
+                    true => std::fs::remove_dir_all(&path),
+                    false => std::fs::remove_file(&path),
+                };
+                removed.map_err(|error| format!("clear {}: {error}", path.display()))?;
+            }
         }
         let cache = owl_db::storage_engine::PartCache::new(
             Arc::new(owl_db::simulation::filesystem::RealFileSystem::new()),
@@ -228,6 +244,7 @@ impl Reader {
             cache,
             published: 0,
             made: 0,
+            follower: Default::default(),
         };
         let store = reader.fetch()?;
         Ok((reader, store))
@@ -265,7 +282,9 @@ impl Reader {
 
     /// If a newer publication has been made, fetch and open it.
     pub fn refresh(&mut self) -> Result<Option<Arc<RustStore>>, String> {
-        let newest = owl_db::storage_engine::Published::newest(self.objects.as_ref(), &self.name)
+        let newest = self
+            .follower
+            .newest(self.objects.as_ref(), &self.name)
             .map_err(|error| format!("look for a publication of '{}': {error}", self.name))?;
         match newest {
             Some(newest) if newest.number != self.published => self.fetch().map(Some),
@@ -275,13 +294,15 @@ impl Reader {
 
     /// Apply any replicated WAL chunks past `store.committed_lsn()` onto
     /// `store` in place without reopening.
-    pub fn catch_up(&self, store: &RustStore) -> Result<u64, String> {
-        owl_db::storage_engine::ObjectFileSystem::catch_up_reader(
-            self.objects.as_ref(),
-            &self.name,
-            store,
-        )
-        .map_err(|error| format!("catch up '{}': {error}", self.name))
+    pub fn catch_up(&mut self, store: &RustStore) -> Result<u64, String> {
+        self.follower
+            .catch_up(self.objects.as_ref(), &self.name, store)
+            .map_err(|error| format!("catch up '{}': {error}", self.name))
+    }
+
+    /// How many bytes of parts this reader has kept from the object store.
+    pub fn cached_bytes(&self) -> u64 {
+        self.cache.bytes()
     }
 
     /// Keep a reader fresh: if a newer publication exists, open it (and apply
@@ -836,6 +857,7 @@ impl Server {
     /// carries the number.
     fn numbered(&self, alone: bool, answered: Kept) -> Kept {
         let (mut body, kept) = answered?;
+        self.settled()?;
         if alone {
             body["lsn"] = json!(self.store.get().committed_lsn());
         }
@@ -910,7 +932,21 @@ impl Server {
             .bind_transaction(id)
             .and_then(|_bound| owl_db::with_budget(budget, || executor.execute_query(query)));
         let _ = store.rollback_transaction(id);
-        outcome.map_err(|error| Failure::of_statement(error, executor))
+        let rows = outcome.map_err(|error| Failure::of_statement(error, executor))?;
+        self.settled()?;
+        Ok(rows)
+    }
+
+    /// Hold an answer until what it was read from is safe.
+    ///
+    /// A commit can be read a moment before it is on disk. An answer made
+    /// from it is not given out until it is, and is refused if it never
+    /// will be: a client is never told of a row that a restart would not
+    /// have. That covers a read, a statement in a transaction that has
+    /// not committed, and an answer kept from a write whose sync is still
+    /// under way. With nothing waiting to be synced this costs nothing.
+    fn settled(&self) -> Result<(), Failure> {
+        Ok(self.store.get().wait_until_durable()?)
     }
 
     fn forget(&self, id: u64) -> bool {
@@ -1135,6 +1171,7 @@ async fn script(
                 first.clone(),
             ));
         }
+        server.settled()?;
         Ok(json!({
             // What the last statement gave, when it was a query or a
             // transaction block that ended in one.
