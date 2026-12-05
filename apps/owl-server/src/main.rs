@@ -111,6 +111,30 @@ struct Arguments {
     /// shows what was published when it started.
     #[arg(long, env = "OWL_REFRESH_SECONDS")]
     refresh_seconds: Option<u64>,
+    /// Serve more databases than the one at --data: each a file
+    /// `name.owl` in this directory, under /v1/db/{name}/. One is opened
+    /// by the first request for it and closed when left quiet.
+    #[arg(long, env = "OWL_DATABASES_DIR")]
+    databases_dir: Option<PathBuf>,
+    /// Close a database under --databases-dir that no request has touched
+    /// for this many seconds.
+    #[arg(long, default_value_t = 300)]
+    database_idle_seconds: u64,
+    /// Keep at most this many of them open. Opening one more closes the
+    /// one left quiet longest.
+    #[arg(long, default_value_t = 64)]
+    open_databases: usize,
+    /// Let each of them do at most this many requests at one time.
+    #[arg(long)]
+    database_requests: Option<usize>,
+    /// Let each of them hold at most this much memory in decoded rows,
+    /// in MiB.
+    #[arg(long)]
+    database_memory_mib: Option<usize>,
+    /// A token for one of them, as name=token. It opens that database and
+    /// no other; --token opens them all. May be given more than once.
+    #[arg(long = "database-token", value_name = "NAME=TOKEN", hide_env_values = true)]
+    database_tokens: Vec<String>,
     /// With an object store, on a writer: keep a lease of this many
     /// seconds on the database, renewed in its pointer a few times in
     /// each. A writer that cannot renew within its lease stops answering,
@@ -270,6 +294,32 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("open Owl database {}", arguments.data.display()))?,
         ),
     };
+    let more = match &arguments.databases_dir {
+        None if !arguments.database_tokens.is_empty() => {
+            return Err(anyhow!("--database-token is for the databases of --databases-dir"));
+        }
+        None => None,
+        Some(directory) => {
+            let mut tokens = std::collections::HashMap::new();
+            for given in &arguments.database_tokens {
+                match given.split_once('=') {
+                    Some((name, token)) if owl_server::databases::is_name(name) && !token.is_empty() => {
+                        tokens.insert(name.to_string(), token.to_string());
+                    }
+                    _ => return Err(anyhow!("--database-token takes name=token")),
+                }
+            }
+            Some(owl_server::databases::DatabasesOptions {
+                directory: directory.clone(),
+                max_size_bytes: max_size,
+                idle: Duration::from_secs(arguments.database_idle_seconds.max(1)),
+                most_open: arguments.open_databases.max(1),
+                most_requests: arguments.database_requests,
+                decoded_bytes: arguments.database_memory_mib.map(|mib| mib << 20),
+                tokens,
+            })
+        }
+    };
     let (app, janitor) = router(
         store.clone(),
         Options {
@@ -292,6 +342,14 @@ async fn main() -> Result<()> {
             },
         },
     );
+    let databases = more.map(|more| owl_server::databases::Databases::new(more, janitor.options()));
+    let app = match &databases {
+        Some(databases) => {
+            tokio::spawn(databases.clone().run());
+            app.merge(databases.routes())
+        }
+        None => app,
+    };
     let slot = janitor.store();
     tokio::spawn(janitor.run());
     if let Some(seconds) = arguments.checkpoint_seconds.filter(|_| reader.is_none()) {
@@ -434,6 +492,9 @@ async fn main() -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    if let Some(databases) = &databases {
+        databases.close_all().await;
+    }
     store.wait_for_maintenance()?;
     Ok(())
 }

@@ -614,7 +614,30 @@ pub fn router(store: Arc<RustStore>, options: Options) -> (Router, Janitor) {
     let janitor = Janitor {
         server: server.clone(),
     };
-    let protected = Router::new()
+    let protected = routes().layer(middleware::from_fn_with_state(server.clone(), authorize));
+    let router = Router::new()
+        .route("/v1/health", get(health))
+        .merge(protected)
+        .with_state(server);
+    (router, janitor)
+}
+
+/// The service with more databases beside the one it is started with:
+/// each a file in a directory, served under `/v1/db/{name}/` as the first
+/// is under `/v1/`. See [`databases::Databases`].
+pub fn router_with_databases(
+    store: Arc<RustStore>,
+    options: Options,
+    more: databases::DatabasesOptions,
+) -> (Router, Janitor, databases::Databases) {
+    let databases = databases::Databases::new(more, &options);
+    let (router, janitor) = router(store, options);
+    (router.merge(databases.routes()), janitor, databases)
+}
+
+/// Everything asked of one database, before anyone is asked who they are.
+fn routes() -> Router<Server> {
+    Router::new()
         .route("/v1/query", post(query))
         .route("/v1/insert", post(insert))
         .route("/v1/script", post(script))
@@ -626,12 +649,6 @@ pub fn router(store: Arc<RustStore>, options: Options) -> (Router, Janitor) {
         .route("/v1/writer", get(writer))
         .route("/v1/check", post(check))
         .route("/mcp", post(mcp::answer).get(mcp::no_stream))
-        .layer(middleware::from_fn_with_state(server.clone(), authorize));
-    let router = Router::new()
-        .route("/v1/health", get(health))
-        .merge(protected)
-        .with_state(server);
-    (router, janitor)
 }
 
 /// Rolls back transactions their clients have left idle.
@@ -708,6 +725,11 @@ impl Janitor {
             }
         }
         forgotten
+    }
+
+    /// How the server is run.
+    pub fn options(&self) -> &Options {
+        &self.server.options
     }
 
     /// The slot the served database is kept in.
@@ -831,23 +853,27 @@ impl IntoResponse for Failure {
 
 type Answer = Result<Json, Failure>;
 
+/// Whether a request carries `expected` as its bearer token.
+fn carries(request: &Request, expected: &str) -> bool {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    // Compare without stopping at the first difference.
+    given.is_some_and(|given| {
+        given.len() == expected.len()
+            && given
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                == 0
+    })
+}
+
 async fn authorize(State(server): State<Server>, request: Request, next: Next) -> Response {
     if let Some(expected) = &server.options.token {
-        let given = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        // Compare without stopping at the first difference.
-        let matches = given.is_some_and(|given| {
-            given.len() == expected.len()
-                && given
-                    .bytes()
-                    .zip(expected.bytes())
-                    .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-                    == 0
-        });
-        if !matches {
+        if !carries(&request, expected) {
             return Failure::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1630,6 +1656,8 @@ fn rows_to_json(
 /// Nothing sent here can change the database: a statement that would
 /// write is refused, and every statement is run in a transaction that is
 /// rolled back. Every statement is held to [`Options::assistant_budget`].
+pub mod databases;
+
 pub mod mcp {
     use super::*;
 

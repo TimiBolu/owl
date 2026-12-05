@@ -43,6 +43,10 @@ you do not trust.
 | `POST /v1/check` | `{"query": ".."}` | `{"ok": true, ..}` or `{"ok": false, "problem": {..}}` |
 | `POST /mcp` | one JSON-RPC message | the tools a language model uses; see below |
 
+| `GET /v1/db` | | `{"databases": [{"name": .., "open": bool}]}`; see "More databases than one" |
+| `PUT /v1/db/{name}` | | `{"name": .., "created": bool}` |
+| any of the above at `/v1/db/{name}/..` | the same | the same, of the database `name` |
+
 `params` and `transaction` are optional.
 
 - **Values go in `params`.** A query names them as `$name`. A parameter is
@@ -291,6 +295,75 @@ manifest, copied, opened and audited before the server answers anything. A
 backup that is damaged or incomplete is refused, and nothing is ever
 restored over an existing database.
 
+## More databases than one
+
+Started with `--databases-dir`, a server keeps other databases beside the
+one at `--data`: each a file `name.owl` in that directory.
+
+```bash
+owl-server --data main.owl --databases-dir dbs --token "$OWL_TOKEN" --database-token acme=only-acme
+```
+
+```bash
+curl -X PUT -H "Authorization: Bearer $OWL_TOKEN" localhost:7878/v1/db/acme
+```
+
+```bash
+curl -H "Authorization: Bearer only-acme" -d '{"query": "orders.count()"}' localhost:7878/v1/db/acme/query
+```
+
+`/v1/db/acme/query` is to `acme` what `/v1/query` is to the first
+database, and so for `insert`, `script`, `transactions`, `backups`,
+`catalogue`, `check` and `mcp`. Every path that worked before works as it
+did, against the database at `--data`.
+
+| Flag | What it does |
+|---|---|
+| `--databases-dir` | Where the other databases are kept |
+| `--database-idle-seconds` | Close one that no request has touched for this long; 300 by default |
+| `--open-databases` | Keep at most this many open; 64 by default |
+| `--database-requests` | Let each do at most this many requests at a time |
+| `--database-memory-mib` | Let each hold at most this much in decoded rows |
+| `--database-token name=token` | A token that opens that database and no other; may be repeated |
+
+- **Each is a database of its own.** It has its own file, its own log,
+  its own writer and its own commits. A write to one never waits for a
+  write to another, a transaction is one database's, and a query cannot
+  name a collection of another. A backup is of one, under its name in
+  `--backup-dir`.
+- **Opened when asked for, closed when quiet.** The first request for a
+  database opens it; a request that comes while it is being opened waits
+  for that and is then served. One no request has touched for
+  `--database-idle-seconds`, with no transaction open, is checkpointed
+  and closed, and the next request opens it again. So a server can keep
+  many more databases than it holds open: a closed one costs its file and
+  nothing else.
+- **Only so many open.** Past `--open-databases`, opening one closes the
+  one left quiet longest. If every open one is in use the request is
+  refused, `503 too_many_open`, and can be sent again.
+- **What they share and what each is held to.** They share the process,
+  its threads and the memory for packed columns, which has one limit for
+  all. `--database-memory-mib` bounds the decoded rows of each, so the
+  most the server holds for them is that times `--open-databases`.
+  `--database-requests` bounds how many requests one database is doing at
+  once; one more is refused, `429 busy`, so that a busy database cannot
+  take every thread from the others.
+- **Tokens.** `--token` opens every database, and is what `GET /v1/db`
+  and `PUT /v1/db/{name}` ask for. A `--database-token` opens its one
+  database: not another, not the first, and not the list. A request
+  without a token that would let it in is told `401` whether or not the
+  database exists.
+- **Names** are lower-case letters, digits, `-` and `_`, at most 64,
+  beginning with a letter or a digit. A database is made only by `PUT`:
+  asking for one that is not there is `404 no_such_database`.
+- **Not yet.** These databases are on the server's disk. One kept in an
+  object store, with readers and a standby, is still the one at `--data`.
+  Nothing deletes a database but removing its file while it is closed.
+
+On a laptop, a debug build made a hundred databases and wrote a row to
+each in 16 seconds with eight open at a time, held 21 MiB, and read every
+one back.
+
 ## A database in an object store
 
 A server can keep the database's large files, its checkpoint parts, in an
@@ -465,6 +538,9 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 409 | `backups_disabled` | The server was started without `--backup-dir` |
 | 422 | `key_reused` | The `Idempotency-Key` was used before, for a different request |
 | 422 | `rejected` | Owl refused the statement: a type, a constraint, an unknown field |
+| 404 | `no_such_database` | `/v1/db/{name}/..` names a database that has not been made |
+| 429 | `busy` | The database is doing as many requests as `--database-requests` allows |
+| 503 | `too_many_open` | As many databases are open as may be, and every one is in use |
 | 503 | `stale_replica` | The server has not reached the `min_lsn` asked for |
 | 503 | `lease_lapsed` | The writer could not renew its lease, or another server has taken the database; ask `GET /v1/writer` |
 | 500 | `internal` | The storage engine failed |
