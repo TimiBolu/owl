@@ -21,6 +21,7 @@ orders
 - Steps: `where`, `select`, `sort`, `limit`, `offset`, `group_by`, `having`, `count`, `sum`, `avg`, `min`, `max`, `first`, `nearest`.
 - Forward reference: `.customer.name`. Reverse reference: `.orders` on a customer, derived from the schema with its own index.
 - Recursion: `.walk(.children)` follows a relationship to any depth.
+- Places: a `Point` field holds `[latitude, longitude]`. `drivers.nearest { field: .at, query: [6.45, 3.39], k: 5, within: 2000 }` gives the nearest rows with the metres as `._score`; `distance(a, b)` is metres between two points.
 - Row positions: `partition_by`, `row_number()`, `rank()`, `prev()`, `so_far()`.
 - Values enter a query as `$name` parameters and are never read as query text.
 

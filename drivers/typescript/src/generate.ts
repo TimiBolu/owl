@@ -139,6 +139,8 @@ export function tsType(declared: string): string {
   // A reference is the id of the row it points at.
   if (inside("Ref") !== undefined) return "string";
   if (inside("Vector") !== undefined) return "number[]";
+  // A point is [latitude, longitude].
+  if (declared === "Point") return "[number, number]";
   const optional = inside("Optional");
   if (optional !== undefined) {
     const of = tsType(optional);

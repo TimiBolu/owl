@@ -9293,6 +9293,23 @@ pub fn schema_definition_indexes(
         .filter(|field| field.unique && !field.removed)
         .map(|field| scalar(std::slice::from_ref(&field.name), true))
         .collect();
+    // A point field is indexed without being asked: by the cell each
+    // point is in, which is what a search of a place reads.
+    let mut points: Vec<&String> = schema
+        .fields
+        .iter()
+        .filter(|(_, declared)| declared.is_point())
+        .map(|(name, _)| name)
+        .collect();
+    points.sort();
+    for name in points {
+        scalars.push(ScalarIndexDefinition {
+            name: format!("{}_by_{}_cell", def.name, name),
+            schema: def.name.clone(),
+            fields: vec![crate::geo::cell_field(name)],
+            unique: false,
+        });
+    }
     let mut vectors = Vec::new();
     for declaration in &def.declarations {
         match declaration {

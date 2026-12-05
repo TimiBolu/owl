@@ -43,7 +43,8 @@ fn database() -> (TempDir, QueryExecutor<RustStore>) {
           { id: "cy", name: "Cy", level: 1, manager: "lee" }
         ]
         projects.insert [
-          { id: "apollo", name: "Apollo", owner: "kim" }, { id: "gemini", name: "Gemini", owner: "lee" }
+          { id: "apollo", name: "Apollo", owner: "kim", site: [6.4541, 3.3947] },
+          { id: "gemini", name: "Gemini", owner: "lee", site: [9.0765, 7.3986] }
         ]
         assignments.insert [
           { id: "a1", person: "ada", project: "apollo", role: "lead", hours: 20 },

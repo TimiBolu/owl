@@ -192,3 +192,83 @@ fn points_are_there_after_a_checkpoint_and_a_reopen() {
     assert_eq!(rows[0].id, "b");
     assert_eq!(rows[0].get_field("at"), Some(&Value::List(vec![Value::Float(51.5), Value::Float(-0.12)])));
 }
+
+/// Two thousand places on a grid over Lagos and around, about 550 metres
+/// apart, and a few far away.
+fn grid() -> Db {
+    let db = Db::new();
+    db.script("schema places { id: String, kind: String, at: Optional(Point) }");
+    let mut rows = Vec::new();
+    for north in 0..50 {
+        for east in 0..40 {
+            let (latitude, longitude) = (6.40 + f64::from(north) * 0.005, 3.30 + f64::from(east) * 0.005);
+            rows.push(format!(r#"{{ id: "p{north}_{east}", kind: "grid", at: [{latitude:.4}, {longitude:.4}] }}"#));
+        }
+    }
+    rows.push(r#"{ id: "nairobi", kind: "far", at: [-1.2921, 36.8219] }"#.to_string());
+    rows.push(r#"{ id: "fiji", kind: "far", at: [-17.7134, 178.0650] }"#.to_string());
+    rows.push(r#"{ id: "samoa", kind: "far", at: [-13.7590, -172.1046] }"#.to_string());
+    rows.push(r#"{ id: "nowhere", kind: "far" }"#.to_string());
+    db.script(&format!("places.insert [{}]", rows.join(",")));
+    db
+}
+
+#[test]
+fn a_search_of_a_place_reads_that_place_from_the_index_and_finds_what_a_scan_finds() {
+    let db = grid();
+    let scored = |rows: &[Document]| -> Vec<(String, i64)> {
+        rows.iter().map(|row| (row.id.clone(), (db.number(row, "_score") * 1000.0).round() as i64)).collect()
+    };
+    for (place, k, within) in [
+        ("[6.4541, 3.3947]", 7, None),
+        ("[6.4541, 3.3947]", 500, Some(2_000)),
+        ("[6.52, 3.41]", 1, None),
+        ("[6.9, 3.9]", 25, None),
+        ("[-15.0, -179.5]", 2, None),
+        ("[-15.0, -179.5]", 10, Some(900_000)),
+        ("[50.0, 10.0]", 3, None),
+        ("[6.4541, 3.3947]", 3000, None),
+    ] {
+        let within = within.map_or(String::new(), |metres| format!(", within: {metres}"));
+        owl_db::executor::point_index_entries_read();
+        let found = db.rows(&format!("places.nearest {{ field: .at, query: {place}, k: {k}{within} }}"));
+        let read = owl_db::executor::point_index_entries_read();
+        assert!(read.is_some(), "the search of {place} did not use the index");
+        // A filter every row passes sends the search down the path that
+        // reads and measures every row.
+        let scanned = db.rows(&format!(
+            r#"places.where {{ .id != "" }}.nearest {{ field: .at, query: {place}, k: {k}{within} }}"#
+        ));
+        assert!(owl_db::executor::point_index_entries_read().is_none());
+        assert_eq!(scored(&found), scored(&scanned), "{place} k {k}{within}");
+    }
+
+    // Seven of two thousand, near the middle of the grid: a few hundred
+    // entries at the most are read, not all of them.
+    owl_db::executor::point_index_entries_read();
+    db.rows("places.nearest { field: .at, query: [6.4541, 3.3947], k: 7 }");
+    let read = owl_db::executor::point_index_entries_read().unwrap();
+    assert!(read < 400, "{read} entries read");
+    // Across the line where longitude turns over, Fiji and Samoa are
+    // both near.
+    assert_eq!(db.ids("places.nearest { field: .at, query: [-15.0, -179.5], k: 2 }"), ["fiji", "samoa"]);
+}
+
+#[test]
+fn the_index_of_points_follows_every_write() {
+    let db = grid();
+    let nearest = || db.ids("places.nearest { field: .at, query: [6.4541, 3.3947], k: 1 }");
+    let first = nearest();
+    db.script(r#"places.where { .id == "nowhere" }.update { at: [6.4541, 3.3947] }"#);
+    assert_eq!(nearest(), ["nowhere"]);
+    db.script(r#"places.where { .id == "nowhere" }.update { at: [40.0, 40.0] }"#);
+    assert_eq!(nearest(), first);
+    db.script(&format!(r#"places.where {{ .id == "{}" }}.delete()"#, first[0]));
+    assert_ne!(nearest(), first);
+    db.script(r#"places.where { .id == "nowhere" }.update { at: null }"#);
+    assert_eq!(db.rows("places.nearest { field: .at, query: [40.0, 40.0], k: 1, within: 1000 }").len(), 0);
+    // Every search above was the index's.
+    owl_db::executor::point_index_entries_read();
+    nearest();
+    assert!(owl_db::executor::point_index_entries_read().is_some());
+}

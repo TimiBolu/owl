@@ -2026,15 +2026,15 @@
         "test": null
       },
       {
-        "answer": "no",
-        "check": "",
+        "answer": "yes",
+        "check": "depots.nearest { field: .at, query: [6.5, 3.4], k: 5, within: 20000 }.select { id }",
         "feature": "Places and distances",
-        "gives": "",
-        "mongo": "db.customers.find({ location: {\n  $near: {\n    $geometry: { type: \"Point\",\n      coordinates: [3.4, 6.5] },\n    $maxDistance: 1000 } } })",
-        "note": "No geographic types or indexes.",
-        "oql": "",
-        "refuses": "customers.where { near(.address, [3.4, 6.5], 1000) }",
-        "sql": "-- PostGIS\nSELECT id FROM customers\nWHERE ST_DWithin(\n  location,\n  ST_MakePoint(3.4, 6.5)::geography,\n  1000);",
+        "gives": "{\"id\":\"ikeja\"}",
+        "mongo": "db.depots.find({ at: {\n  $near: {\n    $geometry: { type: \"Point\",\n      coordinates: [3.4, 6.5] },\n    $maxDistance: 20000 } } },\n  { _id: 1 }).limit(5)",
+        "note": "",
+        "oql": "schema depots { id: String, at: Point }\ndepots.insert [ { id: \"ikeja\", at: [6.6018, 3.3515] }, { id: \"abuja\", at: [9.0765, 7.3986] } ]",
+        "refuses": "",
+        "sql": "-- PostGIS\nSELECT id FROM depots\nWHERE ST_DWithin(\n  at,\n  ST_MakePoint(3.4, 6.5)::geography,\n  20000)\nORDER BY at <->\n  ST_MakePoint(3.4, 6.5)::geography\nLIMIT 5;",
         "test": null
       },
       {

@@ -44,9 +44,9 @@ of items, each of which refers to a product.
 | Schema | 12 | 2 | 5 |
 | Indexes | 6 | 0 | 3 |
 | Transactions | 7 | 0 | 3 |
-| Search and specialised data | 2 | 0 | 4 |
+| Search and specialised data | 3 | 0 | 3 |
 | Operations | 3 | 0 | 3 |
-| **All** | **151** | **3** | **20** |
+| **All** | **152** | **3** | **19** |
 
 ## Filtering
 
@@ -271,7 +271,7 @@ of items, each of which refers to a product.
 |---|---|---|---|---|
 | Nearest vectors | `ORDER BY embedding <-> $1 (pgvector)` | `$vectorSearch (Atlas)` | yes | `schema docs { id: String, embedding: Vector(3), index(.embedding, metric: "cosine") }`<br>`docs.insert [ { id: "d1", embedding: [1.0, 0.0, 0.0] }, { id: "d2", embedding: [0.0, 1.0, 0.0] } ]` |
 | Full-text search | `to_tsvector, @@, ts_rank` | `$text, $search (Atlas)` | no | No word index, stemming or ranking. Text is matched with `contains` and `matches`, which read the rows.<br>Refused: `customers.search("ada")` |
-| Places and distances | `PostGIS` | `2dsphere, $near, $geoWithin` | no | No geographic types or indexes.<br>Refused: `customers.where { near(.address, [3.4, 6.5], 1000) }` |
+| Places and distances | `PostGIS` | `2dsphere, $near, $geoWithin` | yes | `schema depots { id: String, at: Point }`<br>`depots.insert [ { id: "ikeja", at: [6.6018, 3.3515] }, { id: "abuja", at: [9.0765, 7.3986] } ]` |
 | Time series in buckets | `date_trunc, date_bin` | `$dateTrunc, time series collections` | yes | `orders.group_by { week: .placed.format("%G-W%V") }.select { week, n: count(), total: sum(.total) }.sort { .week }.limit(3)` |
 | Rows that expire | A scheduled DELETE | `TTL index` | no | Nothing deletes rows by age. It is a `delete()` run on a schedule. |
 | Being told when rows change | `LISTEN, NOTIFY, logical replication` | `change streams` | no | There is change-stream code in the repository, but no test drives it, so it is not counted. |

@@ -2120,16 +2120,20 @@ r#"db.customers.find(
 )"#),
         ("Places and distances",
 r#"-- PostGIS
-SELECT id FROM customers
+SELECT id FROM depots
 WHERE ST_DWithin(
-  location,
+  at,
   ST_MakePoint(3.4, 6.5)::geography,
-  1000);"#,
-r#"db.customers.find({ location: {
+  20000)
+ORDER BY at <->
+  ST_MakePoint(3.4, 6.5)::geography
+LIMIT 5;"#,
+r#"db.depots.find({ at: {
   $near: {
     $geometry: { type: "Point",
       coordinates: [3.4, 6.5] },
-    $maxDistance: 1000 } } })"#),
+    $maxDistance: 20000 } } },
+  { _id: 1 }).limit(5)"#),
         ("Time series in buckets",
 r#"SELECT
   to_char(placed, 'IYYY-"W"IW')

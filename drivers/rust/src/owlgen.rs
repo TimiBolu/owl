@@ -478,6 +478,10 @@ pub fn rust_type(declared: &str, owner: &str, inside: &mut Vec<Object>) -> Strin
     if within("Vector").is_some() {
         return "Vec<f32>".into();
     }
+    if declared == "Point" {
+        // A point is [latitude, longitude].
+        return "(f64, f64)".into();
+    }
     if let Some(inner) = within("Optional") {
         return match rust_type(inner, owner, inside) {
             // Null is already one of its values.
@@ -638,6 +642,8 @@ mod tests {
             ("Optional(List(String))", "Option<Vec<String>>"),
             ("Vector(64)", "Vec<f32>"),
             ("Optional(Vector(64))", "Option<Vec<f32>>"),
+            ("Point", "(f64, f64)"),
+            ("Optional(Point)", "Option<(f64, f64)>"),
             ("Any", "serde_json::Value"),
             ("Optional(Any)", "serde_json::Value"),
             ("List(Any)", "Vec<serde_json::Value>"),
