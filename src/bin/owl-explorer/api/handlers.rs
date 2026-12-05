@@ -170,6 +170,7 @@ fn format_field_type(ty: &FieldType) -> String {
         FieldType::Reference(reference) => format!("Ref({})", reference.target_schema),
         FieldType::List(inner) => format!("List({})", format_field_type(inner)),
         FieldType::Optional(inner) => format!("Optional({})", format_field_type(inner)),
+        FieldType::Point => "Point".to_string(),
     }
 }
 
@@ -603,6 +604,9 @@ fn coerce_json_value_to_field_type(
             }
         }
         FieldType::DateTime => parse_datetime_from_json(value).map(Value::DateTime),
+        // A point is the list of two numbers it is written as; the schema
+        // checks its range when it is stored.
+        FieldType::Point => json_to_value(value),
         FieldType::Object => {
             if value.is_object() {
                 json_to_value(value)

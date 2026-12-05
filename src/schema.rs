@@ -136,6 +136,18 @@ impl Schema {
                 }
                 Ok(())
             }
+            (FieldType::Point, value) => match crate::geo::pair(value) {
+                Some((latitude, longitude)) => match crate::geo::out_of_range(latitude, longitude) {
+                    Some(why) => Err(OQLError::SchemaValidation { message: format!("Point field '{field_name}': {why}") }),
+                    None => Ok(()),
+                },
+                None => Err(OQLError::SchemaValidation {
+                    message: format!(
+                        "Point field '{field_name}' takes [latitude, longitude], and was given {}",
+                        value.to_string_repr()
+                    ),
+                }),
+            },
             (FieldType::Reference(_ref_type), Value::Reference(objref)) => {
                 // Validate reference is not null (basic validation)
                 if objref.is_null() {
@@ -389,6 +401,9 @@ pub enum FieldType {
     Reference(ReferenceType), // Reference to another schema with metadata
     List(Box<FieldType>),
     Optional(Box<FieldType>),
+    /// A place on the earth: `[latitude, longitude]` in degrees. Added
+    /// last, so that schemas stored before it existed keep their meaning.
+    Point,
 }
 
 /// Metadata fields present on every Owl document independently of its
@@ -518,6 +533,15 @@ impl ReferenceType {
 impl FieldType {
     /// How many numbers a vector field holds, whether or not the field is
     /// optional. `None` for a field that is not a vector.
+    /// Whether the field holds a point, optional or not.
+    pub fn is_point(&self) -> bool {
+        match self {
+            FieldType::Point => true,
+            FieldType::Optional(inner) => inner.is_point(),
+            _ => false,
+        }
+    }
+
     pub fn vector_dimension(&self) -> Option<u32> {
         match self {
             FieldType::Vector { dim } => Some(*dim),
@@ -539,6 +563,7 @@ impl FieldType {
             FieldType::Reference(_) => "Reference",
             FieldType::List(_) => "List",
             FieldType::Optional(_) => "Optional",
+            FieldType::Point => "Point",
         }
     }
 

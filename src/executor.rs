@@ -6221,6 +6221,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             // A sort is exact.
             exact: Some(true),
             k_expression: None,
+            within: None,
         }));
         let searched = OQLQuery { collection: query.collection.clone(), operations };
         let Some((mut rows, _)) = self.nearest_from_column(&searched)? else {
@@ -6502,6 +6503,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
+        if self.searches_points(&documents, nearest_block) {
+            return self.apply_nearest_points(documents, nearest_block);
+        }
+        if nearest_block.within.is_some() {
+            return Err(OQLError::FunctionError {
+                message: "nearest.within is a distance in metres, for a search of a Point field".to_string(),
+            });
+        }
 
         // Nothing is near no vector, as nothing equals null.
         let Some(query_vector) = self.resolve_query_vector(&nearest_block.query)? else {
@@ -6590,6 +6599,64 @@ impl<S: DocumentStore> QueryExecutor<S> {
             output.push(document);
         }
         Ok(output)
+    }
+
+    /// Whether the field a search is of is declared a point.
+    fn searches_points(&self, documents: &[Document], block: &NearestBlock) -> bool {
+        let ([field], Some(first)) = (block.field.path.as_slice(), documents.first()) else {
+            return false;
+        };
+        matches!(self.store.get_schema(&first.schema), Ok(Some(schema))
+            if schema.get_field_type(field).is_some_and(FieldType::is_point))
+    }
+
+    /// `nearest` of a `Point` field: the `k` rows nearest a place, nearest
+    /// first, each with how far it is in metres as `._score`. With
+    /// `within`, none further than that many metres. A row with no point
+    /// is never found.
+    fn apply_nearest_points(&self, documents: Vec<Document>, block: &NearestBlock) -> OQLResult<Vec<Document>> {
+        let nothing = Document::new("__nearest_point__".to_string(), crate::document::Fields::default());
+        let asked = self.evaluate_expression(&nothing, &block.query)?;
+        if matches!(asked, Value::Null) {
+            return Ok(Vec::new());
+        }
+        let from = crate::geo::point("nearest.query", &asked)?;
+        let within = match &block.within {
+            None => f64::INFINITY,
+            Some(within) => match self.evaluate_expression(&nothing, within)? {
+                Value::Integer(metres) if metres >= 0 => metres as f64,
+                Value::Float(metres) if metres >= 0.0 => metres,
+                other => {
+                    return Err(OQLError::FunctionError {
+                        message: format!(
+                            "nearest.within is a distance in metres, nought or more, and it was given {}",
+                            other.to_string_repr()
+                        ),
+                    })
+                }
+            },
+        };
+        let name = block.field.path[0].as_str();
+        let mut found: Vec<(f64, usize)> = documents
+            .iter()
+            .enumerate()
+            .filter_map(|(at, document)| {
+                let (latitude, longitude) = crate::geo::pair(document.fields.get(name)?)?;
+                let metres = crate::geo::metres(from, (latitude, longitude));
+                (metres <= within).then_some((metres, at))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.truncate(self.rows_asked_for(block)?);
+        let mut documents: Vec<Option<Document>> = documents.into_iter().map(Some).collect();
+        Ok(found
+            .into_iter()
+            .filter_map(|(metres, at)| {
+                let mut document = documents[at].take()?;
+                document.fields.insert("_score".to_string(), Value::Float(metres));
+                Some(document)
+            })
+            .collect())
     }
 
     /// A query's operations by name, for `explain()`: what each one is, and
@@ -9187,6 +9254,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     .k_expression
                     .as_ref()
                     .map(|k| self.materialize_expression_with_scope(k, scope_document))
+                    .transpose()?,
+                within: block
+                    .within
+                    .as_ref()
+                    .map(|within| self.materialize_expression_with_scope(within, scope_document))
                     .transpose()?,
             }),
             Operation::Combine { how, other } => Operation::Combine {

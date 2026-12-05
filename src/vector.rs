@@ -157,7 +157,11 @@ pub fn is_vector_function(name: &str) -> bool {
 pub const FUNCTIONS: [(&str, fn(&[Value]) -> OQLResult<Value>); 7] = [
     ("dot", |args| of_two("dot", args, |a, b| number(dot(a, b)))),
     ("similarity", |args| of_two("similarity", args, |a, b| number(similarity(a, b)))),
-    ("distance", |args| of_two("distance", args, |a, b| number(squared_distance(a, b).sqrt()))),
+    // Two points are as far apart as they are on the earth, in metres.
+    ("distance", |args| match crate::geo::distance(args) {
+        Some(metres) => metres,
+        None => of_two("distance", args, |a, b| number(squared_distance(a, b).sqrt())),
+    }),
     ("norm", |args| of_one("norm", args, |a| number(norm(a)))),
     ("normalize", |args| {
         of_one("normalize", args, |a| {
