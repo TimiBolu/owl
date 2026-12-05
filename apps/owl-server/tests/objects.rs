@@ -365,3 +365,144 @@ async fn a_read_is_not_answered_from_a_commit_that_could_not_be_shipped() {
     assert_ne!(status, StatusCode::OK, "{body}");
     assert!(body.to_string().contains("could not be made durable"), "{body}");
 }
+
+/// A server that writes the database with a lease, or one that took it
+/// over, and its lease.
+fn with_lease(
+    directory: &Path,
+    bucket: &Path,
+    role: Role,
+    address: &str,
+    lease: std::time::Duration,
+) -> (Service, owl_server::WriterLease, owl_server::LeaseGate) {
+    let options = ObjectOptions { objects: Objects::Directory(bucket.to_path_buf()), role, cache_bytes: 8 << 20 };
+    let data = directory.join("shop.owl");
+    let (store, filesystem) = owl_server::open_writer(&data, 64 << 20, &options, true).unwrap();
+    let gate = owl_server::LeaseGate::default();
+    let held = owl_server::WriterLease::new(filesystem, address, lease, gate.clone());
+    held.renew().unwrap();
+    let (app, _) = router(
+        store.clone(),
+        Options {
+            lease: gate.clone(),
+            pointer: Some(owl_server::PointerSource::new(&data, &options).unwrap()),
+            ..Options::default()
+        },
+    );
+    (Service { store, app }, held, gate)
+}
+
+async fn get(service: &Service, path: &str) -> (StatusCode, Value) {
+    let request = Request::builder().method("GET").uri(path).body(Body::empty()).unwrap();
+    let response = service.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_standby_takes_over_from_a_writer_that_has_gone_silent_and_the_writer_then_answers_nothing() {
+    use std::time::{Duration, Instant};
+    let (bucket, here, there) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let lease = Duration::from_secs(30);
+    let (writer, held, gate) = with_lease(here.path(), bucket.path(), Role::Writer, "http://one:7878", lease);
+    writer.insert(0..100).await;
+    writer.store.checkpoint().unwrap();
+    // Acknowledged and not yet in a publication: only in the shipped log.
+    writer.insert(100..120).await;
+
+    // The standby serves what was published, as a reader does, and
+    // watches the pointer. Any server says who the writer is.
+    let reading = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Reader,
+        cache_bytes: 8 << 20,
+    };
+    let data = there.path().join("shop.owl");
+    let (_reader, copy) = Reader::open(&data, 64 << 20, &reading).unwrap();
+    let (app, _) = router(
+        copy.clone(),
+        Options { pointer: Some(owl_server::PointerSource::new(&data, &reading).unwrap()), ..Options::default() },
+    );
+    let standing = Service { store: copy, app };
+    assert_eq!(standing.count().await, 100);
+    let (status, said) = get(&standing, "/v1/writer").await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!((said["address"].as_str(), said["lease_ms"].as_u64()), (Some("http://one:7878"), Some(30_000)));
+
+    // While the writer renews, it has not stopped, however long passes
+    // on the standby's clock.
+    let mut standby = owl_server::Standby::new(&data, &reading, Duration::from_secs(1)).unwrap();
+    let began = Instant::now();
+    assert!(!standby.writer_stopped(began).unwrap());
+    for turn in 1..=4 {
+        held.renew().unwrap();
+        assert!(!standby.writer_stopped(began + Duration::from_secs(50 * turn)).unwrap());
+    }
+    // Silent for less than twice its lease: not yet. For more: stopped.
+    let last = began + Duration::from_secs(200);
+    assert!(!standby.writer_stopped(last + Duration::from_secs(59)).unwrap());
+    assert!(standby.writer_stopped(last + Duration::from_secs(61)).unwrap());
+
+    // It takes over where it stands, beside the copies it read from,
+    // with every row the writer acknowledged.
+    let (taken, new_lease, _) = with_lease(there.path(), bucket.path(), Role::TakeOver, "http://two:7878", lease);
+    assert_eq!(taken.count().await, 120);
+    taken.insert(120..130).await;
+    let (_, said) = get(&standing, "/v1/writer").await;
+    assert_eq!(said["address"], "http://two:7878", "{said}");
+    assert_eq!(said["writer"].as_u64(), Some(2), "{said}");
+    new_lease.renew().unwrap();
+
+    // The old writer was only slow. Its next renewal tells it, and from
+    // then it answers nothing: not a write, not a read.
+    assert_eq!(writer.count().await, 120, "until it asks, it does not know");
+    assert!(held.renew().is_err());
+    assert!(gate.lost());
+    let (status, body) = writer.post("/v1/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "lease_lapsed", "{body}");
+    let (status, body) = writer
+        .post("/v1/insert", json!({ "collection": "notes", "documents": [{ "id": "late", "n": 1 }] }))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(taken.count().await, 130);
+}
+
+#[tokio::test]
+async fn a_writer_whose_lease_has_run_out_answers_nothing_until_it_is_renewed() {
+    use std::time::Duration;
+    let (bucket, here) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (writer, held, gate) =
+        with_lease(here.path(), bucket.path(), Role::Writer, "http://one:7878", Duration::from_millis(150));
+    writer.insert(0..10).await;
+    assert_eq!(writer.count().await, 10);
+
+    std::thread::sleep(Duration::from_millis(200));
+    let (status, body) = writer.post("/v1/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "lease_lapsed", "{body}");
+    assert!(!gate.lost());
+
+    // A longer lease this time, so the test is not a race.
+    let longer = owl_server::WriterLease::new(
+        owl_server::open_writer(
+            &here.path().join("other.owl"),
+            64 << 20,
+            &ObjectOptions {
+                objects: Objects::Directory(bucket.path().to_path_buf()),
+                role: Role::Writer,
+                cache_bytes: 8 << 20,
+            },
+            false,
+        )
+        .unwrap()
+        .1,
+        "",
+        Duration::from_secs(30),
+        owl_server::LeaseGate::default(),
+    );
+    longer.renew().unwrap();
+    drop(longer);
+    drop(held);
+}

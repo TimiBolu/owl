@@ -39,6 +39,7 @@ you do not trust.
 | `POST /v1/transactions/{id}/rollback` | `{}` | `{"rolled_back": true}` |
 | `POST /v1/backups` | `{}` | `{"name": .., "committed_lsn": n, "files": n, "bytes": n}` |
 | `GET /v1/catalogue` | | what is in the database; see below |
+| `GET /v1/writer` | | `{"writer": n, "address": "..", "lease_ms": n, ..}`: who writes a database kept in an object store |
 | `POST /v1/check` | `{"query": ".."}` | `{"ok": true, ..}` or `{"ok": false, "problem": {..}}` |
 | `POST /mcp` | one JSON-RPC message | the tools a language model uses; see below |
 
@@ -310,6 +311,9 @@ database for reading, with nothing but the bucket.
 | `--checkpoint-seconds` | `OWL_CHECKPOINT_SECONDS` | Checkpoint this often when something has been written |
 | `--refresh-seconds` | `OWL_REFRESH_SECONDS` | With `--read-only`: look this often for a newer publication |
 | `--replicate-wal` | `OWL_REPLICATE_WAL` | Ship the log to the object store before a commit is acknowledged; see below |
+| `--lease-seconds` | `OWL_LEASE_SECONDS` | On a writer: keep a lease this long. On a standby: the least silence before it takes over |
+| `--advertise` | `OWL_ADVERTISE` | The address clients reach this server at, given out by `GET /v1/writer` |
+| `--standby` | | Serve as `--read-only` does, and take over when the writer goes silent; see below |
 
 The access key and secret are read from `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`.
@@ -357,6 +361,44 @@ It begins from the last publication, so whatever the old writer committed
 after its last checkpoint is not carried over. If the old writer is still
 running it keeps answering from its own disk, but it can no longer publish
 and cannot be started again as the writer.
+
+**Taking over without being told.** Start the writer with
+`--lease-seconds` and one or more others with `--standby`, all with
+`--replicate-wal`.
+
+```bash
+owl-server --data a/shop.owl --s3-bucket shop --replicate-wal --lease-seconds 10 --advertise http://a:7878
+```
+
+```bash
+owl-server --data b/shop.owl --s3-bucket shop --replicate-wal --lease-seconds 10 --advertise http://b:7878 --standby
+```
+
+- The writer says it is alive by changing the database's pointer in the
+  object store three times in each lease. Nothing else is needed between
+  the servers: they never speak to each other, and there is no third one
+  to run.
+- A standby serves reads from what was published. It asks the object
+  store whether the pointer has moved, and times how long it has not by
+  its own clock, so the clocks of two machines are never compared. Once
+  the pointer has been still for twice the writer's lease, it takes over
+  as `--take-over` does and is the writer from then on, with a lease of
+  its own. With several standbys the first to change the pointer is the
+  writer and the rest go on standing by.
+- A writer that has not renewed within its lease answers nothing, `503
+  lease_lapsed`, until a renewal is taken: by then a standby may be about
+  to replace it. So the old writer has stopped answering before the new
+  one starts, by a whole lease. A writer that finds another has the
+  database exits, to be started again as a standby.
+- `GET /v1/writer` on any server of the database, a reader or one whose
+  lease has run out included, reads the pointer and says where the
+  writer is. A client that is refused asks it and goes there.
+- With a lease of ten seconds a dead writer is replaced in twenty to
+  about twenty-five. A shorter lease is a quicker take-over and more
+  requests to the object store: three a lease from the writer, and the
+  same number of cheap ones from each standby.
+- Without `--replicate-wal` a take-over begins from the last publication
+  and loses what was committed after it, as below.
 
 **Shipping the log.** With `--replicate-wal` the writer also puts each
 commit's part of the log in the object store, and acknowledges the commit
@@ -424,4 +466,5 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 422 | `key_reused` | The `Idempotency-Key` was used before, for a different request |
 | 422 | `rejected` | Owl refused the statement: a type, a constraint, an unknown field |
 | 503 | `stale_replica` | The server has not reached the `min_lsn` asked for |
+| 503 | `lease_lapsed` | The writer could not renew its lease, or another server has taken the database; ask `GET /v1/writer` |
 | 500 | `internal` | The storage engine failed |

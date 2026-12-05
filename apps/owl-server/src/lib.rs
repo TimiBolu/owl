@@ -156,10 +156,25 @@ pub fn open_in_objects_with_wal_replication(
     options: &ObjectOptions,
     replicate_wal: bool,
 ) -> Result<Arc<RustStore>, String> {
+    if options.role == Role::Reader {
+        return Ok(Reader::open(data, max_size_bytes, options)?.1);
+    }
+    Ok(open_writer(data, max_size_bytes, options, replicate_wal)?.0)
+}
+
+/// Open the database at `data` as its writer, claiming it or taking it
+/// over as `options.role` says, and give with it what renews the
+/// writer's lease: see [`WriterLease`].
+pub fn open_writer(
+    data: &std::path::Path,
+    max_size_bytes: usize,
+    options: &ObjectOptions,
+    replicate_wal: bool,
+) -> Result<(Arc<RustStore>, Arc<owl_db::storage_engine::ObjectFileSystem>), String> {
     use owl_db::simulation::filesystem::RealFileSystem;
     use owl_db::storage_engine::ObjectFileSystem;
     if options.role == Role::Reader {
-        return Ok(Reader::open(data, max_size_bytes, options)?.1);
+        return Err("a reader is not a writer".to_string());
     }
     let (directory, name) = directory_and_name(data)?;
     let objects = object_store(&options.objects)?;
@@ -176,8 +191,176 @@ pub fn open_in_objects_with_wal_replication(
     if replicate_wal {
         store.replicate_wal(filesystem.clone()).map_err(|error| error.to_string())?;
     }
-    store.publish_after_checkpoints(filesystem).map_err(|error| error.to_string())?;
-    Ok(Arc::new(store))
+    store.publish_after_checkpoints(filesystem.clone()).map_err(|error| error.to_string())?;
+    Ok((Arc::new(store), filesystem))
+}
+
+/// Whether this server may answer, by its writer's lease.
+///
+/// A writer that keeps a lease says so in the database's pointer, and a
+/// standby that sees the pointer still for twice the lease takes the
+/// database over. So a writer that has not renewed within its lease must
+/// take itself for replaced: from then it answers nothing, until a
+/// renewal is taken again. A server with no lease, and a reader, always
+/// may.
+#[derive(Clone, Default)]
+pub struct LeaseGate(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+enum Held {
+    /// No lease is kept.
+    #[default]
+    Free,
+    /// The lease holds until then.
+    Until(Instant),
+    /// Another writer has taken the database.
+    Lost(String),
+}
+
+impl std::fmt::Debug for LeaseGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LeaseGate")
+    }
+}
+
+impl LeaseGate {
+    /// Why this server may not answer now, if it may not.
+    pub fn refusal(&self) -> Option<String> {
+        match &*self.0.lock().expect("lease gate") {
+            Held::Free => None,
+            Held::Until(until) if Instant::now() < *until => None,
+            Held::Until(_) => Some(
+                "this server's lease on the database has run out and could not be renewed, so another \
+                 server may have taken it over; nothing is answered until the lease is renewed"
+                    .to_string(),
+            ),
+            Held::Lost(why) => Some(why.clone()),
+        }
+    }
+
+    /// Whether another writer has taken the database from this one.
+    pub fn lost(&self) -> bool {
+        matches!(&*self.0.lock().expect("lease gate"), Held::Lost(_))
+    }
+}
+
+/// A writer's lease on a database kept in an object store, and how it is
+/// renewed. Call [`WriterLease::renew`] a few times within each lease.
+#[derive(Clone)]
+pub struct WriterLease {
+    filesystem: Arc<owl_db::storage_engine::ObjectFileSystem>,
+    address: String,
+    lease: Duration,
+    gate: LeaseGate,
+}
+
+impl WriterLease {
+    /// A lease of `lease` on the database `filesystem` writes, for a
+    /// server clients reach at `address`. `gate` is the one given to the
+    /// server's [`Options`].
+    pub fn new(
+        filesystem: Arc<owl_db::storage_engine::ObjectFileSystem>,
+        address: &str,
+        lease: Duration,
+        gate: LeaseGate,
+    ) -> Self {
+        Self { filesystem, address: address.to_string(), lease, gate }
+    }
+
+    /// How long the lease is.
+    pub fn length(&self) -> Duration {
+        self.lease
+    }
+
+    /// Say in the pointer that this writer is alive. Taken, the server
+    /// may answer for one lease more, counted from before it asked. Not
+    /// taken because the object store did not answer, the lease runs on
+    /// to its end as it was. Refused because another writer has the
+    /// database, this server answers nothing again.
+    pub fn renew(&self) -> Result<(), String> {
+        let asked = Instant::now();
+        match self.filesystem.renew_lease(&self.address, self.lease) {
+            Ok(()) => {
+                let mut held = self.gate.0.lock().expect("lease gate");
+                if !matches!(*held, Held::Lost(_)) {
+                    *held = Held::Until(asked + self.lease);
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                *self.gate.0.lock().expect("lease gate") = Held::Lost(error.to_string());
+                Err(error.to_string())
+            }
+            Err(error) => {
+                let mut held = self.gate.0.lock().expect("lease gate");
+                // A writer that has never held its lease does not answer
+                // on the strength of one it could not take.
+                if matches!(*held, Held::Free) {
+                    *held = Held::Until(asked);
+                }
+                Err(format!("renew the lease: {error}"))
+            }
+        }
+    }
+}
+
+/// A server standing by to take a database over: it watches the pointer,
+/// and says when the writer has been silent long enough to be replaced.
+pub struct Standby {
+    objects: Arc<dyn owl_db::storage_engine::ObjectStore>,
+    name: String,
+    watch: owl_db::storage_engine::PointerWatch,
+    /// The least time the pointer must be still, whatever the writer
+    /// said its lease was.
+    patience: Duration,
+}
+
+impl Standby {
+    /// Watch the database at `data` in `options`' object store. The
+    /// writer is taken to have stopped once the pointer has been still
+    /// for twice the lease the writer gave, and never less than
+    /// `patience`.
+    pub fn new(data: &std::path::Path, options: &ObjectOptions, patience: Duration) -> Result<Self, String> {
+        let (_, name) = directory_and_name(data)?;
+        Ok(Self { objects: object_store(&options.objects)?, name, watch: Default::default(), patience })
+    }
+
+    /// Look at the pointer at `now`, and say whether the writer has
+    /// stopped. The time is this server's own: no other clock is read.
+    /// A database never published has nothing to take over from.
+    pub fn writer_stopped(&mut self, now: Instant) -> Result<bool, String> {
+        let still = self
+            .watch
+            .look(self.objects.as_ref(), &self.name, now)
+            .map_err(|error| format!("look at the pointer of '{}': {error}", self.name))?;
+        let Some(pointer) = self.watch.pointer().filter(|pointer| pointer.number > 0) else {
+            return Ok(false);
+        };
+        let lease = Duration::from_millis(pointer.lease_ms);
+        Ok(still >= self.patience.max(lease.saturating_mul(2)))
+    }
+}
+
+/// Where the database's pointer is, for a server to say who its writer
+/// is: see `GET /v1/writer`.
+#[derive(Clone)]
+pub struct PointerSource {
+    objects: Arc<dyn owl_db::storage_engine::ObjectStore>,
+    name: String,
+}
+
+impl std::fmt::Debug for PointerSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "PointerSource({})", self.name)
+    }
+}
+
+impl PointerSource {
+    /// The pointer of the database at `data` in `options`' object store.
+    pub fn new(data: &std::path::Path, options: &ObjectOptions) -> Result<Self, String> {
+        let (_, name) = directory_and_name(data)?;
+        Ok(Self { objects: object_store(&options.objects)?, name })
+    }
 }
 
 /// A reader of a database in an object store, which can look for a newer
@@ -363,6 +546,12 @@ pub struct Options {
     /// kept, so that the same key sent again gets that answer and the
     /// write is not made twice. A day by default.
     pub request_memory: Duration,
+    /// The writer's lease, when it keeps one: see [`LeaseGate`]. Nothing
+    /// is answered while it has run out.
+    pub lease: LeaseGate,
+    /// Where the database's pointer is, when it is kept in an object
+    /// store, for `GET /v1/writer`.
+    pub pointer: Option<PointerSource>,
 }
 
 impl Default for Options {
@@ -377,6 +566,8 @@ impl Default for Options {
                 rows: Some(100_000),
             },
             request_memory: Duration::from_secs(24 * 60 * 60),
+            lease: LeaseGate::default(),
+            pointer: None,
         }
     }
 }
@@ -432,6 +623,7 @@ pub fn router(store: Arc<RustStore>, options: Options) -> (Router, Janitor) {
         .route("/v1/transactions/:id/rollback", post(rollback))
         .route("/v1/backups", post(backup))
         .route("/v1/catalogue", get(catalogue))
+        .route("/v1/writer", get(writer))
         .route("/v1/check", post(check))
         .route("/mcp", post(mcp::answer).get(mcp::no_stream))
         .layer(middleware::from_fn_with_state(server.clone(), authorize));
@@ -662,6 +854,14 @@ async fn authorize(State(server): State<Server>, request: Request, next: Next) -
                 "a valid bearer token is required",
             )
             .into_response();
+        }
+    }
+    // A writer whose lease has run out does nothing for anyone, so that
+    // nothing is written here that the database's next writer never had.
+    // It still says who the writer is, which is what a client then asks.
+    if request.uri().path() != "/v1/writer" {
+        if let Some(why) = server.options.lease.refusal() {
+            return Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why).into_response();
         }
     }
     next.run(request).await
@@ -945,7 +1145,14 @@ impl Server {
     /// have. That covers a read, a statement in a transaction that has
     /// not committed, and an answer kept from a write whose sync is still
     /// under way. With nothing waiting to be synced this costs nothing.
+    ///
+    /// A writer that keeps a lease answers only while it holds: past it,
+    /// another server may have taken the database over, and what this
+    /// one has would not be what a client finds there.
     fn settled(&self) -> Result<(), Failure> {
+        if let Some(why) = self.options.lease.refusal() {
+            return Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why));
+        }
         Ok(self.store.get().wait_until_durable()?)
     }
 
@@ -1064,6 +1271,36 @@ async fn catalogue(State(server): State<Server>) -> Response {
         // The same, as a schema short enough to sit in a prompt.
         body["text"] = json!(catalogue.as_text());
         Ok(body)
+    })
+    .await
+}
+
+/// Who writes the database, as its pointer in the object store says: the
+/// writer's number, where it said clients reach it, and its lease. A
+/// client that has lost its writer asks any server this, a reader
+/// included, and goes where it is told.
+async fn writer(State(server): State<Server>) -> Response {
+    blocking(move || {
+        let Some(source) = &server.options.pointer else {
+            return Err(Failure::new(
+                StatusCode::NOT_FOUND,
+                "no_object_store",
+                "this database is not kept in an object store, so this server is its only writer",
+            ));
+        };
+        let pointer = owl_db::storage_engine::Published::pointer_of(source.objects.as_ref(), &source.name)
+            .map_err(|error| Failure::new(StatusCode::BAD_GATEWAY, "object_store", format!("read the pointer: {error}")))?;
+        let Some(pointer) = pointer else {
+            return Err(Failure::new(StatusCode::NOT_FOUND, "unclaimed", "no writer has claimed this database"));
+        };
+        Ok(json!({
+            "writer": pointer.writer,
+            "address": pointer.address,
+            "lease_ms": pointer.lease_ms,
+            "beat": pointer.beat,
+            "publication": pointer.number,
+            "commit": pointer.committed_lsn,
+        }))
     })
     .await
 }

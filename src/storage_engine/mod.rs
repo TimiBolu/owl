@@ -33,8 +33,8 @@ pub use group_commit::GroupCommitter;
 pub use key::TypedKey;
 pub use object_ref::ObjRef;
 pub use object_store::{
-    DirectoryObjectStore, Follower, MemoryObjectStore, ObjectFileSystem, ObjectStore, PartCache, Published,
-    PublishedFile, Whole,
+    DirectoryObjectStore, Follower, MemoryObjectStore, ObjectFileSystem, ObjectStore, PartCache, PointerWatch,
+    Published, PublishedFile, Whole,
 };
 pub(crate) use record::{BorrowedRecordValue, CompiledSchema, RecordCodec, RecordView};
 pub use backup::{BackupFile, BackupInfo};
