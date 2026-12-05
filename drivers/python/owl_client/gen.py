@@ -242,6 +242,9 @@ def python_type(declared: str) -> str:
     server cannot tell is Any."""
     declared = declared.strip()
     plain = {"String": "str", "Integer": "int", "Float": "float", "Boolean": "bool", "DateTime": "str"}
+    if declared == "Point":
+        # A point is [latitude, longitude].
+        return "list[float]"
     if declared in plain:
         # A DateTime is RFC 3339 text: the driver returns it as it came.
         return plain[declared]

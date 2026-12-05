@@ -496,9 +496,9 @@ fn search() -> Vec<Row> {
         no("Full-text search", "to_tsvector, @@, ts_rank", "$text, $search (Atlas)",
             "No word index, stemming or ranking. Text is matched with `contains` and `matches`, which read the rows.")
             .refusing(r#"customers.search("ada")"#),
-        no("Places and distances", "PostGIS", "2dsphere, $near, $geoWithin",
-            "No geographic types or indexes.")
-            .refusing("customers.where { near(.address, [3.4, 6.5], 1000) }"),
+        yes("Places and distances", "PostGIS", "2dsphere, $near, $geoWithin",
+            "schema depots { id: String, at: Point }\ndepots.insert [ { id: \"ikeja\", at: [6.6018, 3.3515] }, { id: \"abuja\", at: [9.0765, 7.3986] } ]", r#"{"id":"ikeja"}"#)
+            .check(r#"depots.nearest { field: .at, query: [6.5, 3.4], k: 5, within: 20000 }.select { id }"#),
         yes("Time series in buckets", "date_trunc, date_bin", "$dateTrunc, time series collections",
             r#"orders.group_by { week: .placed.format("%G-W%V") }.select { week, n: count(), total: sum(.total) }.sort { .week }.limit(3)"#, r#"{"n":1,"total":26.5,"week":"2026-W02"} {"n":2,"total":210.0,"week":"2026-W07"} {"n":1,"total":42.0,"week":"2026-W09"}"#),
         no("Rows that expire", "(a scheduled DELETE)", "TTL index",

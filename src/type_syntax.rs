@@ -32,6 +32,9 @@ where
         let inner_type = parse_declared_field_type(inner, schema_exists)?;
         return Ok(FieldType::Optional(Box::new(inner_type)));
     }
+    if raw == "Point" {
+        return Ok(FieldType::Point);
+    }
     if let Some(dim_raw) = raw
         .strip_prefix("Vector(")
         .and_then(|s| s.strip_suffix(')'))

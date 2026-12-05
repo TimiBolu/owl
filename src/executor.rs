@@ -6221,6 +6221,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             // A sort is exact.
             exact: Some(true),
             k_expression: None,
+            within: None,
         }));
         let searched = OQLQuery { collection: query.collection.clone(), operations };
         let Some((mut rows, _)) = self.nearest_from_column(&searched)? else {
@@ -6431,6 +6432,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// field's index when it has one, and otherwise by comparing every
     /// vector where the store keeps them packed.
     fn nearest_of_all(&self, query: &OQLQuery, block: &NearestBlock) -> OQLResult<Option<Vec<Document>>> {
+        if let Some(rows) = self.nearest_points_from_index(query, block)? {
+            return Ok(Some(rows));
+        }
         let Some((field, wanted, metric, k)) = self.search_asked(&query.collection, block)? else {
             return Ok(None);
         };
@@ -6501,6 +6505,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
     ) -> OQLResult<Vec<Document>> {
         if documents.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.searches_points(&documents, nearest_block) {
+            return self.apply_nearest_points(documents, nearest_block);
+        }
+        if nearest_block.within.is_some() {
+            return Err(OQLError::FunctionError {
+                message: "nearest.within is a distance in metres, for a search of a Point field".to_string(),
+            });
         }
 
         // Nothing is near no vector, as nothing equals null.
@@ -6590,6 +6602,184 @@ impl<S: DocumentStore> QueryExecutor<S> {
             output.push(document);
         }
         Ok(output)
+    }
+
+    /// Whether the field a search is of is declared a point.
+    fn searches_points(&self, documents: &[Document], block: &NearestBlock) -> bool {
+        let ([field], Some(first)) = (block.field.path.as_slice(), documents.first()) else {
+            return false;
+        };
+        matches!(self.store.get_schema(&first.schema), Ok(Some(schema))
+            if schema.get_field_type(field).is_some_and(FieldType::is_point))
+    }
+
+    /// The furthest a search of points may find a row, in metres: what
+    /// `within` comes to, or any distance when there is none.
+    fn metres_asked_for(&self, block: &NearestBlock) -> OQLResult<f64> {
+        let Some(within) = &block.within else {
+            return Ok(f64::INFINITY);
+        };
+        let nothing = Document::new("__nearest_within__".to_string(), crate::document::Fields::default());
+        match self.evaluate_expression(&nothing, within)? {
+            Value::Integer(metres) if metres >= 0 => Ok(metres as f64),
+            Value::Float(metres) if metres >= 0.0 => Ok(metres),
+            other => Err(OQLError::FunctionError {
+                message: format!(
+                    "nearest.within is a distance in metres, nought or more, and it was given {}",
+                    other.to_string_repr()
+                ),
+            }),
+        }
+    }
+
+    /// `collection.nearest { field: .at, .. }` of a `Point` field over a
+    /// whole collection, from the index of the field's cells: only the
+    /// index's entries around the place are read, and then only the rows
+    /// found. With `within`, the entries of that circle. Without, the
+    /// entries of a circle that is widened until it holds `k` rows.
+    ///
+    /// `None` when the field is not a point or has no such index, and
+    /// inside a transaction that has written, whose rows the index does
+    /// not hold yet: the rows are then read and measured one by one.
+    fn nearest_points_from_index(&self, query: &OQLQuery, block: &NearestBlock) -> OQLResult<Option<Vec<Document>>> {
+        use crate::storage::{ScalarIndexBound, ScalarIndexDirection, ScalarIndexRange};
+        let [field] = block.field.path.as_slice() else {
+            return Ok(None);
+        };
+        let is_point = self
+            .schema_of(&query.collection)?
+            .is_some_and(|schema| schema.get_field_type(field).is_some_and(FieldType::is_point));
+        if !is_point || self.store.has_pending_writes()? {
+            return Ok(None);
+        }
+        let cells = crate::geo::cell_field(field);
+        let indexes = self.store.list_scalar_indexes(Some(&query.collection))?;
+        let Some(index) = indexes.iter().find(|index| index.fields == [cells.clone()]) else {
+            return Ok(None);
+        };
+        let nothing = Document::new("__nearest_point__".to_string(), crate::document::Fields::default());
+        let asked = self.evaluate_expression(&nothing, &block.query)?;
+        if matches!(asked, Value::Null) {
+            return Ok(Some(Vec::new()));
+        }
+        let from = crate::geo::point("nearest.query", &asked)?;
+        let within = self.metres_asked_for(block)?;
+        let k = self.rows_asked_for(block)?;
+
+        // Half way round the earth is as far as anything is.
+        let furthest = 20_100_000.0;
+        let mut radius = if within.is_finite() { within } else { 1_000.0 };
+        let mut entries_read = 0usize;
+        let near = loop {
+            let reach = radius.min(furthest);
+            // Each entry's cell says where its point is to within two
+            // centimetres, so the entries are measured before any row is
+            // read.
+            let mut near: Vec<(f64, crate::document::ObjRef)> = Vec::new();
+            for (first, last) in crate::geo::runs_within(from, reach) {
+                let bound = |cell: i64| {
+                    Some(ScalarIndexBound { values: vec![Value::Integer(cell)], inclusive: true, prefix_end: false })
+                };
+                let mut range = ScalarIndexRange {
+                    lower: bound(first),
+                    upper: bound(last),
+                    limit: None,
+                    after: None,
+                    direction: ScalarIndexDirection::Ascending,
+                };
+                loop {
+                    let Some(page) = self.store.scan_scalar_index(&query.collection, &index.name, &range)? else {
+                        return Ok(None);
+                    };
+                    entries_read += page.encoded_keys.len();
+                    for (key, row) in page.encoded_keys.iter().zip(&page.object_refs) {
+                        let Value::Integer(cell) = crate::storage_engine::TypedKey::decode_component(key, 0)? else {
+                            continue;
+                        };
+                        let metres = crate::geo::metres(from, crate::geo::place_of(cell));
+                        if metres <= reach + 1.0 {
+                            near.push((metres, *row));
+                        }
+                    }
+                    match page.next_cursor {
+                        Some(cursor) => range.after = Some(cursor),
+                        None => break,
+                    }
+                }
+            }
+            if within.is_finite() || near.len() >= k || reach >= furthest {
+                break near;
+            }
+            radius *= 4.0;
+        };
+        POINT_INDEX_SEARCHES.with(|last| last.set(Some(entries_read)));
+
+        // The rows that may be among the k nearest are read and measured
+        // exactly: those no further than the k-th by its cell, and a
+        // little over for what a cell does not say.
+        let mut near = near;
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        if let Some((kth, _)) = near.get(k.saturating_sub(1)).copied() {
+            near.retain(|(metres, _)| *metres <= kth + 0.5);
+        }
+        let refs: Vec<crate::document::ObjRef> = near.iter().map(|(_, row)| *row).collect();
+        let mut found: Vec<(f64, crate::document::ObjRef, Document)> = self
+            .store
+            .navigate_references(&refs)?
+            .into_iter()
+            .zip(refs)
+            .filter_map(|(row, at)| {
+                let row = row?;
+                let metres = crate::geo::metres(from, crate::geo::pair(row.fields.get(field)?)?);
+                (row.schema == query.collection && metres <= within).then_some((metres, at, row))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.truncate(k);
+        Ok(Some(
+            found
+                .into_iter()
+                .map(|(metres, _, mut row)| {
+                    row.fields.insert("_score".to_string(), Value::Float(metres));
+                    row
+                })
+                .collect(),
+        ))
+    }
+
+    /// `nearest` of a `Point` field: the `k` rows nearest a place, nearest
+    /// first, each with how far it is in metres as `._score`. With
+    /// `within`, none further than that many metres. A row with no point
+    /// is never found.
+    fn apply_nearest_points(&self, documents: Vec<Document>, block: &NearestBlock) -> OQLResult<Vec<Document>> {
+        let nothing = Document::new("__nearest_point__".to_string(), crate::document::Fields::default());
+        let asked = self.evaluate_expression(&nothing, &block.query)?;
+        if matches!(asked, Value::Null) {
+            return Ok(Vec::new());
+        }
+        let from = crate::geo::point("nearest.query", &asked)?;
+        let within = self.metres_asked_for(block)?;
+        let name = block.field.path[0].as_str();
+        let mut found: Vec<(f64, usize)> = documents
+            .iter()
+            .enumerate()
+            .filter_map(|(at, document)| {
+                let (latitude, longitude) = crate::geo::pair(document.fields.get(name)?)?;
+                let metres = crate::geo::metres(from, (latitude, longitude));
+                (metres <= within).then_some((metres, at))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.truncate(self.rows_asked_for(block)?);
+        let mut documents: Vec<Option<Document>> = documents.into_iter().map(Some).collect();
+        Ok(found
+            .into_iter()
+            .filter_map(|(metres, at)| {
+                let mut document = documents[at].take()?;
+                document.fields.insert("_score".to_string(), Value::Float(metres));
+                Some(document)
+            })
+            .collect())
     }
 
     /// A query's operations by name, for `explain()`: what each one is, and
@@ -9187,6 +9377,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     .k_expression
                     .as_ref()
                     .map(|k| self.materialize_expression_with_scope(k, scope_document))
+                    .transpose()?,
+                within: block
+                    .within
+                    .as_ref()
+                    .map(|within| self.materialize_expression_with_scope(within, scope_document))
                     .transpose()?,
             }),
             Operation::Combine { how, other } => Operation::Combine {
@@ -17217,6 +17412,19 @@ thread_local! {
 
 thread_local! {
     static INDEX_TALLIES_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static POINT_INDEX_SEARCHES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many index entries the last search of points on this thread read,
+/// taking the number. `None` when none has used the index since it was
+/// last taken. Intended for tests, which use it to show a search read the
+/// entries of a place and not every row.
+#[doc(hidden)]
+pub fn point_index_entries_read() -> Option<usize> {
+    POINT_INDEX_SEARCHES.with(std::cell::Cell::take)
 }
 
 /// How many relationship tallies this thread has answered from an index

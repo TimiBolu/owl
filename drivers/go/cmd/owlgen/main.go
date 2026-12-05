@@ -432,6 +432,10 @@ func goType(declared string, param bool, imports map[string]bool) string {
 	if _, is := inside("Vector"); is {
 		return "[]float32"
 	}
+	if declared == "Point" {
+		// A point is [latitude, longitude].
+		return "[2]float64"
+	}
 	if inner, is := inside("Optional"); is {
 		of := goType(inner, param, imports)
 		// A slice, any and json.RawMessage can be nil as they are, and a

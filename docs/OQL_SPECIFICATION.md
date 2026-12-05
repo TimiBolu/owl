@@ -113,6 +113,7 @@ words (`if then else match and or not in`) as bare names without a leading
 | `Optional(T)` and the `T?` shorthand | Works |
 | `Ref(schema)` | Works |
 | `Vector(n)` | Works |
+| `Point` | Works: a place on the earth, written `[latitude, longitude]` (18.3). |
 | Aliases (`Int`, `Bool`, `Double`, `Timestamp`, `Array(T)`, `Map`, `Json`, `Reference(x)`) | Works. Proposed: keep them accepted but document only the canonical names. |
 | Typed nested object: `address: { city: String, zip: String?, geo: { lat: Float, lng: Float } }` | Works, to any depth, and as list elements: `items: List({ sku: Ref(skus), qty: Integer })`. Required, unknown-field and type rules apply inside, and values are coerced as at the top level (timestamp text, ids to references). Plain `Object` stays free-form. |
 
@@ -906,6 +907,23 @@ row. An older build cannot open a database that holds a packed vector.
 
 A `$parameter` in the collection a capture takes its members from is now
 bound; it was left unbound, and the statement failed.
+
+### 18.3 Places
+
+A `Point` field holds a place on the earth: `[latitude, longitude]`, in
+degrees. It is written, stored and returned as that list of two numbers.
+
+| Construct | Example | Status |
+|---|---|---|
+| Declaring | `at: Point`, `at: Optional(Point)` | Works. Latitude is -90 to 90 and longitude -180 to 180. Anything else, and a list of another length, is refused when it is written. |
+| How far apart | `distance(.at, [6.52, 3.37])` | Works: metres along the surface, between two points. Each side is a plain list of two numbers. A packed vector on either side is a vector, and `distance` is then the straight line between vectors; `vector([..])` makes a vector of two numbers. |
+| In a box | `within(.at, [6.0, 3.0], [7.0, 4.0])` | Works: the corners are south-west then north-east. A box whose west is east of its east crosses the line where longitude turns over. No point is in no box. |
+| The nearest rows | `drivers.nearest { field: .at, query: [6.45, 3.39], k: 5 }` | Works: nearest first, each with how far it is in metres as `._score`. A row with no point is never found. |
+| No further than | `within: 2000` in the block | Works: metres, nought or more. It is refused on a search of vectors. |
+| After a filter, through a relationship | `drivers.where { .state == "free" }.nearest { .. }` | Works, as for vectors: the nearest of the rows that pass. |
+| An index | None is declared: every `Point` field has one. | Each point is in a cell under two centimetres across, numbered so that cells near each other mostly have numbers near each other, and the numbers are kept in the ordered index that other fields use. A search of a whole collection reads the entries of a circle around the place, measures them from their cells, and reads only the rows found. With `within` the circle is that one. Without, it starts at a kilometre and is widened fourfold until it holds `k` rows. |
+| Where the index is not used | After a filter, through a relationship, and in a transaction that has written. | Those read each candidate row and measure it. The answers are the same. |
+| Not there | Lines, areas, and whether one shape holds another. | A point is the only shape. |
 
 ---
 

@@ -1098,6 +1098,18 @@ struct Fence {
     /// Set once the object store has shown that another writer has taken
     /// the database. Nothing more is written.
     lost: AtomicBool,
+    /// What this writer last said of itself in the pointer: see
+    /// [`ObjectFileSystem::renew_lease`]. Every publication carries it on.
+    lease: Mutex<Lease>,
+}
+
+/// What a writer says of itself in the pointer, again and again, so that
+/// a standby can tell it is alive and a client can find it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Lease {
+    beat: u64,
+    address: String,
+    lease_ms: u64,
 }
 
 impl Fence {
@@ -1412,7 +1424,13 @@ fn remove_local(local: &dyn FileSystem, directory: &Path, database: &str) -> io:
     for path in local.list_dir(directory)? {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         if belongs_to(database, name) {
-            local.remove(&path)?;
+            match local.remove(&path) {
+                Ok(()) => {}
+                // A directory beside the database, such as the copies a
+                // reader kept here before it took over, is not its file.
+                Err(_) if local.list_dir(&path).is_ok() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -1546,6 +1564,51 @@ impl ObjectFileSystem {
         Self::claim(local, objects, directory.into(), database, cache_bytes, false)
     }
 
+    /// Say in the pointer that this writer is alive, where clients reach
+    /// it, and how long it goes on answering after saying so. A standby
+    /// that sees the pointer unchanged for longer than that takes over.
+    ///
+    /// An error of kind `PermissionDenied` is another writer having taken
+    /// the database: this one has stopped writing to the object store.
+    /// Any other error is the object store not answering, and the lease
+    /// is not renewed.
+    pub fn renew_lease(&self, address: &str, lease: std::time::Duration) -> io::Result<()> {
+        let Some(fence) = self.fence.as_deref() else {
+            return Err(io::Error::other("only a writer keeps a lease"));
+        };
+        fence.held()?;
+        // Held across the read and the write, so that a publication does
+        // not move the pointer between them.
+        let mut mark = fence.pointer.lock().unwrap();
+        let Some((mut pointer, found)) = Published::with_mark(self.objects.as_ref(), &fence.database)? else {
+            return Err(fence.taken());
+        };
+        if pointer.writer != fence.writer || pointer.holder != fence.holder {
+            return Err(fence.taken());
+        }
+        let said = {
+            let mut said = fence.lease.lock().unwrap();
+            said.beat = pointer.beat.max(said.beat) + 1;
+            said.address = address.to_string();
+            said.lease_ms = lease.as_millis().min(u128::from(u64::MAX)) as u64;
+            said.clone()
+        };
+        pointer.beat = said.beat;
+        pointer.address = said.address;
+        pointer.lease_ms = said.lease_ms;
+        let encoded = serde_json::to_vec(&pointer).map_err(io::Error::other)?;
+        let key = Published::pointer(&fence.database);
+        match self.objects.put_if(&key, &mut &encoded[..], encoded.len() as u64, Some(found.as_str()))? {
+            Some(moved) => {
+                *mark = moved;
+                Ok(())
+            }
+            // Changed between the read and the write, and not by this
+            // writer, which holds the lock: a claim.
+            None => Err(fence.taken()),
+        }
+    }
+
     /// Become the database's writer on this machine, starting from what
     /// was last published: fetch that publication into `directory`, in
     /// place of any files of the database there, and claim the database.
@@ -1649,6 +1712,11 @@ impl ObjectFileSystem {
             }
             claimed.writer = writer;
             claimed.holder = name.clone();
+            // Where the writer before was reached, and how long it said
+            // it would be believed, are not this writer's.
+            claimed.address.clear();
+            claimed.lease_ms = 0;
+            claimed.beat += 1;
             let encoded = serde_json::to_vec(&claimed).map_err(io::Error::other)?;
             let expected = current.as_ref().map(|(_, mark)| mark.as_str());
             match objects.put_if(&pointer, &mut &encoded[..], encoded.len() as u64, expected)? {
@@ -1737,6 +1805,9 @@ impl ObjectFileSystem {
             pointer: Mutex::new(mark),
             log_starts: claimed.log_starts.clone(),
             lost: AtomicBool::new(false),
+            // A new writer has said nothing of itself yet. What the one
+            // before said is not carried on: its address is not this one's.
+            lease: Mutex::new(Lease { beat: claimed.beat, ..Lease::default() }),
         }));
         Ok(Arc::new(filesystem))
     }
@@ -2153,6 +2224,53 @@ pub struct Published {
     /// shipped to the object store: see [`LogStart`].
     #[serde(default)]
     pub log_starts: Vec<LogStart>,
+    /// A number the writer raises each time it renews its lease. A
+    /// pointer that does not change for longer than the lease is a writer
+    /// that has stopped.
+    #[serde(default)]
+    pub beat: u64,
+    /// Where clients reach the writer, as it gave it. Empty when it gave
+    /// none.
+    #[serde(default)]
+    pub address: String,
+    /// How long the writer goes on answering after a renewal, in
+    /// milliseconds. Zero when the writer keeps no lease.
+    #[serde(default)]
+    pub lease_ms: u64,
+}
+
+/// A watch on a database's pointer by a server standing by to take it
+/// over. It asks only whether the pointer has moved, and times how long
+/// it has not by its own clock: the clocks of two machines are never
+/// compared.
+#[derive(Default)]
+pub struct PointerWatch {
+    known: Option<(Published, String)>,
+    moved: Option<std::time::Instant>,
+}
+
+impl PointerWatch {
+    /// Look at the pointer at `now`, and say how long it has been as it
+    /// is: nothing the first time, and after any change.
+    pub fn look(
+        &mut self,
+        objects: &dyn ObjectStore,
+        database: &str,
+        now: std::time::Instant,
+    ) -> io::Result<std::time::Duration> {
+        let before = self.known.as_ref().map(|(_, mark)| mark.clone());
+        self.known = Published::with_mark_unless(objects, database, self.known.as_ref())?;
+        let after = self.known.as_ref().map(|(_, mark)| mark.clone());
+        if self.moved.is_none() || before != after {
+            self.moved = Some(now);
+        }
+        Ok(now.saturating_duration_since(self.moved.unwrap_or(now)))
+    }
+
+    /// The pointer as it was last seen.
+    pub fn pointer(&self) -> Option<&Published> {
+        self.known.as_ref().map(|(published, _)| published)
+    }
 }
 
 /// Where a writer that took the database over begins in the shipped log.
@@ -2231,6 +2349,12 @@ impl Published {
                 Ok(Some((published, mark)))
             }
         }
+    }
+
+    /// The pointer of `database` as it is now: its newest publication and
+    /// its writer's claim. `None` when it has never been claimed.
+    pub fn pointer_of(objects: &dyn ObjectStore, database: &str) -> io::Result<Option<Self>> {
+        Ok(Self::with_mark(objects, database)?.map(|(published, _)| published))
     }
 
     /// The newest publication of `database`, if it has been published.
@@ -2372,6 +2496,7 @@ impl super::store::StoreCore {
                 let parts = filesystem.parts.lock().unwrap();
                 parts.iter().map(|(part, (object, _))| (part.clone(), object.clone())).collect()
             };
+            let lease = fence.map(|fence| fence.lease.lock().unwrap().clone()).unwrap_or_default();
             let published = Published {
                 number,
                 committed_lsn,
@@ -2381,6 +2506,9 @@ impl super::store::StoreCore {
                 by,
                 parts,
                 log_starts: fence.map(|fence| fence.log_starts.clone()).unwrap_or_default(),
+                beat: lease.beat,
+                address: lease.address,
+                lease_ms: lease.lease_ms,
             };
             // The pointer goes last. Until it moves, readers see the
             // publication before, whole.
@@ -2665,6 +2793,89 @@ mod tests {
         assert!(store.wait_until_durable().is_err());
         objects.fail(false);
         assert!(store.wait_until_durable().is_err());
+    }
+
+    #[test]
+    fn a_writer_that_stops_renewing_is_seen_to_and_is_fenced_once_another_takes_over() {
+        use std::time::{Duration, Instant};
+        let objects = Arc::new(MemoryObjectStore::new());
+        let filesystem =
+            ObjectFileSystem::writer(Arc::new(SimulatedFileSystem::new(811)), objects.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let store = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, filesystem.clone()).unwrap();
+        store.replicate_wal(filesystem.clone()).unwrap();
+        store.publish_after_checkpoints(filesystem.clone()).unwrap();
+        for number in 0..3 {
+            store.put_document(&event(number)).unwrap();
+        }
+        store.checkpoint().unwrap();
+        store.put_document(&event(3)).unwrap();
+
+        // The writer says it is alive, and where it is. A standby that
+        // looks after each renewal sees the pointer move every time, and
+        // by its own clock it has never been still.
+        let lease = Duration::from_secs(9);
+        let began = Instant::now();
+        let mut watch = PointerWatch::default();
+        assert_eq!(watch.look(objects.as_ref(), "shop.owl", began).unwrap(), Duration::ZERO);
+        for second in 1..=5u64 {
+            filesystem.renew_lease("http://one:7878", lease).unwrap();
+            let still = watch.look(objects.as_ref(), "shop.owl", began + Duration::from_secs(3 * second)).unwrap();
+            assert_eq!(still, Duration::ZERO);
+        }
+        let pointer = watch.pointer().unwrap().clone();
+        assert_eq!((pointer.address.as_str(), pointer.lease_ms), ("http://one:7878", 9_000));
+        assert!(pointer.beat >= 5);
+
+        // A publication carries on what the writer said of itself.
+        store.checkpoint().unwrap();
+        let pointer = Published::pointer_of(objects.as_ref(), "shop.owl").unwrap().unwrap();
+        assert_eq!((pointer.address.as_str(), pointer.lease_ms), ("http://one:7878", 9_000));
+        // A commit after it is shipped and acknowledged: a renewal moves
+        // the pointer, and the writer still knows it for its own.
+        filesystem.renew_lease("http://one:7878", lease).unwrap();
+        store.put_document(&event(4)).unwrap();
+        store.wait_until_durable().unwrap();
+
+        // The writer stops. The pointer is still, and the standby's clock
+        // says for how long. An idle look fetches nothing.
+        let stopped = began + Duration::from_secs(20);
+        assert_eq!(watch.look(objects.as_ref(), "shop.owl", stopped).unwrap(), Duration::ZERO);
+        let reads = objects.reads();
+        let still = watch.look(objects.as_ref(), "shop.owl", stopped + Duration::from_secs(19)).unwrap();
+        assert_eq!(still, Duration::from_secs(19));
+        assert!(objects.reads() - reads <= 1);
+
+        // Twice the lease has passed: the standby takes over, with every
+        // commit the writer acknowledged.
+        assert!(still.as_millis() as u64 >= 2 * watch.pointer().unwrap().lease_ms);
+        let taken =
+            ObjectFileSystem::take_over(Arc::new(SimulatedFileSystem::new(812)), objects.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let next = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, taken.clone()).unwrap();
+        assert_eq!(codes(&next), [0, 1, 2, 3, 4]);
+        // What the old writer said of itself is gone from the pointer
+        // until the new one speaks.
+        let pointer = Published::pointer_of(objects.as_ref(), "shop.owl").unwrap().unwrap();
+        assert_eq!((pointer.address.as_str(), pointer.lease_ms), ("", 0));
+        taken.renew_lease("http://two:7878", lease).unwrap();
+        let pointer = Published::pointer_of(objects.as_ref(), "shop.owl").unwrap().unwrap();
+        assert_eq!(pointer.address, "http://two:7878");
+
+        // The old writer wakes. Its renewal is refused, and it is told
+        // why; so is every renewal after.
+        let refused = filesystem.renew_lease("http://one:7878", lease).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(filesystem.renew_lease("http://one:7878", lease).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let pointer = Published::pointer_of(objects.as_ref(), "shop.owl").unwrap().unwrap();
+        assert_eq!(pointer.address, "http://two:7878");
+
+        // With the object store away a renewal fails and nothing is lost:
+        // the next one, with it back, is taken.
+        objects.fail(true);
+        assert_ne!(taken.renew_lease("http://two:7878", lease).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        objects.fail(false);
+        taken.renew_lease("http://two:7878", lease).unwrap();
     }
 
     #[test]

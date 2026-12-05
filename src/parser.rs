@@ -1091,6 +1091,9 @@ pub struct NearestBlock {
     /// or an expression, worked out when the search runs. `k` is then 0.
     #[serde(default)]
     pub k_expression: Option<Expression>,
+    /// For a search of points: no further than this many metres.
+    #[serde(default)]
+    pub within: Option<Expression>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2907,6 +2910,10 @@ impl Parser {
                     num_candidates: block.num_candidates,
                     exact: block.exact,
                     k_expression,
+                    within: block
+                        .within
+                        .as_ref()
+                        .map(|within| Self::substitute_scoped_locals_expression(within, locals)),
                 })
             }
             Operation::Combine { how, other } => Operation::Combine {
@@ -3439,6 +3446,9 @@ impl Parser {
                                 ),
                             })?;
                         match field_type {
+                            // A search of points: the place asked about
+                            // is checked when the search runs.
+                            ref place if place.is_point() => {}
                             crate::schema::FieldType::Vector { dim } => {
                                 if let Expression::ArrayLiteral(elements) = &nearest_block.query {
                                     if elements.len() != dim as usize {
@@ -4561,6 +4571,7 @@ impl Parser {
         let mut k_expression: Option<Expression> = None;
         let mut num_candidates: Option<u64> = None;
         let mut exact: Option<bool> = None;
+        let mut within: Option<Expression> = None;
 
         while !matches!(self.current_token(), Some(Token::RightBrace)) {
             let key = match self.current_token() {
@@ -4663,6 +4674,9 @@ impl Parser {
                         }
                     };
                 }
+                "within" => {
+                    within = Some(self.parse_expression()?);
+                }
                 other => {
                     return Err(ParseError::InvalidSyntax(format!(
                         "Unknown nearest option '{}'",
@@ -4696,6 +4710,7 @@ impl Parser {
             num_candidates,
             exact,
             k_expression,
+            within,
         })
     }
 
@@ -9278,6 +9293,23 @@ pub fn schema_definition_indexes(
         .filter(|field| field.unique && !field.removed)
         .map(|field| scalar(std::slice::from_ref(&field.name), true))
         .collect();
+    // A point field is indexed without being asked: by the cell each
+    // point is in, which is what a search of a place reads.
+    let mut points: Vec<&String> = schema
+        .fields
+        .iter()
+        .filter(|(_, declared)| declared.is_point())
+        .map(|(name, _)| name)
+        .collect();
+    points.sort();
+    for name in points {
+        scalars.push(ScalarIndexDefinition {
+            name: format!("{}_by_{}_cell", def.name, name),
+            schema: def.name.clone(),
+            fields: vec![crate::geo::cell_field(name)],
+            unique: false,
+        });
+    }
     let mut vectors = Vec::new();
     for declaration in &def.declarations {
         match declaration {

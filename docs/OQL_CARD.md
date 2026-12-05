@@ -8,7 +8,7 @@ language is in `OQL_SPECIFICATION.md`.
 
 ```oql
 schema people { id: String, name: String, level: Integer, manager: Optional(Ref(people)) as reports }
-schema projects { id: String, name: String, owner: Ref(people) as owned }
+schema projects { id: String, name: String, owner: Ref(people) as owned, site: Optional(Point) }
 schema assignments { id: String, person: Ref(people), project: Ref(projects), role: String, hours: Integer }
 schema tasks { id: String, project: Ref(projects), state: String, tags: List(String), notes: List({ kind: String, mins: Integer }), about: Optional(Vector(3)) }
 schema links { id: String, blocker: Ref(tasks) as blocking, blocked: Ref(tasks) as blocked_by, kind: String }
@@ -221,6 +221,31 @@ projects.select { name, middle: centroid(.tasks.about) }
 
 tasks.group_by { .state }.select { state, near: where { similarity(.about, [1.0, 0.0, 0.0]) > 0.5 }.count() }
 ```
+
+## Places: find rows by where they are
+
+A `Point` field holds a place on the earth, written `[latitude, longitude]`
+in degrees. On a `Point` field, `nearest` gives the `k` rows nearest a
+place, nearest first, each with how far it is in metres as `._score`.
+`within` leaves out any row further than that many metres.
+
+```oql
+projects.nearest { field: .site, query: [6.5244, 3.3792], k: 1 }.select { name, metres: ._score }
+
+projects.nearest { field: .site, query: [6.5244, 3.3792], k: 10, within: 20000 }.select { name }
+
+projects.where { distance(.site, [6.5244, 3.3792]) < 20000 }.select { name }
+
+projects.where { within(.site, [6.0, 3.0], [7.0, 4.0]) }.select { name }
+```
+
+- `distance(a, b)` of two points is the metres between them along the
+  surface. `within(point, south_west, north_east)` says whether a point is
+  in a box.
+- A `Point` field is indexed without being asked, so a search of a whole
+  collection reads the entries around the place and not every row.
+- A row with no point is never found. Latitude is -90 to 90 and longitude
+  -180 to 180; anything else is refused when it is written.
 
 ## Writes
 

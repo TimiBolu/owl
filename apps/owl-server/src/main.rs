@@ -3,7 +3,8 @@ use clap::Parser;
 use owl_db::storage::RustStore;
 use owl_db::storage_engine::S3Config;
 use owl_server::{
-    checkpoint_if_written, router, ObjectOptions, Objects, Options, Reader, Role,
+    checkpoint_if_written, router, LeaseGate, ObjectOptions, Objects, Options, PointerSource, Reader, Role, Standby,
+    WriterLease,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -108,8 +109,51 @@ struct Arguments {
     /// With --read-only: look for a newer publication this often, in
     /// seconds, and serve it when there is one. Without it the server
     /// shows what was published when it started.
-    #[arg(long, env = "OWL_REFRESH_SECONDS", requires = "read_only")]
+    #[arg(long, env = "OWL_REFRESH_SECONDS")]
     refresh_seconds: Option<u64>,
+    /// Serve more databases than the one at --data: each a file
+    /// `name.owl` in this directory, under /v1/db/{name}/. One is opened
+    /// by the first request for it and closed when left quiet.
+    #[arg(long, env = "OWL_DATABASES_DIR")]
+    databases_dir: Option<PathBuf>,
+    /// Close a database under --databases-dir that no request has touched
+    /// for this many seconds.
+    #[arg(long, default_value_t = 300)]
+    database_idle_seconds: u64,
+    /// Keep at most this many of them open. Opening one more closes the
+    /// one left quiet longest.
+    #[arg(long, default_value_t = 64)]
+    open_databases: usize,
+    /// Let each of them do at most this many requests at one time.
+    #[arg(long)]
+    database_requests: Option<usize>,
+    /// Let each of them hold at most this much memory in decoded rows,
+    /// in MiB.
+    #[arg(long)]
+    database_memory_mib: Option<usize>,
+    /// A token for one of them, as name=token. It opens that database and
+    /// no other; --token opens them all. May be given more than once.
+    #[arg(long = "database-token", value_name = "NAME=TOKEN", hide_env_values = true)]
+    database_tokens: Vec<String>,
+    /// With an object store, on a writer: keep a lease of this many
+    /// seconds on the database, renewed in its pointer a few times in
+    /// each. A writer that cannot renew within its lease stops answering,
+    /// and one that finds another writer has the database exits. On a
+    /// --standby: the least the writer must be silent before it is
+    /// replaced, which is otherwise twice the lease the writer keeps.
+    #[arg(long, env = "OWL_LEASE_SECONDS")]
+    lease_seconds: Option<u64>,
+    /// The address clients reach this server at, kept in the pointer
+    /// while this server is the writer, for GET /v1/writer on any server
+    /// of the database to give out.
+    #[arg(long, env = "OWL_ADVERTISE")]
+    advertise: Option<String>,
+    /// With an object store: serve what was last published, as
+    /// --read-only does, and take the database over when its writer has
+    /// been silent for twice its lease. Use it with --replicate-wal on
+    /// both servers, so that nothing the writer acknowledged is lost.
+    #[arg(long, conflicts_with_all = ["take_over", "read_only"])]
+    standby: bool,
     /// With an object store: replicate committed WAL frames off-node before
     /// acknowledging durability, and let --read-only replicas catch up live
     /// from WAL chunks between checkpoints.
@@ -146,15 +190,17 @@ impl Arguments {
             }
             (None, Some(directory)) => Objects::Directory(directory.clone()),
             (None, None) => {
-                if self.read_only || self.take_over {
-                    return Err(anyhow!("--read-only and --take-over need --s3-bucket or --objects-dir"));
+                if self.read_only || self.take_over || self.standby || self.lease_seconds.is_some() {
+                    return Err(anyhow!(
+                        "--read-only, --take-over, --standby and --lease-seconds need --s3-bucket or --objects-dir"
+                    ));
                 }
                 return Ok(None);
             }
         };
         Ok(Some(ObjectOptions {
             objects,
-            role: match (self.read_only, self.take_over) {
+            role: match (self.read_only || self.standby, self.take_over) {
                 (true, _) => Role::Reader,
                 (_, true) => Role::TakeOver,
                 _ => Role::Writer,
@@ -182,7 +228,13 @@ async fn main() -> Result<()> {
     if objects.is_some() && arguments.restore_from.is_some() {
         return Err(anyhow!("--restore-from is not for a database kept in an object store"));
     }
+    if arguments.refresh_seconds.is_some() && !(arguments.read_only || arguments.standby) {
+        return Err(anyhow!("--refresh-seconds is for --read-only or --standby"));
+    }
+    let gate = LeaseGate::default();
+    let advertise = arguments.advertise.clone().unwrap_or_default();
     let mut reader = None;
+    let mut lease = None;
     let store = match (&objects, &arguments.restore_from) {
         (Some(objects), _) => {
             let store = match objects.role {
@@ -195,13 +247,24 @@ async fn main() -> Result<()> {
                     reader = Some(opened);
                     store
                 }
-                _ => owl_server::open_in_objects_with_wal_replication(
-                    &arguments.data,
-                    max_size,
-                    objects,
-                    arguments.replicate_wal,
-                )
-                .map_err(|error| anyhow!(error))?,
+                _ => {
+                    let (store, filesystem) =
+                        owl_server::open_writer(&arguments.data, max_size, objects, arguments.replicate_wal)
+                            .map_err(|error| anyhow!(error))?;
+                    if let Some(seconds) = arguments.lease_seconds {
+                        let held = WriterLease::new(
+                            filesystem,
+                            &advertise,
+                            Duration::from_secs(seconds.max(1)),
+                            gate.clone(),
+                        );
+                        // Before the first request: a writer that cannot
+                        // say it is alive does not start as one.
+                        held.renew().map_err(|error| anyhow!(error))?;
+                        lease = Some(held);
+                    }
+                    store
+                }
             };
             println!(
                 "{} {} at commit {}, with its parts in an object store",
@@ -231,6 +294,32 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("open Owl database {}", arguments.data.display()))?,
         ),
     };
+    let more = match &arguments.databases_dir {
+        None if !arguments.database_tokens.is_empty() => {
+            return Err(anyhow!("--database-token is for the databases of --databases-dir"));
+        }
+        None => None,
+        Some(directory) => {
+            let mut tokens = std::collections::HashMap::new();
+            for given in &arguments.database_tokens {
+                match given.split_once('=') {
+                    Some((name, token)) if owl_server::databases::is_name(name) && !token.is_empty() => {
+                        tokens.insert(name.to_string(), token.to_string());
+                    }
+                    _ => return Err(anyhow!("--database-token takes name=token")),
+                }
+            }
+            Some(owl_server::databases::DatabasesOptions {
+                directory: directory.clone(),
+                max_size_bytes: max_size,
+                idle: Duration::from_secs(arguments.database_idle_seconds.max(1)),
+                most_open: arguments.open_databases.max(1),
+                most_requests: arguments.database_requests,
+                decoded_bytes: arguments.database_memory_mib.map(|mib| mib << 20),
+                tokens,
+            })
+        }
+    };
     let (app, janitor) = router(
         store.clone(),
         Options {
@@ -246,22 +335,94 @@ async fn main() -> Result<()> {
                 rows: Some(arguments.assistant_rows.max(1)),
             },
             request_memory: Duration::from_secs(arguments.idempotency_hours.max(1) * 60 * 60),
+            lease: gate.clone(),
+            pointer: match &objects {
+                Some(objects) => Some(PointerSource::new(&arguments.data, objects).map_err(|error| anyhow!(error))?),
+                None => None,
+            },
         },
     );
+    let databases = more.map(|more| owl_server::databases::Databases::new(more, janitor.options()));
+    let app = match &databases {
+        Some(databases) => {
+            tokio::spawn(databases.clone().run());
+            app.merge(databases.routes())
+        }
+        None => app,
+    };
     let slot = janitor.store();
     tokio::spawn(janitor.run());
     if let Some(seconds) = arguments.checkpoint_seconds.filter(|_| reader.is_none()) {
-        let slot = slot.clone();
+        checkpoint_on_a_timer(slot.clone(), seconds);
+    }
+    if let Some(lease) = lease {
+        renew_on_a_timer(lease, gate.clone());
+    }
+    // Set once a standby has taken the database over, under the lock a
+    // refresh holds while it changes the store being served: after it, no
+    // publication fetched as a reader replaces the writer's store.
+    let taken_over = Arc::new(std::sync::Mutex::new(false));
+    if arguments.standby {
+        let objects = objects.clone().expect("--standby has an object store");
+        let patience = Duration::from_secs(arguments.lease_seconds.unwrap_or(10).max(1) * 2);
+        let mut standby = Standby::new(&arguments.data, &objects, patience).map_err(|error| anyhow!(error))?;
+        let (slot, gate, taken_over) = (slot.clone(), gate.clone(), taken_over.clone());
+        let (data, advertise, decoded) = (arguments.data.clone(), advertise.clone(), arguments.decoded_documents);
+        let (replicate_wal, checkpoint_seconds) = (arguments.replicate_wal, arguments.checkpoint_seconds);
+        let lease_seconds = arguments.lease_seconds.unwrap_or(10).max(1);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(seconds.max(1)));
-            tick.tick().await;
+            let mut tick = tokio::time::interval(Duration::from_secs((lease_seconds / 3).max(1)));
             loop {
                 tick.tick().await;
-                let store = slot.get();
-                // A checkpoint is disk work, and must not hold up requests.
-                match tokio::task::spawn_blocking(move || checkpoint_if_written(&store)).await {
-                    Ok(Err(error)) => eprintln!("timed checkpoint failed: {error}"),
-                    Ok(Ok(_)) | Err(_) => {}
+                let looked = tokio::task::spawn_blocking(move || {
+                    let stopped = standby.writer_stopped(std::time::Instant::now());
+                    (standby, stopped)
+                })
+                .await;
+                let Ok((returned, stopped)) = looked else { break };
+                standby = returned;
+                match stopped {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!("standby: {error}");
+                        continue;
+                    }
+                }
+                println!("the writer has been silent past its lease: taking the database over");
+                let options = owl_server::ObjectOptions { role: Role::TakeOver, ..objects.clone() };
+                let (data_now, gate_now, advertise_now) = (data.clone(), gate.clone(), advertise.clone());
+                let took = tokio::task::spawn_blocking(move || {
+                    let (store, filesystem) = owl_server::open_writer(&data_now, max_size, &options, replicate_wal)?;
+                    let lease =
+                        WriterLease::new(filesystem, &advertise_now, Duration::from_secs(lease_seconds), gate_now);
+                    lease.renew()?;
+                    Ok::<_, String>((store, lease))
+                })
+                .await;
+                match took {
+                    Ok(Ok((store, lease))) => {
+                        if let Some(budget) = decoded {
+                            let _ = store.set_decoded_budget(Some(budget));
+                        }
+                        let commit = store.committed_lsn();
+                        {
+                            let mut taken = taken_over.lock().expect("take-over flag");
+                            slot.replace(store);
+                            *taken = true;
+                        }
+                        println!("took over {} at commit {commit}: this server is its writer", data.display());
+                        renew_on_a_timer(lease, gate.clone());
+                        if let Some(seconds) = checkpoint_seconds {
+                            checkpoint_on_a_timer(slot.clone(), seconds);
+                        }
+                        break;
+                    }
+                    // Another standby may have been first, or the object
+                    // store did not answer. Go on standing by: the
+                    // pointer moved if someone took it.
+                    Ok(Err(error)) => eprintln!("take-over failed: {error}"),
+                    Err(_) => break,
                 }
             }
         });
@@ -269,12 +430,17 @@ async fn main() -> Result<()> {
     if let (Some(seconds), Some(mut reader)) = (arguments.refresh_seconds, reader) {
         let decoded = arguments.decoded_documents;
         let slot_for_refresh = slot.clone();
+        let taken_for_refresh = taken_over.clone();
         let live_wal = arguments.replicate_wal;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(seconds.max(1)));
             tick.tick().await;
             loop {
                 tick.tick().await;
+                // A standby that has taken over reads no more: it writes.
+                if *taken_for_refresh.lock().expect("take-over flag") {
+                    break;
+                }
                 let current = slot_for_refresh.get();
                 let refreshed = tokio::task::spawn_blocking(move || {
                     let outcome = if live_wal {
@@ -291,6 +457,10 @@ async fn main() -> Result<()> {
                     Ok(Some(store)) => {
                         if let Some(budget) = decoded {
                             let _ = store.set_decoded_budget(Some(budget));
+                        }
+                        let taken = taken_for_refresh.lock().expect("take-over flag");
+                        if *taken {
+                            break;
                         }
                         println!("now serving publication {}", reader.published());
                         slot_for_refresh.replace(store);
@@ -322,6 +492,48 @@ async fn main() -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    if let Some(databases) = &databases {
+        databases.close_all().await;
+    }
     store.wait_for_maintenance()?;
     Ok(())
+}
+
+/// Make a checkpoint every so many seconds, when anything was written.
+fn checkpoint_on_a_timer(slot: owl_server::StoreSlot, seconds: u64) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(seconds.max(1)));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let store = slot.get();
+            // A checkpoint is disk work, and must not hold up requests.
+            match tokio::task::spawn_blocking(move || checkpoint_if_written(&store)).await {
+                Ok(Err(error)) => eprintln!("timed checkpoint failed: {error}"),
+                Ok(Ok(_)) | Err(_) => {}
+            }
+        }
+    });
+}
+
+/// Renew a writer's lease three times in each. A writer told that
+/// another has the database has nothing left to do: it exits, for
+/// whatever runs it to start it again as a standby.
+fn renew_on_a_timer(lease: WriterLease, gate: LeaseGate) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval((lease.length() / 3).max(Duration::from_millis(200)));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let renewing = lease.clone();
+            let renewed = tokio::task::spawn_blocking(move || renewing.renew()).await;
+            if gate.lost() {
+                eprintln!("another server has taken the database over: this one is stopping");
+                std::process::exit(3);
+            }
+            if let Ok(Err(error)) = renewed {
+                eprintln!("{error}");
+            }
+        }
+    });
 }

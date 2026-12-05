@@ -10862,6 +10862,13 @@ fn document_index_key(document: &Document, index: &ScalarIndexDefinition) -> OQL
 
 fn document_index_value(document: &Document, path: &str) -> Option<Value> {
     let normalized = path.trim_start_matches('.');
+    // The cell a point is in: what an index of a point field is ordered by.
+    if let Some(field) = crate::geo::field_of_cell(normalized) {
+        let (latitude, longitude) = crate::geo::pair(document.fields.get(field)?)?;
+        return crate::geo::out_of_range(latitude, longitude)
+            .is_none()
+            .then(|| Value::Integer(crate::geo::cell(latitude, longitude)));
+    }
     match normalized {
         "id" => return Some(Value::String(document.id.clone())),
         "schema" => return Some(Value::String(document.schema.clone())),

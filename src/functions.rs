@@ -104,6 +104,9 @@ impl FunctionRegistry {
         for (name, function) in crate::vector::FUNCTIONS {
             registry.register(name, function);
         }
+        for (name, function) in crate::geo::FUNCTIONS {
+            registry.register(name, function);
+        }
         // The standard library is OQL, registered as any function a user
         // defines is, so a user may replace any of it.
         for definition in standard_library() {

@@ -1102,7 +1102,7 @@ fn column_kind(field_type: &FieldType) -> Option<u8> {
         FieldType::Boolean => Some(KIND_BOOLEAN),
         FieldType::DateTime => Some(KIND_DATETIME),
         FieldType::Reference(_) => Some(KIND_REFERENCE),
-        FieldType::Object | FieldType::Vector { .. } | FieldType::List(_) => None,
+        FieldType::Object | FieldType::Vector { .. } | FieldType::List(_) | FieldType::Point => None,
     }
 }
 
