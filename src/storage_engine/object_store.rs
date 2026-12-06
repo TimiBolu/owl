@@ -1016,7 +1016,7 @@ impl FileHandle for RemotePart {
         Ok(())
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 
@@ -1318,7 +1318,7 @@ impl FileHandle for PartUpload {
 
     /// Durable means on the local disk and in the object store. A part is
     /// synced once, when it is finished, and a root is only written after.
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.file.sync()?;
         // The handle that wrote the part may not be one that reads.
         let written = open_to_read(self.local.as_ref(), &self.path)?;

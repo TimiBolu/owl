@@ -378,7 +378,7 @@ impl DistributedWAL {
 
     /// Force sync all pending writes
     pub fn sync(&self) -> OQLResult<()> {
-        let mut file = self
+        let file = self
             .wal_file
             .lock()
             .map_err(|_| OQLError::generic("Failed to acquire WAL file lock"))?;

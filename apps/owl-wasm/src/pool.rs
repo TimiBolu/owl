@@ -441,7 +441,7 @@ impl FileHandle for PoolHandle {
         Ok(())
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.with(|storage| storage.flush())
     }
 
