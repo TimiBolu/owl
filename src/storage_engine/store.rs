@@ -252,7 +252,7 @@ impl FileHandle for SliceFileHandle<'_> {
         Ok(())
     }
 
-    fn sync(&mut self) -> std::io::Result<()> {
+    fn sync(&self) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -2691,7 +2691,11 @@ pub struct StoreCore {
     index_delta_paths: [PathBuf; 2],
     wal_delta_paths: [PathBuf; 2],
     max_size_bytes: usize,
-    wal: Mutex<Option<Box<dyn FileHandle>>>,
+    wal: RwLock<Option<Box<dyn FileHandle>>>,
+    /// Exact `(written_lsn, wal_written_len)` pair of the latest frame written
+    /// to the active WAL, snapshotted before `wal.sync()` so appends can
+    /// pipeline concurrently with disk fsync.
+    wal_cursor: Mutex<(u64, u64)>,
     /// Readers share this; only a commit, a checkpoint or caching a decoded
     /// row takes it alone.
     state: RwLock<State>,
@@ -3271,7 +3275,8 @@ impl RustStore {
             index_delta_paths,
             wal_delta_paths,
             max_size_bytes,
-            wal: Mutex::new(Some(wal)),
+            wal: RwLock::new(Some(wal)),
+            wal_cursor: Mutex::new((recovered_lsn, valid_wal_len)),
             state: RwLock::new(state),
             commit_lock: Mutex::new(()),
             checkpoint_lock: Mutex::new(()),
@@ -3394,7 +3399,7 @@ impl RustStore {
         {
             let mut wal = self
                 .wal
-                .lock()
+                .write()
                 .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
             let wal = wal
                 .as_mut()
@@ -3664,7 +3669,7 @@ impl RustStore {
             }
             return (outcomes, None);
         };
-        let Ok(mut wal) = self.wal.lock() else {
+        let Ok(wal) = self.wal.read() else {
             let err = OQLError::generic("WAL lock poisoned");
             for item in items {
                 outcomes.push((item.done, Err(err.clone())));
@@ -3679,7 +3684,6 @@ impl RustStore {
             return (outcomes, None);
         };
 
-        let mut wrote_any = false;
         for item in items {
             let PendingCommit {
                 operations,
@@ -3707,9 +3711,7 @@ impl RustStore {
                         None,
                     ));
                 }
-                self.append_frame_with_flush(&mut wal, lsn, &payload, false)?;
-                wrote_any = true;
-                self.written_lsn.store(lsn, Ordering::Release);
+                self.append_frame_at(&wal, lsn, &payload)?;
                 Self::apply_batch(&mut state, batch)
                     .expect("a validated logged batch must remain applicable");
                 if let Some(id) = transaction {
@@ -3722,21 +3724,6 @@ impl RustStore {
                 max_lsn = Some(lsn);
             }
             outcomes.push((done, res));
-        }
-
-        if wrote_any {
-            if let Some(wal_handle) = wal.as_mut() {
-                if let Err(error) = wal_handle.flush() {
-                    self.poisoned.store(true, Ordering::Release);
-                    let err = storage_io("flush WAL batch", &self.wal_path, error);
-                    for (_, outcome) in &mut outcomes {
-                        if outcome.is_ok() {
-                            *outcome = Err(err.clone());
-                        }
-                    }
-                    return (outcomes, None);
-                }
-            }
         }
 
         (outcomes, max_lsn)
@@ -3827,17 +3814,21 @@ impl RustStore {
                 .clone();
             let synced = self
                 .wal
-                .lock()
+                .read()
                 .map_err(|_| "WAL lock poisoned".to_string())
-                .and_then(|mut wal| {
-                    // Every frame written so far is in the file by now, and
-                    // none can be added while this holds the WAL.
-                    let through = self.written_lsn.load(Ordering::Acquire);
+                .and_then(|wal| {
+                    // Snapshot the exact (lsn, byte_len) already written before
+                    // syncing. New frames may append concurrently via write_at
+                    // while wal.sync() runs; they will be covered by the next
+                    // sync cycle if they arrive after this snapshot.
+                    let (through, len) = *self
+                        .wal_cursor
+                        .lock()
+                        .map_err(|_| "WAL cursor lock poisoned".to_string())?;
                     let wal = wal
-                        .as_mut()
+                        .as_ref()
                         .ok_or_else(|| "active WAL handle is unavailable".to_string())?;
                     wal.sync().map_err(|error| error.to_string())?;
-                    let len = wal.size().map_err(|error| error.to_string())?;
                     self.wal_synced_len.fetch_max(len, Ordering::AcqRel);
                     let pending_ship = if let Some(sink) = sink {
                         let shipped_offset = self.wal_shipped_offset.load(Ordering::Acquire);
@@ -4123,7 +4114,7 @@ impl RustStore {
         {
             let wal = self
                 .wal
-                .lock()
+                .read()
                 .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
             if let Some(wal) = wal.as_ref() {
                 let through = self.written_lsn.load(Ordering::Acquire);
@@ -4215,6 +4206,9 @@ impl RustStore {
                 built.collections.clear();
             }
             self.written_lsn.store(lsn, Ordering::Release);
+            if let Ok(mut cursor) = self.wal_cursor.lock() {
+                cursor.0 = cursor.0.max(lsn);
+            }
             if let Ok(mut durability) = self.durability.lock() {
                 durability.synced_lsn = durability.synced_lsn.max(lsn);
             }
@@ -4292,11 +4286,11 @@ impl StoreCore {
             .lock()
             .map_err(|_| OQLError::generic("storage commit lock poisoned"))?;
         {
-            let mut wal = self
+            let wal = self
                 .wal
-                .lock()
+                .read()
                 .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
-            wal.as_mut()
+            wal.as_ref()
                 .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?
                 .sync()
                 .map_err(|error| storage_io("sync WAL", &self.wal_path, error))?;
@@ -5664,9 +5658,9 @@ impl StoreCore {
         }
         let mut wal_guard = self
             .wal
-            .lock()
+            .write()
             .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
-        let mut old_wal = wal_guard
+        let old_wal = wal_guard
             .take()
             .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
         // Frames may be written and not yet synced, their commits still
@@ -5721,6 +5715,9 @@ impl StoreCore {
                 *wal_guard = Some(new_wal);
                 self.wal_synced_len.store(0, Ordering::Release);
                 self.wal_written_len.store(0, Ordering::Release);
+                if let Ok(mut cursor) = self.wal_cursor.lock() {
+                    *cursor = (through, 0);
+                }
                 self.wal_shipped_offset.store(0, Ordering::Release);
                 if let Err(error) = self.filesystem.sync_all() {
                     self.poisoned.store(true, Ordering::Release);
@@ -5769,13 +5766,16 @@ impl StoreCore {
         {
             let mut wal = self
                 .wal
-                .lock()
+                .write()
                 .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
             let wal = wal
                 .as_mut()
                 .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
             self.wal_synced_len.store(0, Ordering::Release);
             self.wal_written_len.store(0, Ordering::Release);
+            if let Ok(mut cursor) = self.wal_cursor.lock() {
+                *cursor = (checkpoint.checkpoint_lsn, 0);
+            }
             self.wal_shipped_offset.store(0, Ordering::Release);
             self.wal_shipped_lsn
                 .store(checkpoint.checkpoint_lsn, Ordering::Release);
@@ -6187,6 +6187,16 @@ impl RustStore {
         operations: Vec<WriteOperation>,
         reserved: &ReservedRefs,
     ) -> OQLResult<Vec<Mutation>> {
+        let has_ddl = operations.iter().any(|op| {
+            !matches!(
+                op,
+                WriteOperation::PutDocument(_) | WriteOperation::DeleteDocument { .. }
+            )
+        });
+        if !has_ddl {
+            return Self::plan_data_mutations(state, operations, reserved);
+        }
+
         let mut collection_ids = state.collection_ids.clone();
         let mut next_collection_id = state.next_collection_id.max(1);
         let mut next_object_ids = state.next_object_ids.clone();
@@ -6346,14 +6356,205 @@ impl RustStore {
         Ok(mutations)
     }
 
-    /// Write one frame at the end of the WAL. It is in the file when this
-    /// returns, and on disk once a sync follows.
-    fn append_frame_with_flush(
+    /// Fast path for commits containing only document puts/deletes (no DDL).
+    /// Borrows schemas, indexes, and collection/compiled-schema maps directly
+    /// from `state` without cloning them per commit, and avoids allocating a
+    /// new `CompiledSchema` when the current version already matches.
+    fn plan_data_mutations(
+        state: &State,
+        operations: Vec<WriteOperation>,
+        reserved: &ReservedRefs,
+    ) -> OQLResult<Vec<Mutation>> {
+        let multi = operations.len() > 1;
+        let mut new_collection_ids = HashMap::<String, u16>::new();
+        let mut next_collection_id = state.next_collection_id.max(1);
+        let mut next_object_ids = HashMap::<u16, u32>::new();
+        let mut known_documents = HashMap::<(String, DocumentId), Option<ObjRef>>::new();
+        let mut new_compiled_schemas = HashMap::<(u16, u32), CompiledSchema>::new();
+        let mut new_schema_versions = HashMap::<String, u32>::new();
+        let mut planned_documents: HashMap<ObjRef, Option<Document>> = HashMap::new();
+        let mut mutations = Vec::with_capacity(operations.len());
+
+        for operation in operations {
+            match operation {
+                WriteOperation::PutDocument(document) => {
+                    let schema = state.schemas.get(&document.schema);
+                    if let Some(schema) = schema {
+                        schema.validate_document(&document.fields)?;
+                    }
+                    let collection_id =
+                        if let Some(&id) = state.collection_ids.get(&document.schema) {
+                            id
+                        } else if let Some(&id) = new_collection_ids.get(&document.schema) {
+                            id
+                        } else {
+                            if next_collection_id == 0 {
+                                return Err(OQLError::storage_error(
+                                    "collection identifier space exhausted",
+                                    None,
+                                ));
+                            }
+                            let id = next_collection_id;
+                            next_collection_id = next_collection_id.checked_add(1).unwrap_or(0);
+                            new_collection_ids.insert(document.schema.clone(), id);
+                            id
+                        };
+
+                    let need_key = multi || !reserved.is_empty();
+                    let key = if need_key {
+                        Some((document.schema.clone(), document.id.clone()))
+                    } else {
+                        None
+                    };
+                    let existing = if let Some(ref key) = key {
+                        match known_documents.get(key) {
+                            Some(&known) => known,
+                            None => lookup_object_ref(state, &document.schema, &document.id)?,
+                        }
+                    } else {
+                        lookup_object_ref(state, &document.schema, &document.id)?
+                    };
+
+                    let object_ref = if let Some(existing) = existing {
+                        existing
+                    } else if let Some(promised) = key.as_ref().and_then(|k| reserved.get(k)) {
+                        *promised
+                    } else {
+                        let next = next_object_ids
+                            .entry(collection_id)
+                            .or_insert_with(|| state.next_object_ids.get(&collection_id).copied().unwrap_or(1));
+                        let object_id = *next;
+                        *next = next.checked_add(1).ok_or_else(|| {
+                            OQLError::storage_error("object identifier space exhausted", None)
+                        })?;
+                        ObjRef::from_parts(collection_id, object_id, 1)
+                    };
+                    if multi {
+                        if let Some(key) = key {
+                            known_documents.insert(key, Some(object_ref));
+                        }
+                    }
+
+                    let mut has_unique = false;
+                    if let Some(indexes) = state.scalar_indexes.get(&document.schema) {
+                        for index in indexes {
+                            validate_index_definition(index)?;
+                            let _ = document_index_key(&document, index)?;
+                            if index.unique {
+                                has_unique = true;
+                                validate_unique_candidate(
+                                    state,
+                                    &planned_documents,
+                                    index,
+                                    object_ref,
+                                    &document,
+                                )?;
+                            }
+                        }
+                    }
+                    if multi && has_unique {
+                        planned_documents.insert(object_ref, Some(document.clone()));
+                    }
+
+                    let previous = new_schema_versions
+                        .get(&document.schema)
+                        .or_else(|| state.current_schema_versions.get(&document.schema))
+                        .and_then(|&version| {
+                            new_compiled_schemas
+                                .get(&(collection_id, version))
+                                .or_else(|| state.compiled_schemas.get(&(collection_id, version)))
+                        });
+
+                    let record = if let Some(prev) = previous {
+                        let matches_prev = if let Some(schema) = schema {
+                            prev.fields.len() == schema.fields.len()
+                                && prev.fields.iter().all(|f| schema.fields.contains_key(&f.name))
+                        } else {
+                            document
+                                .fields
+                                .keys()
+                                .all(|k| prev.fields.iter().any(|f| f.name == *k))
+                        };
+                        if matches_prev {
+                            RecordCodec::encode(&document, object_ref, prev)?
+                        } else {
+                            let compiled = if let Some(schema) = schema {
+                                CompiledSchema::evolve(prev, schema.fields.keys())?
+                            } else {
+                                let mut names = prev
+                                    .fields
+                                    .iter()
+                                    .map(|field| field.name.clone())
+                                    .collect::<HashSet<_>>();
+                                names.extend(document.fields.keys().cloned());
+                                CompiledSchema::evolve(prev, names.iter())?
+                            };
+                            let encoded = RecordCodec::encode(&document, object_ref, &compiled)?;
+                            if prev != &compiled {
+                                new_compiled_schemas
+                                    .insert((collection_id, compiled.version), compiled.clone());
+                                new_schema_versions
+                                    .insert(document.schema.clone(), compiled.version);
+                                mutations.push(Mutation::PutCompiledSchema(compiled));
+                            }
+                            encoded
+                        }
+                    } else {
+                        let compiled = if let Some(schema) = schema {
+                            CompiledSchema::first(schema, collection_id)?
+                        } else {
+                            CompiledSchema::infer(&document, collection_id)?
+                        };
+                        let encoded = RecordCodec::encode(&document, object_ref, &compiled)?;
+                        new_compiled_schemas
+                            .insert((collection_id, compiled.version), compiled.clone());
+                        new_schema_versions.insert(document.schema.clone(), compiled.version);
+                        mutations.push(Mutation::PutCompiledSchema(compiled));
+                        encoded
+                    };
+                    mutations.push(Mutation::PutDocument { record, object_ref });
+                }
+                WriteOperation::DeleteDocument { schema, id } => {
+                    let object_ref = if multi {
+                        let key = (schema.clone(), id.clone());
+                        let found = match known_documents.get(&key) {
+                            Some(&known) => known,
+                            None => lookup_object_ref(state, &schema, &id)?,
+                        }
+                        .ok_or_else(|| OQLError::generic("document not found for deletion"))?;
+                        known_documents.insert(key, None);
+                        if state
+                            .scalar_indexes
+                            .get(&schema)
+                            .is_some_and(|idxs| idxs.iter().any(|i| i.unique))
+                        {
+                            planned_documents.insert(found, None);
+                        }
+                        found
+                    } else {
+                        lookup_object_ref(state, &schema, &id)?
+                            .ok_or_else(|| OQLError::generic("document not found for deletion"))?
+                    };
+                    mutations.push(Mutation::DeleteDocument {
+                        schema,
+                        id,
+                        object_ref,
+                    });
+                }
+                _ => unreachable!("non-data operation routed to plan_data_mutations"),
+            }
+        }
+        Ok(mutations)
+    }
+
+    /// Write one frame at the end of the WAL using positional `write_at` so
+    /// appends can run concurrently with `wal.sync()`. It is in the file when
+    /// this returns, and on disk once a sync follows.
+    fn append_frame_at(
         &self,
-        wal: &mut Option<Box<dyn FileHandle>>,
+        wal: &Option<Box<dyn FileHandle>>,
         lsn: u64,
         payload: &[u8],
-        flush: bool,
     ) -> OQLResult<()> {
         let current_size = self.wal_written_len.load(Ordering::Acquire) as usize;
         let frame_size = (WAL_HEADER_LEN + WAL_SYNCED_POINT_LEN).saturating_add(payload.len());
@@ -6370,22 +6571,23 @@ impl RustStore {
             self.wal_synced_len.load(Ordering::Acquire).min(current_size as u64),
             payload,
         );
+        let mut frame = Vec::with_capacity(frame_size);
+        frame.extend_from_slice(&head);
+        frame.extend_from_slice(payload);
 
         let wal = wal
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
-        let result = write_all(wal.as_mut(), &head)
-            .and_then(|_| write_all(wal.as_mut(), payload))
-            .and_then(|_| if flush { wal.flush() } else { Ok(()) });
-        if let Err(error) = result {
+        if let Err(error) = write_all_at(wal.as_ref(), &frame, current_size as u64) {
             self.poisoned.store(true, Ordering::Release);
-            let _ = wal.set_len(current_size as u64);
-            let _ = wal.seek(SeekFrom::Start(current_size as u64));
-            let _ = wal.sync();
             return Err(storage_io("append WAL batch", &self.wal_path, error));
         }
-        self.wal_written_len
-            .store((current_size + frame_size) as u64, Ordering::Release);
+        let new_len = (current_size + frame_size) as u64;
+        self.wal_written_len.store(new_len, Ordering::Release);
+        self.written_lsn.store(lsn, Ordering::Release);
+        if let Ok(mut cursor) = self.wal_cursor.lock() {
+            *cursor = (lsn, new_len);
+        }
         Ok(())
     }
 
@@ -11474,7 +11676,7 @@ fn open_writable_wal(filesystem: &dyn FileSystem, path: &Path) -> OQLResult<Box<
 }
 
 fn create_synced_wal(filesystem: &dyn FileSystem, path: &Path) -> OQLResult<Box<dyn FileHandle>> {
-    let mut wal = filesystem
+    let wal = filesystem
         .open_with_options(
             path,
             &FileOptions {
@@ -11532,7 +11734,7 @@ fn write_synced_file(filesystem: &dyn FileSystem, path: &Path, bytes: &[u8]) -> 
                     append: false,
                 },
             )
-            .and_then(|mut file| file.sync())
+            .and_then(|file| file.sync())
             .map_err(|error| storage_io("sync checkpoint file", path, error));
     }
     let mut file = filesystem
@@ -15168,6 +15370,19 @@ fn write_all(file: &mut dyn FileHandle, buffer: &[u8]) -> std::io::Result<()> {
     let mut written = 0;
     while written < buffer.len() {
         match file.write(&buffer[written..]) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "short WAL write")),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &dyn FileHandle, buffer: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < buffer.len() {
+        match file.write_at(&buffer[written..], offset + written as u64) {
             Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "short WAL write")),
             Ok(count) => written += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,

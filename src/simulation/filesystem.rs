@@ -73,7 +73,7 @@ pub trait FileHandle: Send + Sync {
     fn flush(&mut self) -> io::Result<()>;
 
     /// Sync data to durable storage (fsync)
-    fn sync(&mut self) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
 
     /// Seek to position
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
@@ -561,6 +561,10 @@ impl FileSystem for SimulatedFileSystem {
 
             Ok(self.handle(file, path))
         } else if let Some(file) = files.get(path) {
+            if options.append {
+                let mut guard = file.lock().unwrap();
+                guard.position = guard.data.len() as u64;
+            }
             Ok(self.handle(file.clone(), path))
         } else {
             Err(io::Error::new(io::ErrorKind::NotFound, "File not found"))
@@ -780,7 +784,7 @@ impl FileHandle for SimulatedFileHandle {
         self.alive()
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.alive()?;
         match self.shared.turn(true)? {
             Turn::Proceed => {
@@ -1067,7 +1071,7 @@ impl FileHandle for RealFileHandle {
         self.file.flush()
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }
 

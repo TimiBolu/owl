@@ -1282,6 +1282,9 @@ async fn query(
         if !QueryExecutor::<RustStore>::writes(&bound) {
             return Ok((server.within(request.transaction, run)?, false));
         }
+        if key.is_none() {
+            return Ok((server.within(request.transaction, run)?, false));
+        }
         let what = json!({ "query": request.query, "params": request.params });
         server.once(key, &what, || server.within(request.transaction, run))
         })();
@@ -1380,14 +1383,38 @@ async fn insert(
                 "an insert in a transaction takes no Idempotency-Key; send the key with the commit",
             ));
         }
+        if key.is_none() {
+            let documents = request
+                .documents
+                .into_iter()
+                .map(|document| {
+                    document
+                        .into_iter()
+                        .map(|(name, value)| Ok((name, from_json_owned(value)?)))
+                        .collect::<Result<owl_db::Fields, Failure>>()
+                })
+                .collect::<Result<Vec<_>, Failure>>()?;
+            let collection = request.collection;
+            let executor = server.executor();
+            return Ok((
+                server.within(request.transaction, move || {
+                    let inserted = executor
+                        .insert_documents(&collection, documents)
+                        .map_err(|error| Failure::of_statement(error, &executor))?;
+                    let ids: Vec<&str> = inserted.iter().map(|document| document.id.as_str()).collect();
+                    Ok(json!({ "inserted": inserted.len(), "ids": ids }))
+                })?,
+                false,
+            ));
+        }
         let what = json!({ "insert": request.collection, "documents": request.documents });
         let documents = request
             .documents
-            .iter()
+            .into_iter()
             .map(|document| {
                 document
-                    .iter()
-                    .map(|(name, value)| Ok((name.clone(), from_json(value)?)))
+                    .into_iter()
+                    .map(|(name, value)| Ok((name, from_json_owned(value)?)))
                     .collect::<Result<owl_db::Fields, Failure>>()
             })
             .collect::<Result<Vec<_>, Failure>>()?;
@@ -1590,6 +1617,30 @@ fn from_json(value: &Json) -> Result<Value, Failure> {
             fields
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), from_json(value)?)))
+                .collect::<Result<_, Failure>>()?,
+        ),
+    })
+}
+
+fn from_json_owned(value: Json) -> Result<Value, Failure> {
+    Ok(match value {
+        Json::Null => Value::Null,
+        Json::Bool(value) => Value::Boolean(value),
+        Json::String(value) => Value::String(value),
+        Json::Number(number) => match (number.as_i64(), number.as_f64()) {
+            (Some(integer), _) => Value::Integer(integer),
+            (None, Some(float)) => Value::Float(float),
+            (None, None) => {
+                return Err(Failure::invalid(format!("{number} is not a number Owl can hold")))
+            }
+        },
+        Json::Array(items) => {
+            Value::List(items.into_iter().map(from_json_owned).collect::<Result<_, _>>()?)
+        }
+        Json::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| Ok((name, from_json_owned(value)?)))
                 .collect::<Result<_, Failure>>()?,
         ),
     })

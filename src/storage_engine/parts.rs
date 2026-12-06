@@ -257,7 +257,7 @@ impl FileHandle for PartedHandle {
         Ok(())
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 
@@ -641,7 +641,7 @@ impl FileHandle for PartWriter {
         self.write_out()
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         Err(write_only())
     }
 
