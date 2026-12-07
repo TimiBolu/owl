@@ -484,10 +484,26 @@ only once it is there. Two things follow.
 - A reader started with the flag applies the shipped log each time it
   looks, so it follows the writer commit by commit between publications.
 
-The price is that every commit waits for a put to the object store, and
-for a look at the pointer after it, which is how a writer that has been
-replaced finds out before it acknowledges: two requests to the bucket for
-each commit, or for each group of commits made at once.
+The price is that every commit waits for one request to the object store:
+one for each commit, or for each group of commits made at once.
+
+That one request is also how a writer that has been replaced finds out
+before it acknowledges. A piece of log is named for the commit it begins
+at, so the name of a writer's next piece is known before it is written,
+and a piece is put only if nothing is under its name. A writer that takes
+over reads the log and then puts an empty object under the name of the
+old writer's next piece. Whichever is first is the one there: the old
+writer shipped the piece, and the new one reads it and closes the log
+after it, or the old writer is refused and acknowledges nothing. The
+empty object stays, one for each take-over. Only the first piece a writer
+ships, its log as it found it, is followed by a look at the pointer.
+
+Against Cloudflare R2 from a laptop a long way from it, in a debug build,
+one insert at a time: a single request to the bucket took about 235 ms,
+and a commit about 300 ms, 270 to 580 over twenty. Before a commit was
+one request it was two and took about 1.2 s there with a checkpoint every
+two seconds. A standby with a six-second lease took a write 20 seconds
+after the writer was killed, with every acknowledged row.
 
 Measured on a laptop, in a debug build, one update at a time:
 

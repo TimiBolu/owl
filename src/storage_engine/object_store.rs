@@ -37,7 +37,7 @@
 use crate::error::{OQLError, OQLResult};
 use crate::simulation::filesystem::{FileHandle, FileOptions, FileSystem, MemoryMap};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -142,6 +142,9 @@ pub struct Follower {
     /// The pointer was read by `newest` and nothing has used that yet:
     /// the catching up that follows need not ask about it again.
     looked: bool,
+    /// The last commit of each piece of shipped log read so far, by the
+    /// piece's name: a piece with nothing new is not fetched again.
+    ends: HashMap<String, u64>,
 }
 
 impl Follower {
@@ -179,7 +182,7 @@ impl Follower {
         if pointer.log_starts.iter().any(|start| start.after.is_none()) {
             return Ok(current_lsn);
         }
-        let frames = shipped_frames(objects, database, &pointer.log_starts, current_lsn)
+        let frames = shipped_frames(objects, database, &pointer.log_starts, current_lsn, Some(&mut self.ends))
             .map_err(|error| failed("read WAL chunks", error))?;
         let mut next = current_lsn + 1;
         let mut bytes = Vec::new();
@@ -1101,6 +1104,13 @@ struct Fence {
     /// What this writer last said of itself in the pointer: see
     /// [`ObjectFileSystem::renew_lease`]. Every publication carries it on.
     lease: Mutex<Lease>,
+    /// The pieces of log this writer has shipped and not yet deleted:
+    /// the last commit of each, by its first.
+    shipped: Mutex<BTreeMap<u64, u64>>,
+    /// Whether this writer has shipped a piece and seen, after, that the
+    /// pointer was still its own. The first piece is checked so; the
+    /// rest need not be.
+    begun: AtomicBool,
 }
 
 /// What a writer says of itself in the pointer, again and again, so that
@@ -1151,20 +1161,64 @@ fn wal_chunk_prefix(database: &str) -> String {
     format!("{database}.walchunk.")
 }
 
-/// The object a WAL chunk covering `first_lsn..=last_lsn` from `writer` is kept as.
-fn wal_chunk_key(database: &str, writer: u64, first_lsn: u64, last_lsn: u64) -> String {
-    format!("{database}.walchunk.{writer:016x}.{first_lsn:016x}-{last_lsn:016x}")
+/// The object the piece of `writer`'s log that begins at commit
+/// `first_lsn` is kept as.
+///
+/// The name says where the piece begins and not where it ends, so that
+/// the name of a writer's next piece is known before it is written: one
+/// more than the last commit it shipped. A writer puts a piece only if
+/// nothing is there under its name, and a writer taking over puts an
+/// empty object under the name of the old writer's next piece. Whichever
+/// of the two is first is the one there, so the old writer either
+/// shipped the piece before it was replaced or is told it was replaced,
+/// by the one request that ships it.
+fn wal_chunk_key(database: &str, writer: u64, first_lsn: u64) -> String {
+    format!("{database}.walchunk.{writer:016x}.{first_lsn:016x}")
 }
 
-/// Parse `(writer, first_lsn, last_lsn)` from a WAL chunk key for `database`.
-fn parse_wal_chunk_key(database: &str, key: &str) -> Option<(u64, u64, u64)> {
+/// The writer and first commit a piece of log is named for, and its last
+/// commit where the name gives it: pieces shipped before a name said only
+/// where one begins were named `first-last`.
+fn parse_wal_chunk_key(database: &str, key: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = key.strip_prefix(&wal_chunk_prefix(database))?;
     let (writer, range) = rest.split_once('.')?;
-    let (first, last) = range.split_once('-')?;
     let writer = u64::from_str_radix(writer, 16).ok()?;
-    let first = u64::from_str_radix(first, 16).ok()?;
-    let last = u64::from_str_radix(last, 16).ok()?;
-    Some((writer, first, last))
+    match range.split_once('-') {
+        Some((first, last)) => Some((
+            writer,
+            u64::from_str_radix(first, 16).ok()?,
+            Some(u64::from_str_radix(last, 16).ok()?),
+        )),
+        None => Some((writer, u64::from_str_radix(range, 16).ok()?, None)),
+    }
+}
+
+/// The pieces of log among `keys` that hold nothing after commit
+/// `through`, by what their names say: a piece named with its last
+/// commit, and a piece followed by another of the same writer that
+/// begins at or before the commit after `through`. A writer's last piece
+/// named only for where it begins may hold anything, and is not one.
+fn pieces_ended_by(database: &str, keys: &[String], through: u64) -> HashSet<String> {
+    let mut by_writer: HashMap<u64, Vec<(u64, &String)>> = HashMap::new();
+    let mut ended = HashSet::new();
+    for key in keys {
+        match parse_wal_chunk_key(database, key) {
+            Some((_, _, Some(last))) if last <= through => {
+                ended.insert(key.clone());
+            }
+            Some((writer, first, None)) => by_writer.entry(writer).or_default().push((first, key)),
+            _ => {}
+        }
+    }
+    for pieces in by_writer.values_mut() {
+        pieces.sort();
+        for pair in pieces.windows(2) {
+            if pair[1].0 <= through.saturating_add(1) {
+                ended.insert(pair[0].1.clone());
+            }
+        }
+    }
+    ended
 }
 
 fn read_whole_object(objects: &dyn ObjectStore, key: &str) -> io::Result<Vec<u8>> {
@@ -1181,18 +1235,30 @@ fn read_whole_object(objects: &dyn ObjectStore, key: &str) -> io::Result<Vec<u8>
 /// time of that commit (see [`LogStart`]). Where two writers shipped the
 /// same commit and both count, they are the same commit, one shipped
 /// again by the writer that took it over, and the later writer's is kept.
+///
+/// `ends` is what a caller that looks again and again remembers between
+/// looks: the last commit of each piece it has read, by the piece's name,
+/// so that a piece with nothing new is not fetched again to find that
+/// out.
 fn shipped_frames(
     objects: &dyn ObjectStore,
     database: &str,
     starts: &[LogStart],
     after: u64,
+    mut ends: Option<&mut HashMap<String, u64>>,
 ) -> io::Result<BTreeMap<u64, (u64, Vec<u8>)>> {
     let mut frames: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
-    for key in objects.list(&wal_chunk_prefix(database))? {
-        let Some((writer, _, last_lsn)) = parse_wal_chunk_key(database, &key) else {
+    let keys = objects.list(&wal_chunk_prefix(database))?;
+    let ended = pieces_ended_by(database, &keys, after);
+    if let Some(ends) = ends.as_deref_mut() {
+        ends.retain(|key, _| keys.contains(key));
+    }
+    for key in keys {
+        let Some((writer, _, _)) = parse_wal_chunk_key(database, &key) else {
             continue;
         };
-        if last_lsn <= after {
+        if ended.contains(&key) || ends.as_deref().is_some_and(|ends| ends.get(&key).is_some_and(|last| *last <= after))
+        {
             continue;
         }
         let bound = log_bound(starts, writer);
@@ -1202,8 +1268,16 @@ fn shipped_frames(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let scanned = super::store::scan_wal_frames_in_bytes(&bytes, Path::new(&key))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        // An empty piece is where a writer that took over closed the log
+        // of the writer before it: see `close_log`.
+        let scanned = match bytes.is_empty() {
+            true => Vec::new(),
+            false => super::store::scan_wal_frames_in_bytes(&bytes, Path::new(&key))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        };
+        if let Some(ends) = ends.as_deref_mut() {
+            ends.insert(key.clone(), scanned.last().map_or(0, |(lsn, _, _)| *lsn));
+        }
         for (lsn, start, end) in scanned {
             if lsn <= after || bound.is_some_and(|bound| lsn > bound) {
                 continue;
@@ -1214,6 +1288,38 @@ fn shipped_frames(
         }
     }
     Ok(frames)
+}
+
+/// Close the log of a writer that is being replaced, after commit
+/// `last`: put an empty object under the name its next piece would have.
+///
+/// `Ok(true)` when the log is closed there, by this or by an earlier try.
+/// `Ok(false)` when the writer shipped that piece first: it is to be
+/// replayed, and the log closed after it.
+fn close_log(objects: &dyn ObjectStore, database: &str, writer: u64, last: u64) -> io::Result<bool> {
+    let key = wal_chunk_key(database, writer, last.saturating_add(1));
+    if objects.put_if(&key, &mut &b""[..], 0, None)?.is_some() {
+        return Ok(true);
+    }
+    Ok(read_whole_object(objects, &key)?.is_empty())
+}
+
+/// The writers whose logs a writer claiming after `last` closes: `last`,
+/// and below it for as long as the one above was a take-over that never
+/// finished. Such a take-over shipped nothing and closed nothing, so the
+/// writer it meant to replace may still be shipping.
+fn writers_to_close(last: u64, starts: &[LogStart]) -> Vec<u64> {
+    let unfinished = |writer: u64| starts.iter().any(|start| start.writer == writer && start.after.is_none());
+    let mut closing = Vec::new();
+    let mut writer = last;
+    while writer > 0 {
+        closing.push(writer);
+        if !unfinished(writer) {
+            break;
+        }
+        writer -= 1;
+    }
+    closing
 }
 
 /// Bring the log in `directory` up to the last commit shipped to
@@ -1256,7 +1362,7 @@ fn replay_wal_chunks(
     wal.set_len(local_end)?;
     wal.seek(SeekFrom::Start(local_end))?;
 
-    let frames = shipped_frames(objects, database, starts, local_last_lsn)?;
+    let frames = shipped_frames(objects, database, starts, local_last_lsn, None)?;
     while let Some((_, bytes)) = frames.get(&(local_last_lsn + 1)) {
         let mut written = 0;
         while written < bytes.len() {
@@ -1637,6 +1743,8 @@ impl ObjectFileSystem {
         local.create_dir_all(&directory)?;
         let pointer = Published::pointer(database);
         let mut attempts = 0;
+        // The writers this one replaces, whose logs it closes.
+        let mut closing: Vec<u64>;
         let (writer, first, mut claimed, mut mark, name) = loop {
             let current = Published::with_mark(objects.as_ref(), database)?;
             let last = current.as_ref().map_or(0, |(published, _)| published.writer);
@@ -1706,6 +1814,7 @@ impl ObjectFileSystem {
             // this directory's, opened again after it stopped part way,
             // it is finished now, under this writer's number.
             let unfinished = claimed.log_starts.iter().any(|start| start.after.is_none());
+            closing = writers_to_close(last, &claimed.log_starts);
             claimed.log_starts.retain(|start| start.after.is_some());
             if take_over || unfinished {
                 claimed.log_starts.push(LogStart { writer, after: None });
@@ -1735,14 +1844,28 @@ impl ObjectFileSystem {
             // did acknowledge is in a chunk that is there now.
             let starts: Vec<LogStart> =
                 claimed.log_starts.iter().filter(|start| start.after.is_some()).cloned().collect();
-            let last = replay_wal_chunks(
-                local.as_ref(),
-                objects.as_ref(),
-                &directory,
-                database,
-                claimed.committed_lsn,
-                &starts,
-            )?;
+            // Each writer being replaced ships a piece of its log with one
+            // request, and is not asked to look at the pointer after. So
+            // its log is closed: the name of its next piece is taken. If
+            // it shipped that piece first, the piece is replayed and the
+            // log closed after it, and so on until it is closed.
+            let last = loop {
+                let last = replay_wal_chunks(
+                    local.as_ref(),
+                    objects.as_ref(),
+                    &directory,
+                    database,
+                    claimed.committed_lsn,
+                    &starts,
+                )?;
+                let mut closed = true;
+                for replaced in &closing {
+                    closed &= close_log(objects.as_ref(), database, *replaced, last)?;
+                }
+                if closed {
+                    break last;
+                }
+            };
             local.sync_all()?;
             // And only now where this writer begins, once what came
             // before it is on its own disk. Dying before this leaves the
@@ -1808,6 +1931,8 @@ impl ObjectFileSystem {
             // A new writer has said nothing of itself yet. What the one
             // before said is not carried on: its address is not this one's.
             lease: Mutex::new(Lease { beat: claimed.beat, ..Lease::default() }),
+            shipped: Mutex::new(BTreeMap::new()),
+            begun: AtomicBool::new(false),
         }));
         Ok(Arc::new(filesystem))
     }
@@ -2154,28 +2279,63 @@ impl super::store::WalSink for ObjectFileSystem {
         fence
             .held()
             .map_err(|error| OQLError::storage_error(&error.to_string(), None))?;
-        let pointer_key = Published::pointer(&fence.database);
-        let expected_mark = fence.pointer.lock().unwrap().clone();
-        let key = wal_chunk_key(&fence.database, fence.writer, first_lsn, last_lsn);
-        self.objects
-            .put(&key, &mut &bytes[..], bytes.len() as u64)
-            .map_err(|error| {
-                OQLError::storage_error(&format!("wal replication put failed: {error}"), None)
-            })?;
-        let current_mark = self.objects.version(&pointer_key).map_err(|error| {
-            OQLError::storage_error(&format!("wal replication fence check failed: {error}"), None)
-        })?;
-        if current_mark.as_deref() != Some(expected_mark.as_str()) {
-            let newest = Published::with_mark(self.objects.as_ref(), &fence.database)
-                .map_err(|error| {
-                    OQLError::storage_error(
-                        &format!("wal replication fence check failed: {error}"),
-                        None,
-                    )
-                })?;
-            if newest.is_some_and(|(published, _)| published.writer != fence.writer) {
+        let failed = |what: &str, error: io::Error| {
+            OQLError::storage_error(&format!("wal replication {what} failed: {error}"), None)
+        };
+        // Only if nothing is under the piece's name. A writer taking
+        // over puts an empty object under the name of this writer's next
+        // piece, so the one request both ships the piece and finds out
+        // whether this writer has been replaced.
+        let mut first_lsn = first_lsn;
+        let mut bytes = bytes;
+        loop {
+            let key = wal_chunk_key(&fence.database, fence.writer, first_lsn);
+            let put = self
+                .objects
+                .put_if(&key, &mut &bytes[..], bytes.len() as u64, None)
+                .map_err(|error| failed("put", error))?;
+            if put.is_some() {
+                break;
+            }
+            let there = read_whole_object(self.objects.as_ref(), &key).map_err(|error| failed("put", error))?;
+            if there.is_empty() {
                 return Err(OQLError::storage_error(&fence.taken().to_string(), None));
             }
+            // This writer's own piece, from a put whose answer never
+            // came. What it holds is shipped, and the rest goes after it.
+            if !bytes.starts_with(&there) {
+                return Err(OQLError::storage_error(
+                    &format!("wal replication: '{key}' holds a piece of log this writer did not ship"),
+                    None,
+                ));
+            }
+            if there.len() == bytes.len() {
+                break;
+            }
+            let held = super::store::scan_wal_frames_in_bytes(&there, Path::new(&key))?;
+            let Some((through, _, _)) = held.last() else {
+                return Err(OQLError::storage_error(
+                    &format!("wal replication: '{key}' holds no whole commit"),
+                    None,
+                ));
+            };
+            fence.shipped.lock().unwrap().insert(first_lsn, *through);
+            first_lsn = through + 1;
+            bytes = &bytes[there.len()..];
+        }
+        fence.shipped.lock().unwrap().insert(first_lsn, last_lsn);
+        // The first piece a writer ships is its log as it found it, which
+        // may begin anywhere, so a writer taking over cannot know its
+        // name. That one is checked the long way: once it is there, the
+        // pointer must still be this writer's. A take-over that claimed
+        // before this is seen; one that claims after reads the piece.
+        if !fence.begun.load(Ordering::Acquire) {
+            let newest = Published::with_mark(self.objects.as_ref(), &fence.database)
+                .map_err(|error| failed("fence check", error))?;
+            if newest.is_none_or(|(published, _)| published.writer != fence.writer || published.holder != fence.holder) {
+                return Err(OQLError::storage_error(&fence.taken().to_string(), None));
+            }
+            fence.begun.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -2542,12 +2702,24 @@ impl super::store::StoreCore {
         // tries again.
         let keep_from = published.number.saturating_sub(1);
         if let Ok(keys) = objects.list(&name) {
+            // The pieces of log the publication covers. Of a writer's
+            // last piece the name does not say where it ends: this
+            // writer knows that of its own, and another writer's last is
+            // where its log was closed, which stays for as long as that
+            // writer might still try to ship.
+            let mut covered = pieces_ended_by(&name, &keys, published.committed_lsn);
+            if let Some(fence) = fence {
+                let mut shipped = fence.shipped.lock().unwrap();
+                shipped.retain(|first, last| {
+                    let keep = *last > published.committed_lsn;
+                    if !keep {
+                        covered.insert(wal_chunk_key(&name, fence.writer, *first));
+                    }
+                    keep
+                });
+            }
             for key in keys {
-                if Published::number_of(&name, &key).is_some_and(|number| number < keep_from) {
-                    let _ = objects.delete(&key);
-                } else if parse_wal_chunk_key(&name, &key)
-                    .is_some_and(|(_, _, last_lsn)| last_lsn <= published.committed_lsn)
-                {
+                if Published::number_of(&name, &key).is_some_and(|number| number < keep_from) || covered.contains(&key) {
                     let _ = objects.delete(&key);
                 }
             }
@@ -3569,11 +3741,13 @@ mod tests {
         // by the published checkpoint.
         new.checkpoint().unwrap();
         new.publish(&new_filesystem).unwrap();
+        // What stays is where the new writer closed the old one's log:
+        // an empty object under the name of the old writer's next piece,
+        // kept so that the old writer, should it still be running, can
+        // never ship that piece.
         let chunks_after_publish = objects.list(&wal_chunk_prefix("shop.owl")).unwrap();
-        assert!(
-            chunks_after_publish.is_empty(),
-            "covered WAL chunks should be deleted after publish: {chunks_after_publish:?}"
-        );
+        assert_eq!(chunks_after_publish, [wal_chunk_key("shop.owl", 1, 101)], "{chunks_after_publish:?}");
+        assert!(read_whole_object(objects.as_ref(), &chunks_after_publish[0]).unwrap().is_empty());
     }
 
     #[test]
@@ -3602,6 +3776,128 @@ mod tests {
         let refused = old.put_document(&event(30)).err().expect("fenced writer must not ack commits");
         assert!(refused.to_string().contains("taken over") || refused.to_string().contains("durable"), "{refused}");
         assert_eq!(codes(&new), (0..30).collect::<Vec<_>>());
+    }
+
+    /// An object store that does something of the test's just before the
+    /// first time a log is closed: what another machine might do in the
+    /// moment between a take-over reading the log and closing it.
+    struct JustBeforeClosing {
+        inner: Arc<MemoryObjectStore>,
+        first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl ObjectStore for JustBeforeClosing {
+        fn put(&self, key: &str, source: &mut dyn Read, len: u64) -> io::Result<()> {
+            self.inner.put(key, source, len)
+        }
+        fn read_at(&self, key: &str, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_at(key, offset, buffer)
+        }
+        fn len(&self, key: &str) -> io::Result<Option<u64>> {
+            self.inner.len(key)
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+        fn version(&self, key: &str) -> io::Result<Option<String>> {
+            self.inner.version(key)
+        }
+        fn put_if(
+            &self,
+            key: &str,
+            source: &mut dyn Read,
+            len: u64,
+            expected: Option<&str>,
+        ) -> io::Result<Option<String>> {
+            if len == 0 && key.contains(".walchunk.") {
+                if let Some(first) = self.first.lock().unwrap().take() {
+                    first();
+                }
+            }
+            self.inner.put_if(key, source, len, expected)
+        }
+        fn delete_if(&self, key: &str, expected: &str) -> io::Result<bool> {
+            self.inner.delete_if(key, expected)
+        }
+    }
+
+    #[test]
+    fn a_commit_is_one_request_and_a_take_over_closes_the_log_however_the_two_race() {
+        use super::super::s3::{S3Config, S3ObjectStore, SimulatedS3};
+
+        // Counted on a store that counts: after a writer's first piece,
+        // each commit is one request to the object store.
+        let s3 = Arc::new(SimulatedS3::new("owl-test", false, 895));
+        let config = S3Config::aws("owl-test", "us-east-1", "key", "secret");
+        let counted: Arc<dyn ObjectStore> =
+            Arc::new(S3ObjectStore::new(config, s3.clone(), Arc::new(|| 1_700_000_000), 895));
+        let filesystem =
+            ObjectFileSystem::writer(Arc::new(SimulatedFileSystem::new(896)), counted.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let writer = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, filesystem.clone()).unwrap();
+        writer.replicate_wal(filesystem.clone()).unwrap();
+        writer.put_document(&event(0)).unwrap();
+        let before = s3.requests().0;
+        for number in 1..11 {
+            writer.put_document(&event(number)).unwrap();
+        }
+        assert_eq!(s3.requests().0 - before, 10, "ten commits, ten requests");
+
+        // Now the race. The old writer has shipped commits 1 to 30. A
+        // take-over reads them, and just before it closes the log the
+        // old writer ships two more, and is told both are safe.
+        let memory = Arc::new(MemoryObjectStore::new());
+        let old_machine = Arc::new(SimulatedFileSystem::new(897));
+        let (old, old_filesystem) = write(&old_machine, &memory);
+        old.replicate_wal(old_filesystem.clone()).unwrap();
+        for number in 0..20 {
+            old.put_document(&event(number)).unwrap();
+        }
+        old.checkpoint().unwrap();
+        old.publish(&old_filesystem).unwrap();
+        for number in 20..30 {
+            old.put_document(&event(number)).unwrap();
+        }
+        let old = Arc::new(old);
+        let late = old.clone();
+        let racing: Arc<dyn ObjectStore> = Arc::new(JustBeforeClosing {
+            inner: memory.clone(),
+            first: Mutex::new(Some(Box::new(move || {
+                late.put_document(&event(30)).expect("shipped before the log was closed");
+                late.put_document(&event(31)).expect("shipped before the log was closed");
+                late.wait_until_durable().expect("and acknowledged");
+            }))),
+        });
+        let new_filesystem =
+            ObjectFileSystem::take_over(Arc::new(SimulatedFileSystem::new(898)), racing, "", "shop.owl", 8 << 20).unwrap();
+        let new = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, new_filesystem.clone()).unwrap();
+        // Both were acknowledged, so the new writer has both: it found
+        // the name of the next piece taken, read the piece, and closed
+        // the log after it.
+        assert_eq!(codes(&new), (0..32).collect::<Vec<_>>());
+
+        // The log is closed now. The old writer's next commit is refused
+        // by the one request that would have shipped it, and it stays so.
+        let refused = old.put_document(&event(32)).expect_err("the log is closed");
+        assert!(refused.to_string().contains("taken over") || refused.to_string().contains("durable"), "{refused}");
+        assert!(old.wait_until_durable().is_err());
+        new.replicate_wal(new_filesystem.clone()).unwrap();
+        new.put_document(&event(40)).unwrap();
+        assert_eq!(codes(&new).len(), 33);
+
+        // A third machine takes over from the second and finds what the
+        // second shipped, and nothing of what the first was refused.
+        let third =
+            ObjectFileSystem::take_over(Arc::new(SimulatedFileSystem::new(899)), memory.clone(), "", "shop.owl", 8 << 20)
+                .unwrap();
+        let third = RustStore::new_with_fs(Path::new("shop.owl"), 64 << 20, third).unwrap();
+        let mut expected: Vec<i64> = (0..32).collect();
+        expected.push(40);
+        assert_eq!(codes(&third), expected);
+        assert!(new.put_document(&event(41)).is_err(), "the second is closed in its turn");
     }
 
     #[test]
@@ -3694,11 +3990,13 @@ mod tests {
         assert_eq!(codes(&reader), (0..23).collect::<Vec<_>>());
 
         // One that remembers nothing reads the pointer whole each time,
-        // and is still far from the six requests an idle look once took.
+        // and the writer's last piece, whose name does not say where it
+        // ends. It is still far from the six requests an idle look once
+        // took.
         let forgetful = requests(&mut || {
             ObjectFileSystem::catch_up_reader(objects.as_ref(), "shop.owl", &reader).unwrap();
         });
-        assert_eq!(forgetful, 2);
+        assert_eq!(forgetful, 3);
 
         // A publication moves the pointer, and the next look sees it.
         writer.checkpoint().unwrap();
