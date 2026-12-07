@@ -15,7 +15,7 @@ import "owl";
 import "std/json_dyn";
 import "std/result";
 
-function main(): void {
+fn main(): void {
     var db = owl_new("http://127.0.0.1:7878", "");
     if (!owl_health(&db)) {
         println("owl-server is unreachable");

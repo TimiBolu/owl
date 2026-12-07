@@ -4,14 +4,14 @@ import "std/crypto";
 import "std/time";
 import "std/result";
 
-function main(): void {
+fn main(): void {
     var db = owl_new("http://127.0.0.1:7899", "");
     assert(owl_health(&db), "owl-server health check failed");
 
     // 1. Create schema
     let schema = "schema notes { id: String, title: String, created_at: DateTime }";
     let sres = owl_script(&db, schema);
-    match (sres) {
+    match sres {
         case Ok(_) {}
         case Err(e) {
             println("Schema error:", e.code, e.message);
@@ -25,7 +25,7 @@ function main(): void {
     let doc1 = json { id: id1, title: "Hello from Tide!", created_at: now };
     let docs = json_array_push_raw("[]", doc1);
     let ires = owl_insert(&mut db, "notes", docs);
-    match (ires) {
+    match ires {
         case Ok(ids) {
             println("Inserted:", ids, "LSN:", db.last_lsn);
             assert(json_array_len(ids) == 1, "expected 1 inserted id");
@@ -38,7 +38,7 @@ function main(): void {
 
     // 3. Query it back with parameters
     let qres = owl_query_readonly(&mut db, "notes.where { .id == $id }", json { id: id1 });
-    match (qres) {
+    match qres {
         case Ok(rows) {
             assert(json_array_len(rows) == 1, "expected 1 queried row");
             let row0 = json_array_get(rows, 0);
@@ -55,8 +55,10 @@ function main(): void {
     // 4. Multi-statement transaction (begin -> insert -> commit)
     let tx_res = owl_tx_begin(&db);
     var tx_id: i64 = 0;
-    match (tx_res) {
-        case Ok(id) { tx_id = id; }
+    match tx_res {
+        case Ok(id) {
+            tx_id = id;
+        }
         case Err(e) {
             println("Tx begin error:", e.code, e.message);
             assert(false, "tx begin failed");
@@ -65,7 +67,7 @@ function main(): void {
     let id2 = "note_${crypto_rand_hex(4)}";
     let doc2 = json { id: id2, title: "Committed in TX", created_at: now };
     let tx_ins = owl_tx_insert(&db, tx_id, "notes", json_array_push_raw("[]", doc2));
-    match (tx_ins) {
+    match tx_ins {
         case Ok(_) {}
         case Err(e) {
             println("Tx insert error:", e.code, e.message);
@@ -73,7 +75,7 @@ function main(): void {
         }
     }
     let tx_commit = owl_tx_commit(&mut db, tx_id);
-    match (tx_commit) {
+    match tx_commit {
         case Ok(lsn) {
             println("TX committed at LSN:", lsn);
             assert(lsn > 0, "expected positive LSN");
@@ -86,7 +88,7 @@ function main(): void {
 
     // 5. Verify total count == 2
     let all_res = owl_query_readonly(&mut db, "notes", "");
-    match (all_res) {
+    match all_res {
         case Ok(rows) {
             println("Total notes in OwlDB:", json_array_len(rows));
             assert(json_array_len(rows) == 2, "expected 2 notes total");

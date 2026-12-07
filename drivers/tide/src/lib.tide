@@ -22,7 +22,7 @@ pub struct OwlError {
     message: string;
 }
 
-pub function owl_new(base_url: string, token: string): OwlClient {
+pub fn owl_new(base_url: string, token: string): OwlClient {
     return OwlClient {
         base_url: base_url,
         token: token,
@@ -32,19 +32,19 @@ pub function owl_new(base_url: string, token: string): OwlClient {
     };
 }
 
-function build_headers(token: string, idem_key: string): string {
+fn build_headers(token: string, idem_key: string): string {
     var hdrs = "Content-Type: application/json";
-    if (token.len > 0) {
+    if token.len > 0 {
         hdrs = "${hdrs}\nAuthorization: Bearer ${token}";
     }
-    if (idem_key.len > 0) {
+    if idem_key.len > 0 {
         hdrs = "${hdrs}\nIdempotency-Key: ${idem_key}";
     }
     return hdrs;
 }
 
-function make_owl_error(status: i32, raw_body: string): OwlError {
-    if (status == 0) {
+fn make_owl_error(status: i32, raw_body: string): OwlError {
+    if status == 0 {
         let err_msg = http_client_last_error();
         return OwlError {
             status: 0,
@@ -54,7 +54,7 @@ function make_owl_error(status: i32, raw_body: string): OwlError {
     }
     let nested = json_get_raw(raw_body, "error");
     var target = raw_body;
-    if (nested.len > 0) {
+    if nested.len > 0 {
         target = nested;
     }
     let code = json_get_str(target, "code", "http_error");
@@ -66,7 +66,7 @@ function make_owl_error(status: i32, raw_body: string): OwlError {
     };
 }
 
-function owl_send_once(
+fn owl_send_once(
     client: &OwlClient,
     method: string,
     path: string,
@@ -77,13 +77,13 @@ function owl_send_once(
     let hdrs = build_headers(client.token, idem_key);
     let status = http_client_request(method, url, body, hdrs, client.timeout_ms);
     let resp = http_client_last_body();
-    if (status >= 200 && status < 300) {
+    if status >= 200 && status < 300 {
         return Result<string, OwlError>.Ok(resp);
     }
     return Result<string, OwlError>.Err(make_owl_error(status, resp));
 }
 
-function owl_send_with_retry(
+fn owl_send_with_retry(
     client: &OwlClient,
     method: string,
     path: string,
@@ -92,14 +92,14 @@ function owl_send_with_retry(
 ): Result<string, OwlError> {
     var pause_ms = 50;
     var attempt = 0;
-    while (attempt <= client.write_retries) {
+    while attempt <= client.write_retries {
         let res = owl_send_once(&client, method, path, body, idem_key);
-        match (res) {
+        match res {
             case Ok(resp) {
                 return Result<string, OwlError>.Ok(resp);
             }
             case Err(e) {
-                if (e.status != 0 || idem_key.len == 0 || attempt >= client.write_retries) {
+                if e.status != 0 || idem_key.len == 0 || attempt >= client.write_retries {
                     return Result<string, OwlError>.Err(e);
                 }
             }
@@ -109,15 +109,15 @@ function owl_send_with_retry(
         attempt += 1;
     }
     return Result<string, OwlError>.Err(OwlError {
-        status: 0,
-        code: "owl_unreachable",
-        message: "retries exhausted",
+            status: 0,
+            code: "owl_unreachable",
+            message: "retries exhausted",
     });
 }
 
-function record_lsn(client: &mut OwlClient, resp: string): i64 {
+fn record_lsn(client: &mut OwlClient, resp: string): i64 {
     let lsn = json_get_i64(resp, "lsn", 0);
-    if (lsn > client.last_lsn) {
+    if lsn > client.last_lsn {
         client.last_lsn = lsn;
     }
     return lsn;
@@ -127,25 +127,29 @@ function record_lsn(client: &mut OwlClient, resp: string): i64 {
 // Health, Schema & Introspection
 // ============================================================================
 
-pub function owl_health(client: &OwlClient): bool {
+pub fn owl_health(client: &OwlClient): bool {
     let res = owl_send_once(&client, "GET", "/v1/health", "", "");
-    match (res) {
-        case Ok(_) { return true; }
-        case Err(_) { return false; }
+    match res {
+        case Ok(_) {
+            return true;
+        }
+        case Err(_) {
+            return false;
+        }
     }
 }
 
-pub function owl_script(client: &OwlClient, source: string): Result<string, OwlError> {
+pub fn owl_script(client: &OwlClient, source: string): Result<string, OwlError> {
     let body = json { source: source };
     return owl_send_once(&client, "POST", "/v1/script", body, "");
 }
 
-pub function owl_check(client: &OwlClient, query: string): Result<string, OwlError> {
+pub fn owl_check(client: &OwlClient, query: string): Result<string, OwlError> {
     let body = json { query: query };
     return owl_send_once(&client, "POST", "/v1/check", body, "");
 }
 
-pub function owl_catalogue(client: &OwlClient): Result<string, OwlError> {
+pub fn owl_catalogue(client: &OwlClient): Result<string, OwlError> {
     return owl_send_once(&client, "GET", "/v1/catalogue", "", "");
 }
 
@@ -153,16 +157,16 @@ pub function owl_catalogue(client: &OwlClient): Result<string, OwlError> {
 // Queries & Inserts
 // ============================================================================
 
-function build_query_payload(oql: string, params_json: string, tx_id: i64, read_only: bool): string {
+fn build_query_payload(oql: string, params_json: string, tx_id: i64, read_only: bool): string {
     let q_str = json_quote_str(oql);
     var out = "{\"query\":${q_str}";
-    if (params_json.len > 0) {
+    if params_json.len > 0 {
         out = "${out},\"params\":${params_json}";
     }
-    if (tx_id > 0) {
+    if tx_id > 0 {
         out = "${out},\"transaction\":${tx_id}";
     }
-    if (read_only) {
+    if read_only {
         out = "${out},\"read_only\":true";
     }
     return "${out}}";
@@ -170,11 +174,11 @@ function build_query_payload(oql: string, params_json: string, tx_id: i64, read_
 
 // Execute an OQL statement (may write; sent with Idempotency-Key & write retries).
 // Returns the raw JSON array of result rows (`[...]`).
-pub function owl_query(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
+pub fn owl_query(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, 0, false);
     let key = crypto_rand_hex(16);
     let res = owl_send_with_retry(&client, "POST", "/v1/query", body, key);
-    match (res) {
+    match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
             let rows = json_get_raw(resp, "rows");
@@ -187,10 +191,10 @@ pub function owl_query(client: &mut OwlClient, oql: string, params_json: string)
 }
 
 // Execute a read-only OQL query (no Idempotency-Key, no write retries).
-pub function owl_query_readonly(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
+pub fn owl_query_readonly(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, 0, true);
     let res = owl_send_once(&client, "POST", "/v1/query", body, "");
-    match (res) {
+    match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
             let rows = json_get_raw(resp, "rows");
@@ -203,12 +207,12 @@ pub function owl_query_readonly(client: &mut OwlClient, oql: string, params_json
 }
 
 // Insert a JSON array of documents into `collection`. Returns JSON array of inserted IDs.
-pub function owl_insert(client: &mut OwlClient, collection: string, docs_json: string): Result<string, OwlError> {
+pub fn owl_insert(client: &mut OwlClient, collection: string, docs_json: string): Result<string, OwlError> {
     let col_str = json_quote_str(collection);
     let body = "{\"collection\":${col_str},\"documents\":${docs_json}}";
     let key = crypto_rand_hex(16);
     let res = owl_send_with_retry(&client, "POST", "/v1/insert", body, key);
-    match (res) {
+    match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
             let ids = json_get_raw(resp, "ids");
@@ -224,9 +228,9 @@ pub function owl_insert(client: &mut OwlClient, collection: string, docs_json: s
 // Multi-Statement Transactions
 // ============================================================================
 
-pub function owl_tx_begin(client: &OwlClient): Result<i64, OwlError> {
+pub fn owl_tx_begin(client: &OwlClient): Result<i64, OwlError> {
     let res = owl_send_once(&client, "POST", "/v1/transactions", "{}", "");
-    match (res) {
+    match res {
         case Ok(resp) {
             let tx_id = json_get_i64(resp, "transaction", 0);
             return Result<i64, OwlError>.Ok(tx_id);
@@ -237,10 +241,10 @@ pub function owl_tx_begin(client: &OwlClient): Result<i64, OwlError> {
     }
 }
 
-pub function owl_tx_query(client: &OwlClient, tx_id: i64, oql: string, params_json: string): Result<string, OwlError> {
+pub fn owl_tx_query(client: &OwlClient, tx_id: i64, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, tx_id, false);
     let res = owl_send_once(&client, "POST", "/v1/query", body, "");
-    match (res) {
+    match res {
         case Ok(resp) {
             return Result<string, OwlError>.Ok(json_get_raw(resp, "rows"));
         }
@@ -250,11 +254,11 @@ pub function owl_tx_query(client: &OwlClient, tx_id: i64, oql: string, params_js
     }
 }
 
-pub function owl_tx_insert(client: &OwlClient, tx_id: i64, collection: string, docs_json: string): Result<string, OwlError> {
+pub fn owl_tx_insert(client: &OwlClient, tx_id: i64, collection: string, docs_json: string): Result<string, OwlError> {
     let col_str = json_quote_str(collection);
     let body = "{\"collection\":${col_str},\"documents\":${docs_json},\"transaction\":${tx_id}}";
     let res = owl_send_once(&client, "POST", "/v1/insert", body, "");
-    match (res) {
+    match res {
         case Ok(resp) {
             return Result<string, OwlError>.Ok(json_get_raw(resp, "ids"));
         }
@@ -264,10 +268,10 @@ pub function owl_tx_insert(client: &OwlClient, tx_id: i64, collection: string, d
     }
 }
 
-pub function owl_tx_commit(client: &mut OwlClient, tx_id: i64): Result<i64, OwlError> {
+pub fn owl_tx_commit(client: &mut OwlClient, tx_id: i64): Result<i64, OwlError> {
     let key = crypto_rand_hex(16);
     let res = owl_send_with_retry(&client, "POST", "/v1/transactions/${tx_id}/commit", "{}", key);
-    match (res) {
+    match res {
         case Ok(resp) {
             let lsn = record_lsn(&mut client, resp);
             return Result<i64, OwlError>.Ok(lsn);
@@ -278,7 +282,7 @@ pub function owl_tx_commit(client: &mut OwlClient, tx_id: i64): Result<i64, OwlE
     }
 }
 
-pub function owl_tx_rollback(client: &OwlClient, tx_id: i64): Result<string, OwlError> {
+pub fn owl_tx_rollback(client: &OwlClient, tx_id: i64): Result<string, OwlError> {
     return owl_send_once(&client, "POST", "/v1/transactions/${tx_id}/rollback", "{}", "");
 }
 
@@ -296,18 +300,18 @@ pub struct OqlQuery {
 pub fn oql(parts: string[], values: Json[]): OqlQuery {
     var text = "";
     var params = "";
-    for (var i: i32 = 0; i < parts.len; i += 1) {
+    for var i: i32 = 0; i < parts.len; i += 1 {
         text = text + parts[i];
-        if (i < values.len) {
+        if i < values.len {
             text = text + "\$p${i}";
-            if (params.len > 0) {
+            if params.len > 0 {
                 params = params + ",";
             }
             params = params + `"p${i}":${values[i].raw()}`;
         }
     }
     var params_json = "";
-    if (params.len > 0) {
+    if params.len > 0 {
         params_json = "{${params}}";
     }
     return OqlQuery { text: text.trim(), params: params_json };
@@ -323,10 +327,10 @@ impl OwlClient {
     }
 
     pub fn first_row(&mut self, q: OqlQuery): string {
-        match (owl_query_readonly(self, q.text, q.params)) {
+        match owl_query_readonly(self, q.text, q.params) {
             case Ok(raw) {
                 let rows = json_from(raw);
-                if (rows.len > 0) {
+                if rows.len > 0 {
                     return rows[0].raw();
                 }
                 return "";
@@ -366,8 +370,8 @@ pub fn owl_from(collection: string): OwlQuery {
 impl OwlQuery {
     pub fn where_raw(self, clause: string): OwlQuery {
         var next = self.where_clause;
-        if (clause.len > 0) {
-            if (next.len > 0) {
+        if clause.len > 0 {
+            if next.len > 0 {
                 next = next + " && " + clause;
             } else {
                 next = clause;
@@ -396,13 +400,13 @@ impl OwlQuery {
         let pname = "p${idx}";
         let clause = ".${field} == \$${pname}";
         var next_w = self.where_clause;
-        if (next_w.len > 0) {
+        if next_w.len > 0 {
             next_w = next_w + " && " + clause;
         } else {
             next_w = clause;
         }
         var next_p = self.params_fields;
-        if (next_p.len > 0) {
+        if next_p.len > 0 {
             next_p = next_p + ",";
         }
         next_p = next_p + `"${pname}":${json_quote_str(val)}`;
@@ -417,7 +421,7 @@ impl OwlQuery {
     }
 
     pub fn where_eq_if(self, field: string, val: string): OwlQuery {
-        if (val.len == 0) {
+        if val.len == 0 {
             return OwlQuery {
                 collection: self.collection,
                 where_clause: self.where_clause,
@@ -465,17 +469,17 @@ impl OwlQuery {
 
     pub fn build(self): OqlQuery {
         var q = self.collection;
-        if (self.where_clause.len > 0) {
+        if self.where_clause.len > 0 {
             q = "${q}.where { ${self.where_clause} }";
         }
-        if (self.sort_clause.len > 0) {
+        if self.sort_clause.len > 0 {
             q = "${q}.sort { ${self.sort_clause} }";
         }
-        if (self.limit_count > 0) {
+        if self.limit_count > 0 {
             q = "${q}.limit(${self.limit_count})";
         }
         var params = "";
-        if (self.params_fields.len > 0) {
+        if self.params_fields.len > 0 {
             params = "{${self.params_fields}}";
         }
         return OqlQuery { text: q, params };
