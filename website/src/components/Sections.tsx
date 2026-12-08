@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { GITHUB_URL, SECTIONS } from "../lib/seo";
+import { GITHUB_URL, SECTIONS, SPONSOR_URL } from "../lib/seo";
 
 const SENTENCE = "Every reference is a path you can walk. No joins. No second language for lists.";
 
@@ -39,9 +39,14 @@ export function Hud() {
         </span>
         wl
       </a>
-      <a className="key" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
-        <kbd>G</kbd> github
-      </a>
+      <span className="hud-keys">
+        <a className="key" href={SPONSOR_URL} target="_blank" rel="noopener noreferrer">
+          <kbd>♡</kbd> sponsor
+        </a>
+        <a className="key" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
+          <kbd>G</kbd> github
+        </a>
+      </span>
     </header>
   );
 }
@@ -284,8 +289,8 @@ export function Join() {
           Help it grow.
         </h2>
         <p className="sub">
-          Owl is open source under the MIT license, and it is early. If you like where it is going, here are three ways
-          to help, from ten seconds to a weekend.
+          Owl is open source under the MIT license, and it is early. If you like where it is going, here are four ways
+          to help.
         </p>
 
         <div className="join-cards">
@@ -323,6 +328,20 @@ export function Join() {
               How to contribute
             </a>
           </article>
+
+          <article className="join-card sponsor-card" id="sponsor">
+            <div>
+              <span className="num">Every month, or once</span>
+              <h3>Sponsor it</h3>
+              <p>
+                Owl is independent and open source, and no part of it is kept behind a paywall. Sponsorship pays for the
+                time and the machines that building and testing a database takes.
+              </p>
+            </div>
+            <a className="btn solid" href={SPONSOR_URL} target="_blank" rel="noopener noreferrer">
+              ♡ Sponsor Owl on GitHub
+            </a>
+          </article>
         </div>
       </div>
     </section>
@@ -343,6 +362,9 @@ export function Footer({ home = "" }: { home?: string }) {
         <a href="/matrix">Against SQL and MongoDB</a>
         <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
           GitHub
+        </a>
+        <a href={SPONSOR_URL} target="_blank" rel="noopener noreferrer">
+          Sponsor
         </a>
       </nav>
       <span>owl</span>

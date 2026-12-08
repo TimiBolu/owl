@@ -7,7 +7,10 @@ reference with a dot, and you never write a join.
 [Website](https://owldb.tech) ·
 [The language in seven chapters](https://owldb.tech/#language) ·
 [Run it](#run-it) ·
-[Help Owl grow](#help-owl-grow)
+[Help Owl grow](#help-owl-grow) ·
+[Sponsor](https://github.com/sponsors/TimiBolu)
+
+[![Sponsor Owl](https://img.shields.io/badge/Sponsor-Owl-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/TimiBolu)
 
 > Owl is under active development and not yet suitable for production data.
 
@@ -407,7 +410,7 @@ suite targets Log, Ledger, Game, and Commerce workload profiles.
 ## Help Owl grow
 
 Owl is early, and it is open source under the [MIT license](LICENSE). There
-are three ways to help, from ten seconds to a weekend.
+are four ways to help.
 
 **Star it.** A star costs nothing, and it is how other people come across a
 project this new.
@@ -416,6 +419,10 @@ project this new.
 Owl gets wrong, or cannot express, is the most useful report there is.
 [Open an issue](https://github.com/TimiBolu/owl/issues/new) with the schema, the
 query, and what you expected.
+
+**Sponsor it.** Owl is independent, and no part of it is kept behind a paywall.
+[Sponsorship](https://github.com/sponsors/TimiBolu), monthly or once, pays for
+the time and the machines that building and testing a database takes.
 
 **Help build it.** The current priority is storage correctness and a single
 connected query path. Useful contributions include:

@@ -4,6 +4,7 @@ export const SITE_URL = `https://${CANONICAL_HOST}`;
 
 export const SITE_NAME = "Owl";
 export const GITHUB_URL = "https://github.com/TimiBolu/owl";
+export const SPONSOR_URL = "https://github.com/sponsors/TimiBolu";
 
 // What a search result shows: a title under 60 characters and a description under 160.
 export const HOME_TITLE = "Owl: an object-graph database in Rust, queried without joins";
