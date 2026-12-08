@@ -1,5 +1,5 @@
 export { Client, Transaction } from "./client.js";
-export type { Backup, Catalogue, Check, ClientOptions, Health, Params, Querier, QueryOptions, Row } from "./client.js";
+export type { Backup, Catalogue, Check, ClientOptions, Database, Health, Params, Querier, QueryOptions, Row } from "./client.js";
 export {
   OwlError,
   OwlNoRowError,

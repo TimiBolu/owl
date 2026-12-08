@@ -156,6 +156,61 @@ again, as it does after a conflict, and a `commit` of your own returns the
 error. Statements inside a transaction, `begin`, `rollback` and `script`
 are sent once.
 
+## One database of many, and following the writer
+
+A server can hold many databases. `Builder::database` names one, and every
+request then goes to `/v1/db/{name}/...`. Without it the client talks to
+the server's own database.
+
+```rust
+let db = Client::builder("http://127.0.0.1:7878").token(token).database("shop").build();
+```
+
+Three calls are about the server's databases and go to the server,
+whatever database the client was made with. `databases()` lists them, each
+with its `name` and whether it is `open`. `create_database(name)` makes one
+if it is not there, and says whether it was made now.
+`delete_database(name)` removes one and everything in it; the server
+refuses with the code `in_use` while a request or an open transaction is
+using it.
+
+A database kept in an object store has one writer, and a standby takes its
+place when it stops. `Builder::servers` gives the addresses of the other
+servers, the standby and the readers, so the client can ask them who the
+writer is.
+
+```rust
+let db = Client::builder("http://a:7878")
+    .token(token)
+    .servers(["http://b:7878", "http://c:7878"])
+    .build();
+```
+
+`find_writer()` asks the server the client talks to, then each of the
+others. The first that names a writer at another address is believed: the
+client and its clones send every later request there, and `find_writer()`
+gives `true`. `url()` is the address the client talks to now.
+
+The client does this by itself in two cases:
+
+- **The server refuses a request with `lease_lapsed`.** It was the writer
+  and no longer is, and nothing was done. The client finds the writer and
+  sends the same request there once, with the same key. A statement in a
+  transaction, a commit and a rollback do not move: a transaction lives on
+  the server that opened it, so the refusal is returned.
+- **No answer comes**, also after a write was sent again. The client asks
+  only the other servers. A request that writes nothing (`catalogue`,
+  `check`, and a query marked `read_only` or `reads` outside a
+  transaction) is then sent to the new writer. So is a write with a key:
+  the key is kept in the same commit as the write, so the new writer has
+  it if it has the write, and makes the write once either way. A script,
+  a backup, `begin` and a statement in a transaction have no key and may
+  have been run: `Unreachable` is returned, and the next request goes to
+  the new writer.
+
+`Builder::follow_writer(false)` turns this off. `find_writer()` still
+works when called.
+
 ## Named queries
 
 Queries can be kept in a file and asked for by name, so that a program
@@ -316,7 +371,7 @@ Every call gives `Result<_, owl_client::Error>`:
 
 | Variant | When |
 | --- | --- |
-| `Server { status, code, message, problem }` | The server answered with a failure. The fields are the server's, unchanged. `code` is one of `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `unauthorized`, `not_found`, `internal`. `problem` is the failure as data, when it is one of a statement; `error.problem()` reads it. |
+| `Server { status, code, message, problem }` | The server answered with a failure. The fields are the server's, unchanged. `code` is one of `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `lease_lapsed`, `in_use`, `unauthorized`, `not_found`, `internal`. `problem` is the failure as data, when it is one of a statement; `error.problem()` reads it. |
 | `Unreachable { url, reason }` | No answer came, also after a write was sent again; a query marked `read_only` was sent once. `code()` is `owl_unreachable`. |
 | `Encode`, `Decode` | The request could not be written as JSON, or the answer could not be read into the type asked for. |
 | `TransactionOver` | A commit on a transaction that is already over. |
@@ -340,7 +395,9 @@ the `code` inside the server's `problem`, and empty for any other failure:
 
 ## Testing
 
-The tests start a real server on a free port. Build it first:
+The tests in `tests/server.rs` start a real server on a free port. Those
+in `tests/writer.rs` use stand-in servers and need none
+(`cargo test -p owl-client --test writer`). Build the server first:
 
 ```bash
 cargo build -p owl-server

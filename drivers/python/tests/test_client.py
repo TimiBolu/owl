@@ -165,7 +165,7 @@ class Requests(Shop):
     def test_connections_are_kept_and_reused(self):
         for _ in range(20):
             self.db.query("customers.count()")
-        self.assertEqual(len(self.db._pool._idle), 1)
+        self.assertEqual(len(self.db._place.pool._idle), 1)
         # After a close the client opens a new connection when asked.
         self.db.close()
         self.assertEqual(self.count(), 2)
@@ -296,7 +296,7 @@ class Transactions(Shop):
         rows = self.db.query("orders.sort { .id.asc }.select { stock, total }")
         self.assertEqual(len(taken), 10)
         self.assertEqual(rows, [{"stock": 0, "total": 12.5 - moved}, {"stock": 10, "total": 40 + moved}])
-        self.assertLessEqual(len(patient._pool._idle), workers)
+        self.assertLessEqual(len(patient._place.pool._idle), workers)
 
     def test_an_abandoned_transaction_is_rolled_back_by_the_server(self):
         tx = self.db.begin()

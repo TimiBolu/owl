@@ -311,6 +311,61 @@ A server that has not reached the commit refuses with `stale_replica`
 (503), and `owl.IsStale(err)` says so. Nothing was run, and the driver does
 not ask again by itself.
 
+## A named database, and following the writer
+
+A server can hold many databases. `owl.WithDatabase` names the one the
+client talks to, and every request then goes to `/v1/db/{name}/...`.
+Without it the client talks to the server's own database.
+
+```go
+db := owl.New(address, owl.WithToken(token), owl.WithDatabase("shop"))
+
+databases, err := db.Databases(ctx)           // Name and Open, in order of name
+created, err := db.CreateDatabase(ctx, "eu")  // false if it was there already
+err = db.DeleteDatabase(ctx, "eu")            // and everything in it
+```
+
+These three ask the server itself, whatever database the client was made
+with. The server refuses a delete with `in_use` while a request or an open
+transaction is using the database.
+
+A database kept in an object store has one writer, and a standby takes its
+place when it stops. Give the client the other servers and it goes to the
+new writer by itself:
+
+```go
+db := owl.New(writerAddress, owl.WithToken(token),
+    owl.WithServers(standbyAddress, readerAddress))
+
+moved := db.FindWriter(ctx) // ask now; true if the client went elsewhere
+db.Address()                // the server the client talks to now
+```
+
+`FindWriter` asks the server the client talks to, then each of the others,
+who the writer is. The first that names a writer at another address is
+believed, and every later request goes there.
+
+The client does the same without being asked in two cases:
+
+- Its server refuses a request with `lease_lapsed` (503): it was the writer
+  and no longer is. Nothing was done, so the request is sent once more to
+  the new writer, under the same key. A statement in a transaction, a
+  commit and a rollback are not: a transaction lives on the server that
+  opened it, and the refusal is returned.
+- Its server does not answer, after the tries `WithWriteRetries` allows.
+  Only the other servers are asked. A request that is safe to send again
+  is then sent to the new writer. One that writes nothing is: `Catalogue`,
+  `Check`, and a query marked `owl.ReadOnly()` or `owl.Reads()` outside a
+  transaction. So is a write with a key: a statement or insert outside a
+  transaction, and a commit. The key is kept in the same commit as the
+  write, so the new writer has it if it has the write, and makes the write
+  once either way. A script, a backup, a begin and a statement in a
+  transaction have no key and may have been run. They are not sent again:
+  the caller gets the error for which `owl.IsUnreachable` holds, and the
+  next request goes to the new writer.
+
+`owl.WithFollowWriter(false)` turns both off. `FindWriter` still works.
+
 ## Failures
 
 Every failure is an `*owl.Error`:
@@ -318,7 +373,7 @@ Every failure is an `*owl.Error`:
 | Field | Holds |
 | --- | --- |
 | `Status` | The HTTP status. 0 when the server did not answer. |
-| `Code` | `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `unauthorized`, `not_found`, `backups_disabled`, `internal`, or `owl_unreachable`. |
+| `Code` | `conflict`, `rejected`, `parse_error`, `invalid_request`, `read_only`, `over_budget`, `no_such_transaction`, `stale_replica`, `lease_lapsed`, `unauthorized`, `not_found`, `backups_disabled`, `internal`, or `owl_unreachable`. |
 | `Message` | The server's words. |
 | `Problem` | For a refused statement, the server's `problem` as JSON: where the mistake is, which names exist, a suggestion. Otherwise nil. |
 

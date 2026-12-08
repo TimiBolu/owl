@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::client::Sent;
 use crate::{Client, Error, QueryOptions};
 
 /// An open transaction. What it writes is seen by nobody else until it
@@ -71,7 +72,7 @@ impl Transaction {
             return (Err(Error::TransactionOver), false);
         }
         let path = format!("/v1/transactions/{}/commit", self.id);
-        let (answer, resent) = self.client.call_keyed::<Value>(&path, json!({})).await;
+        let (answer, resent) = self.client.call_keyed::<Value>(&path, json!({}), Sent::HELD).await;
         (answer.map(|answer| self.client.note_lsn(answer["lsn"].as_u64())), resent)
     }
 
@@ -82,6 +83,6 @@ impl Transaction {
             return Ok(());
         }
         let path = format!("/v1/transactions/{}/rollback", self.id);
-        self.client.call::<Value>(Method::POST, &path, Some(json!({}))).await.map(|_| ())
+        self.client.held::<Value>(Method::POST, &path, json!({})).await.map(|_| ())
     }
 }

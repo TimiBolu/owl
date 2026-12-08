@@ -13,8 +13,8 @@ pub enum Error {
         status: u16,
         /// What kind of failure it is: `conflict`, `rejected`,
         /// `parse_error`, `invalid_request`, `read_only`, `over_budget`,
-        /// `no_such_transaction`, `stale_replica`, `unauthorized`,
-        /// `not_found` or `internal`.
+        /// `no_such_transaction`, `stale_replica`, `lease_lapsed`,
+        /// `in_use`, `unauthorized`, `not_found` or `internal`.
         code: String,
         /// The server's account of it.
         message: String,
@@ -27,7 +27,11 @@ pub enum Error {
     /// the request ran out of time. A statement or insert outside a
     /// transaction, or a commit, has by then been sent again as often as
     /// [`crate::Builder::write_retries`] allows; it may or may not have
-    /// been applied. A query marked read only was sent once.
+    /// been applied. A query marked read only was sent once. `url` is the
+    /// server that did not answer. When another server named a new writer,
+    /// a request that writes nothing, or a write with a key, was sent
+    /// there instead and this is not returned. A request with no key that
+    /// may write was not, and the next request goes there.
     #[error("the Owl server at {url} did not answer: {reason}")]
     Unreachable { url: String, reason: String },
 

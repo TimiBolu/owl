@@ -5,7 +5,7 @@ Official [Tide](https://github.com/TimiBolu/tide) client for `owl-server`.
 ## Install (via Tide Package Manager)
 
 ```bash
-tide add /Users/timiadesina/Documents/owl/drivers/tide --allow net
+tide add path/to/owl/drivers/tide --allow net
 ```
 
 ## Quickstart
@@ -36,3 +36,14 @@ fn main(): void {
     }
 }
 ```
+
+## One database of many, and following the writer
+
+A server started with `--databases-dir` holds more databases than one. `owl_use_database` points the client at one of them, and every request after it goes to `/v1/db/{name}/...`.
+
+```ts
+var db = owl_new("http://127.0.0.1:7878", "");
+owl_use_database(&mut db, "acme");
+```
+
+A database kept in an object store has one writer, and a standby takes its place when it stops. `owl_find_writer` asks the server the client talks to who the writer is now, and moves the client there. It returns whether the client moved. Call it when a request fails with the code `lease_lapsed`, and send the request again. A write sent with `owl_query`, `owl_insert` or `owl_tx_commit` carries a key that the server keeps with the write, so the new writer makes it once however many times it arrives.

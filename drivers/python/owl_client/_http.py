@@ -40,9 +40,13 @@ class Pool:
                 return
         connection.close()
 
-    def close(self) -> None:
+    def close(self, for_good: bool = False) -> None:
+        """Close the idle connections. `for_good` also closes each one
+        still in use when it is given back."""
         with self._lock:
             idle, self._idle = self._idle, []
+            if for_good:
+                self._max_idle = 0
         for connection in idle:
             connection.close()
 

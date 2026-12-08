@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from ._http import Pool
 from .errors import OwlError, OwlUnreachable
@@ -33,6 +33,19 @@ T = TypeVar("T")
 _FIRST_PAUSE, _LONGEST_PAUSE = 0.05, 2.0
 
 
+class _Place:
+    """One server: its address, the path its address ends with, and the
+    connections kept open to it."""
+
+    def __init__(self, url: str, timeout: float, max_idle: int) -> None:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"not an http or https address: {url!r}")
+        self.url = url.rstrip("/")
+        self.prefix = parts.path.rstrip("/")
+        self.pool = Pool(parts.scheme, parts.hostname, parts.port, timeout, max_idle)
+
+
 class Client:
     """Talks to one owl-server.
 
@@ -50,6 +63,9 @@ class Client:
         write_retries: int = 2,
         timeout: float = 30.0,
         max_idle_connections: int = 16,
+        database: str | None = None,
+        servers: Sequence[str] = (),
+        follow_writer: bool = True,
     ) -> None:
         """`url` is the server's address, such as "http://127.0.0.1:7878".
         `token` is sent as the bearer token on every request.
@@ -59,22 +75,37 @@ class Client:
         that off. `timeout` is how many
         seconds to wait on the server, for a connection or for an answer.
         `max_idle_connections` is how many open connections are kept
-        between requests; more are opened when more threads ask at once."""
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"not an http or https address: {url!r}")
+        between requests; more are opened when more threads ask at once.
+
+        `database` names one database of a server that holds many: every
+        request then goes to `/v1/db/{database}/...`. Without it the
+        client talks to the server's own database.
+
+        `servers` are the addresses of the other servers of a database
+        kept in an object store: its standby and its readers. When the
+        server at `url` stops being the writer, the client asks them who
+        the writer is now and goes there: see `find_writer`.
+        `follow_writer` turns that off when False."""
         if transaction_attempts < 1:
             raise ValueError("transaction_attempts must be at least 1")
         if write_retries < 0:
             raise ValueError("write_retries must be 0 or more")
-        self.url = url.rstrip("/")
+        self._timeout, self._max_idle = timeout, max_idle_connections
+        self._place = _Place(url, timeout, max_idle_connections)
+        self._place_lock = threading.Lock()
+        self._servers = [server.rstrip("/") for server in servers]
+        for server in self._servers:
+            if urlsplit(server).scheme not in ("http", "https") or not urlsplit(server).hostname:
+                raise ValueError(f"not an http or https address: {server!r}")
+        self._follow_writer = follow_writer
+        self._database = "" if database is None else "/v1/db/" + quote(database, safe="")
+        if database is not None and not database:
+            raise ValueError("database must be a name, or left out")
         self.transaction_attempts = transaction_attempts
         self.write_retries = write_retries
-        self._prefix = parts.path.rstrip("/")
         self._headers = {"Accept": "application/json"}
         if token:
             self._headers["Authorization"] = "Bearer " + token
-        self._pool = Pool(parts.scheme, parts.hostname, parts.port, timeout, max_idle_connections)
         self._last_lsn = 0
         self._lsn_lock = threading.Lock()
 
@@ -87,7 +118,14 @@ class Client:
     def close(self) -> None:
         """Close the idle connections. The client can still be used after:
         it opens new ones."""
-        self._pool.close()
+        self._place.pool.close()
+
+    @property
+    def url(self) -> str:
+        """The address of the server the client talks to now. It is the one
+        the client was made with until the client follows the writer to
+        another."""
+        return self._place.url
 
     @property
     def last_lsn(self) -> int:
@@ -159,17 +197,53 @@ class Client:
         when the rows cannot be told. `one` is whether it gives one row at
         most. A statement that would be refused is an answer here, not an
         exception."""
-        return self._call("POST", "/v1/check", {"query": text})
+        return self._call("POST", "/v1/check", {"query": text}, again=True)
 
     def catalogue(self) -> dict[str, Any]:
         """What is in the database: collections, fields, relationships,
         indexes and functions."""
-        return self._call("GET", "/v1/catalogue")
+        return self._call("GET", "/v1/catalogue", again=True)
 
     def backup(self) -> dict[str, Any]:
         """Take a backup into the server's backup directory. Returns its
         `{name, bytes, files, committed_lsn}`."""
         return self._call("POST", "/v1/backups", {})
+
+    def databases(self) -> list[dict[str, Any]]:
+        """The databases of a server that holds many, as `{name, open}`,
+        in order of name. It asks the server, whatever `database` the
+        client was made with."""
+        return self._call("GET", "/v1/db", server=True)["databases"]
+
+    def create_database(self, name: str) -> bool:
+        """Make the database `name` on a server that holds many, if it is
+        not there. Returns whether it was made now. A client made with
+        `database=name` then talks to it."""
+        return self._call("PUT", "/v1/db/" + quote(name, safe=""), server=True)["created"]
+
+    def delete_database(self, name: str) -> None:
+        """Remove the database `name` and everything in it. The server
+        refuses, with the code "in_use", while a request or an open
+        transaction is using it."""
+        self._call("DELETE", "/v1/db/" + quote(name, safe=""), server=True)
+
+    def find_writer(self) -> bool:
+        """Ask who the writer is now, and go there. Returns whether the
+        client moved to another server.
+
+        A database kept in an object store has one writer, and a standby
+        takes its place when it stops. The server the client talks to is
+        asked first, then each of `servers`, and the first that names a
+        writer with an address is believed. The client calls this by
+        itself when its server refuses a request because it is no longer
+        the writer, or cannot be reached; the request is then sent to the
+        new writer if it can be sent again safely. A read can, and so can
+        a write with a key: the key is kept in the same commit as the
+        write, so the new writer has it if it has the write, and makes
+        the write once either way. A script or a statement in a
+        transaction has no key: its failure goes to the caller, and the
+        next request goes to the new writer."""
+        return self._find_writer(self._place, ask_it=True)
 
     # -------------------------------------------------------- transactions
 
@@ -242,15 +316,20 @@ class Client:
         # running again. Without read_only, and not known to read, the
         # statement may be a write.
         keyed = transaction is None and not read_only and not reads
-        return self._call("POST", "/v1/query", body, keyed=keyed)["rows"]
+        alone = transaction is None
+        return self._call("POST", "/v1/query", body, keyed=keyed, again=alone and not keyed, moves=alone)["rows"]
 
     def _insert(self, transaction: int | None, collection: str, documents: Sequence[Document]) -> list[str]:
         body: dict[str, Any] = {"collection": collection, "documents": list(documents)}
         if transaction is not None:
             body["transaction"] = transaction
-        return self._call("POST", "/v1/insert", body, keyed=transaction is None)["ids"]
+        alone = transaction is None
+        return self._call("POST", "/v1/insert", body, keyed=alone, moves=alone)["ids"]
 
-    def _call(self, method: str, path: str, body: Any = None, *, keyed: bool = False) -> Any:
+    def _call(
+        self, method: str, path: str, body: Any = None, *,
+        keyed: bool = False, again: bool = False, moves: bool = True, server: bool = False,
+    ) -> Any:
         """One request. Returns the JSON the server answered with, or
         raises its failure.
 
@@ -258,6 +337,13 @@ class Client:
         safe to send again: the server carries out a write once for a key
         and gives the same answer each time. The server refuses a key on a
         statement inside a transaction and on a script.
+
+        `again` says the request writes nothing, so it may be sent to
+        another server when this one cannot be reached. A `keyed` one
+        may too: the new writer knows the key if it has the write. `moves` says it
+        may be sent to another server when this one refuses it for not
+        being the writer: nothing was done, so any request may, except
+        one in a transaction, which lives on the server that opened it.
 
         The commit number in an answer, when there is one, is remembered
         for `last_lsn`."""
@@ -271,9 +357,30 @@ class Client:
             # NaN and infinity are not JSON, and the server would refuse them.
             payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        status, content, resent = self._exchange(method, self._prefix + path, payload, headers, retries)
-        if status >= 300:
-            failure = _failure(status, content)
+        # `server` is a request about the server's databases, not of one.
+        if self._database and not server:
+            path = self._database + path[len("/v1"):]
+        place = self._place
+        try:
+            status, content, resent = self._exchange(place, method, path, payload, headers, retries)
+        except OwlUnreachable:
+            # Another server may know of a new writer. A request that is
+            # safe to send again goes there now: one that writes nothing,
+            # or a write with a key. Any other goes to the caller.
+            if not (self._follow_writer and self._find_writer(place, ask_it=False) and (again or keyed)):
+                raise
+            status, content, _ = self._exchange(self._place, method, path, payload, headers, retries)
+            # Sent more than once: a commit the new writer does not know
+            # of was not made, as after any commit sent again.
+            resent = True
+        failure = _failure(status, content) if status >= 300 else None
+        if failure is not None and failure.code == "lease_lapsed" and moves and self._follow_writer:
+            # Refused before anything was done, by a server that was the
+            # writer and no longer is.
+            if self._find_writer(place, ask_it=True):
+                status, content, resent = self._exchange(self._place, method, path, payload, headers, retries)
+                failure = _failure(status, content) if status >= 300 else None
+        if failure is not None:
             failure.resent = resent
             raise failure
         try:
@@ -289,8 +396,42 @@ class Client:
                     self._last_lsn = lsn
         return answer
 
+    def _find_writer(self, place: _Place, ask_it: bool) -> bool:
+        """Move from `place` to the writer, if a server names another.
+        Whether the client is now somewhere else than `place`."""
+        with self._place_lock:
+            if self._place is not place:
+                return True  # Another thread has moved the client already.
+            asked = ([place.url] if ask_it else []) + [server for server in self._servers if server != place.url]
+            for server in asked:
+                address = self._writer_named_by(server)
+                if address and address != place.url:
+                    self._place = _Place(address, self._timeout, self._max_idle)
+                    place.pool.close(for_good=True)
+                    return True
+            return False
+
+    def _writer_named_by(self, server: str) -> str | None:
+        """The address `server` gives for the writer, or None if it cannot
+        be asked or names none."""
+        try:
+            asked = _Place(server, self._timeout, 0)
+            headers = dict(self._headers)
+            status, content, _ = self._exchange(asked, "GET", self._database + "/writer" if self._database else "/v1/writer", None, headers)
+            address = json.loads(content).get("address") if status == 200 else None
+        except (OwlError, ValueError, AttributeError):
+            return None
+        if not isinstance(address, str) or not address:
+            return None
+        try:
+            _Place(address, self._timeout, 0)
+        except ValueError:
+            return None
+        return address.rstrip("/")
+
     def _exchange(
-        self, method: str, path: str, payload: bytes | None, headers: dict[str, str], retries: int = 0,
+        self, place: _Place, method: str, path: str, payload: bytes | None, headers: dict[str, str],
+        retries: int = 0,
     ) -> tuple[int, bytes, bool]:
         """Send a request and return the status and body of the answer, and
         whether the request had to be sent more than once.
@@ -301,9 +442,9 @@ class Client:
         retried = False
         failures = 0
         while True:
-            connection, reused = self._pool.take()
+            connection, reused = place.pool.take()
             try:
-                connection.request(method, path, body=payload, headers=headers)
+                connection.request(method, place.prefix + path, body=payload, headers=headers)
                 response = connection.getresponse()
                 content = response.read()
             except (OSError, http.client.HTTPException) as error:
@@ -321,14 +462,14 @@ class Client:
                     time.sleep(min(_FIRST_PAUSE * 4 ** failures, _LONGEST_PAUSE))
                     failures += 1
                     continue
-                raise OwlUnreachable(self.url, error) from error
+                raise OwlUnreachable(place.url, error) from error
             except BaseException:
                 connection.close()
                 raise
             if response.will_close:
                 connection.close()
             else:
-                self._pool.give(connection)
+                place.pool.give(connection)
             return response.status, content, retried or failures > 0
 
 
@@ -373,7 +514,7 @@ class Transaction:
         if self._done:
             raise RuntimeError("the transaction is already over")
         self._done = True
-        self._client._call("POST", f"/v1/transactions/{self.id}/commit", {}, keyed=True)
+        self._client._call("POST", f"/v1/transactions/{self.id}/commit", {}, keyed=True, moves=False)
 
     def rollback(self) -> None:
         """Abandon the transaction. Calling it after `commit` or a second
@@ -381,7 +522,7 @@ class Transaction:
         if self._done:
             return
         self._done = True
-        self._client._call("POST", f"/v1/transactions/{self.id}/rollback", {})
+        self._client._call("POST", f"/v1/transactions/{self.id}/rollback", {}, moves=False)
 
 
 def _failure(status: int, content: bytes) -> OwlError:

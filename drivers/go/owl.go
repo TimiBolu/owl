@@ -32,6 +32,12 @@
 // of the database's last commit. The client keeps the highest it has seen,
 // LastLSN, and MinLSN asks another server, a replica, to answer only once
 // it has reached that commit.
+//
+// A database kept in an object store has one writer, and a standby takes
+// its place when it stops. Given the other servers with WithServers, the
+// client asks who the writer is now when its own server refuses a request
+// for no longer being the writer, or cannot be reached, and goes there:
+// see FindWriter.
 package owl
 
 import (
@@ -44,7 +50,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -68,8 +76,9 @@ type Error struct {
 	Status int
 	// Code says what kind of failure it is: "conflict", "rejected",
 	// "parse_error", "invalid_request", "read_only", "over_budget",
-	// "no_such_transaction", "stale_replica", "unauthorized", "not_found"
-	// or "internal" from the server, or Unreachable.
+	// "no_such_transaction", "stale_replica", "lease_lapsed",
+	// "unauthorized", "not_found" or "internal" from the server, or
+	// Unreachable.
 	Code string
 	// Message is the server's account of it.
 	Message string
@@ -115,9 +124,23 @@ func IsUnreachable(err error) bool {
 	return errors.As(err, &failure) && failure.Code == Unreachable
 }
 
+// place is one server: its address, without a slash at its end.
+type place struct {
+	url string
+}
+
 // Client talks to one owl-server.
 type Client struct {
-	base     string
+	// place is the server the client talks to now. moving is held while
+	// the client asks who the writer is and goes there.
+	place  atomic.Pointer[place]
+	moving sync.Mutex
+	// database is "/v1/db/{name}" for a client of a named database, and
+	// empty otherwise.
+	database string
+	// servers are the other servers that can say who the writer is.
+	servers  []string
+	follow   bool
 	token    string
 	http     *http.Client
 	attempts int
@@ -168,24 +191,63 @@ func WithWriteRetries(retries int) Option {
 	return func(c *Client) { c.retries = max(retries, 0) }
 }
 
+// WithDatabase names one database of a server that holds many: every
+// request then goes to /v1/db/{name}/... Without it, or with an empty
+// name, the client talks to the server's own database.
+func WithDatabase(name string) Option {
+	return func(c *Client) {
+		c.database = ""
+		if name != "" {
+			c.database = "/v1/db/" + url.PathEscape(name)
+		}
+	}
+}
+
+// WithServers gives the addresses of the other servers of a database kept
+// in an object store: its standby and its readers. When the server the
+// client was made for stops being the writer, the client asks them who the
+// writer is now and goes there: see FindWriter.
+func WithServers(addresses ...string) Option {
+	return func(c *Client) {
+		c.servers = make([]string, len(addresses))
+		for index, address := range addresses {
+			c.servers[index] = strings.TrimRight(address, "/")
+		}
+	}
+}
+
+// WithFollowWriter says whether the client goes to the new writer by
+// itself when its server refuses a request for no longer being the
+// writer, or cannot be reached. The default is true. FindWriter works
+// either way.
+func WithFollowWriter(follow bool) Option {
+	return func(c *Client) { c.follow = follow }
+}
+
 // New returns a client for the server at address, such as
 // "http://127.0.0.1:7878".
 func New(address string, options ...Option) *Client {
 	client := &Client{
-		base:     strings.TrimRight(address, "/"),
+		follow:   true,
 		http:     http.DefaultClient,
 		attempts: 16,
 		retries:  2,
 	}
+	client.place.Store(&place{url: strings.TrimRight(address, "/")})
 	for _, option := range options {
 		option(client)
 	}
 	return client
 }
 
+// Address is the address of the server the client talks to now. It is the
+// one the client was made with until the client follows the writer to
+// another.
+func (c *Client) Address() string { return c.place.Load().url }
+
 // Ping reports whether the server is reachable and answering.
 func (c *Client) Ping(ctx context.Context) error {
-	return c.call(ctx, http.MethodGet, "/v1/health", nil, nil)
+	return c.call(ctx, http.MethodGet, "/v1/health", nil, nil, how{})
 }
 
 // Health is what the server says of itself.
@@ -198,7 +260,7 @@ type Health struct {
 // needs no token.
 func (c *Client) Health(ctx context.Context) (Health, error) {
 	var health Health
-	err := c.call(ctx, http.MethodGet, "/v1/health", nil, &health)
+	err := c.call(ctx, http.MethodGet, "/v1/health", nil, &health, how{})
 	return health, err
 }
 
@@ -278,7 +340,7 @@ func (c *Client) Insert(ctx context.Context, collection string, documents any) (
 // Script runs an OQL script: schema declarations, functions and
 // statements, in order. It is how a schema is created or changed.
 func (c *Client) Script(ctx context.Context, source string) error {
-	return c.call(ctx, http.MethodPost, "/v1/script", map[string]any{"source": source}, nil)
+	return c.call(ctx, http.MethodPost, "/v1/script", map[string]any{"source": source}, nil, how{})
 }
 
 // Checked is the server's answer to Check.
@@ -310,7 +372,7 @@ type Checked struct {
 // Problem says why.
 func (c *Client) Check(ctx context.Context, query string) (*Checked, error) {
 	var raw json.RawMessage
-	if err := c.call(ctx, http.MethodPost, "/v1/check", map[string]any{"query": query}, &raw); err != nil {
+	if err := c.call(ctx, http.MethodPost, "/v1/check", map[string]any{"query": query}, &raw, how{again: true}); err != nil {
 		return nil, err
 	}
 	checked := &Checked{}
@@ -326,7 +388,7 @@ func (c *Client) Check(ctx context.Context, query string) (*Checked, error) {
 // schema. It is the JSON as the server sent it.
 func (c *Client) Catalogue(ctx context.Context) (json.RawMessage, error) {
 	var raw json.RawMessage
-	err := c.call(ctx, http.MethodGet, "/v1/catalogue", nil, &raw)
+	err := c.call(ctx, http.MethodGet, "/v1/catalogue", nil, &raw, how{again: true})
 	return raw, err
 }
 
@@ -345,10 +407,113 @@ type BackupInfo struct {
 // refuses with the code "backups_disabled".
 func (c *Client) Backup(ctx context.Context) (*BackupInfo, error) {
 	info := &BackupInfo{}
-	if err := c.call(ctx, http.MethodPost, "/v1/backups", struct{}{}, info); err != nil {
+	if err := c.call(ctx, http.MethodPost, "/v1/backups", struct{}{}, info, how{}); err != nil {
 		return nil, err
 	}
 	return info, nil
+}
+
+// Database is one database of a server that holds many.
+type Database struct {
+	Name string `json:"name"`
+	// Open is whether the server has it open now.
+	Open bool `json:"open"`
+}
+
+// Databases lists the databases of a server that holds many, in order of
+// name. It asks the server, whatever database the client was made with.
+func (c *Client) Databases(ctx context.Context) ([]Database, error) {
+	var answer struct {
+		Databases []Database `json:"databases"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/v1/db", nil, &answer, how{server: true}); err != nil {
+		return nil, err
+	}
+	return answer.Databases, nil
+}
+
+// CreateDatabase makes the database name on a server that holds many, if
+// it is not there, and reports whether it was made now. A client made
+// with WithDatabase(name) then talks to it.
+func (c *Client) CreateDatabase(ctx context.Context, name string) (bool, error) {
+	var answer struct {
+		Created bool `json:"created"`
+	}
+	err := c.call(ctx, http.MethodPut, "/v1/db/"+url.PathEscape(name), nil, &answer, how{server: true})
+	return answer.Created, err
+}
+
+// DeleteDatabase removes the database name and everything in it. The
+// server refuses, with the code "in_use", while a request or an open
+// transaction is using it.
+func (c *Client) DeleteDatabase(ctx context.Context, name string) error {
+	return c.call(ctx, http.MethodDelete, "/v1/db/"+url.PathEscape(name), nil, nil, how{server: true})
+}
+
+// FindWriter asks who the writer is now, and goes there. It reports
+// whether the client moved to another server.
+//
+// A database kept in an object store has one writer, and a standby takes
+// its place when it stops. The server the client talks to is asked first,
+// then each of WithServers, and the first that names a writer with an
+// address is believed. The client calls this by itself when its server
+// refuses a request because it is no longer the writer, or cannot be
+// reached; the request is then sent to the new writer if it can be sent
+// again safely. A read can, and so can a write with a key: the key is
+// kept in the same commit as the write, so the new writer has it if it has
+// the write, and makes the write once either way. A script or a statement
+// in a transaction has no key: its failure goes to the caller, and the
+// next request goes to the new writer.
+func (c *Client) FindWriter(ctx context.Context) bool {
+	return c.findWriter(ctx, c.place.Load(), true)
+}
+
+// findWriter moves the client from at to the writer, if a server names
+// another. It reports whether the client is now somewhere else than at.
+// askIt is whether at itself is asked, ahead of the other servers.
+func (c *Client) findWriter(ctx context.Context, at *place, askIt bool) bool {
+	c.moving.Lock()
+	defer c.moving.Unlock()
+	if c.place.Load() != at {
+		// Another goroutine has moved the client already.
+		return true
+	}
+	var asked []string
+	if askIt {
+		asked = append(asked, at.url)
+	}
+	for _, server := range c.servers {
+		if server != at.url {
+			asked = append(asked, server)
+		}
+	}
+	for _, server := range asked {
+		if address := c.writerNamedBy(ctx, server); address != "" && address != at.url {
+			c.place.Store(&place{url: address})
+			return true
+		}
+	}
+	return false
+}
+
+// writerNamedBy gives the address server gives for the writer, or "" if
+// it cannot be asked or names none.
+func (c *Client) writerNamedBy(ctx context.Context, server string) string {
+	path := "/v1/writer"
+	if c.database != "" {
+		path = c.database + "/writer"
+	}
+	var answer struct {
+		Address string `json:"address"`
+	}
+	if _, err := c.once(ctx, &place{url: server}, http.MethodGet, path, nil, &answer, ""); err != nil {
+		return ""
+	}
+	named, err := url.Parse(answer.Address)
+	if err != nil || (named.Scheme != "http" && named.Scheme != "https") || named.Hostname() == "" {
+		return ""
+	}
+	return strings.TrimRight(answer.Address, "/")
 }
 
 // Tx is an open transaction. What it writes is seen by nobody else until
@@ -368,7 +533,7 @@ func (c *Client) Begin(ctx context.Context) (*Tx, error) {
 	var opened struct {
 		Transaction uint64 `json:"transaction"`
 	}
-	if err := c.call(ctx, http.MethodPost, "/v1/transactions", struct{}{}, &opened); err != nil {
+	if err := c.call(ctx, http.MethodPost, "/v1/transactions", struct{}{}, &opened, how{}); err != nil {
 		return nil, err
 	}
 	return &Tx{client: c, id: opened.Transaction}, nil
@@ -417,7 +582,7 @@ func (t *Tx) Commit(ctx context.Context) error {
 	var answer struct {
 		LSN uint64 `json:"lsn"`
 	}
-	t.resent, err = t.client.send(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, &answer, key)
+	t.resent, err = t.client.send(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/commit", t.id), struct{}{}, &answer, how{key: key, stays: true})
 	t.client.saw(answer.LSN)
 	return err
 }
@@ -436,7 +601,7 @@ func (t *Tx) Rollback(ctx context.Context) error {
 		return nil
 	}
 	t.done = true
-	return t.client.call(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/rollback", t.id), struct{}{}, nil)
+	return t.client.call(ctx, http.MethodPost, fmt.Sprintf("/v1/transactions/%d/rollback", t.id), struct{}{}, nil, how{stays: true})
 }
 
 // Transaction runs work in a transaction and commits it.
@@ -542,8 +707,9 @@ func (c *Client) runQuery(ctx context.Context, transaction uint64, query string,
 	var err error
 	if (reads || fields["read_only"] == true) && transaction == 0 {
 		// A read: the server keeps no answer to give again, so it is
-		// sent once and without a key.
-		err = c.call(ctx, http.MethodPost, "/v1/query", fields, &answer)
+		// sent once and without a key. It writes nothing, so it may be
+		// asked of another server.
+		err = c.call(ctx, http.MethodPost, "/v1/query", fields, &answer, how{again: true})
 	} else {
 		err = c.write(ctx, "/v1/query", transaction, fields, &answer)
 	}
@@ -571,13 +737,14 @@ func (c *Client) insert(ctx context.Context, transaction uint64, collection stri
 // read-only does not come here.
 func (c *Client) write(ctx context.Context, path string, transaction uint64, fields map[string]any, answer any) error {
 	if transaction != 0 {
-		return c.call(ctx, http.MethodPost, path, c.request(transaction, fields), answer)
+		// A transaction lives on the server that opened it.
+		return c.call(ctx, http.MethodPost, path, c.request(transaction, fields), answer, how{stays: true})
 	}
 	key, err := newKey()
 	if err != nil {
 		return err
 	}
-	_, err = c.send(ctx, http.MethodPost, path, fields, answer, key)
+	_, err = c.send(ctx, http.MethodPost, path, fields, answer, how{key: key})
 	return err
 }
 
@@ -615,16 +782,32 @@ func plain(value any) any {
 	}
 }
 
-// call sends a request once.
-func (c *Client) call(ctx context.Context, method, path string, body, answer any) error {
-	_, err := c.send(ctx, method, path, body, answer, "")
+// how says how a request is sent. With a key, it is sent again when it
+// gets no answer, to this server and then to the new writer if another
+// server names one. again says it writes nothing, so it may be sent to
+// another server when this one cannot be reached. stays says it may not be
+// sent to another server when this one refuses it for not being the
+// writer: nothing was done, so any request may, except one in a
+// transaction, which lives on the server that opened it. server says it
+// is a request about the server's databases, not of one.
+type how struct {
+	key    string
+	again  bool
+	stays  bool
+	server bool
+}
+
+// call sends a request without a key.
+func (c *Client) call(ctx context.Context, method, path string, body, answer any, way how) error {
+	_, err := c.send(ctx, method, path, body, answer, way)
 	return err
 }
 
-// send sends a request. With a key, a request that got no answer is sent
-// again with the same key, up to the client's number of retries, and
-// resent says whether that happened.
-func (c *Client) send(ctx context.Context, method, path string, body, answer any, key string) (resent bool, err error) {
+// send sends a request to the server the client talks to, and to the new
+// writer when that server is no longer the writer and the request may go
+// there. resent says whether the request got no answer and was sent again
+// with the same key.
+func (c *Client) send(ctx context.Context, method, path string, body, answer any, way how) (resent bool, err error) {
 	var encoded []byte
 	if body != nil {
 		encoded, err = json.Marshal(body)
@@ -632,10 +815,41 @@ func (c *Client) send(ctx context.Context, method, path string, body, answer any
 			return false, fmt.Errorf("owl: encode request: %w", err)
 		}
 	}
+	if c.database != "" && !way.server {
+		path = c.database + strings.TrimPrefix(path, "/v1")
+	}
+	at := c.place.Load()
+	resent, err = c.exchange(ctx, at, method, path, encoded, answer, way.key)
+	if IsUnreachable(err) && c.follow {
+		// Another server may know of a new writer. A request that is
+		// safe to send again goes there now: one that writes nothing, or
+		// a write with a key. Any other goes to the caller.
+		if c.findWriter(ctx, at, false) && (way.again || way.key != "") {
+			_, err = c.exchange(ctx, c.place.Load(), method, path, encoded, answer, way.key)
+			// Sent more than once: a commit the new writer does not know
+			// of was not made, as after any commit sent again.
+			resent = true
+		}
+	}
+	var failure *Error
+	if errors.As(err, &failure) && failure.Code == "lease_lapsed" && !way.stays && c.follow {
+		// Refused before anything was done, by a server that was the
+		// writer and no longer is.
+		if c.findWriter(ctx, at, true) {
+			resent, err = c.exchange(ctx, c.place.Load(), method, path, encoded, answer, way.key)
+		}
+	}
+	return resent, err
+}
+
+// exchange sends a request to one server. With a key, a request that got
+// no answer is sent again with the same key, up to the client's number of
+// retries, and resent says whether that happened.
+func (c *Client) exchange(ctx context.Context, at *place, method, path string, encoded []byte, answer any, key string) (resent bool, err error) {
 	pause := 50 * time.Millisecond
 	for try := 0; ; try++ {
 		var answered bool
-		answered, err = c.once(ctx, method, path, encoded, answer, key)
+		answered, err = c.once(ctx, at, method, path, encoded, answer, key)
 		if answered || key == "" || try >= c.retries || ctx.Err() != nil {
 			return try > 0, err
 		}
@@ -650,12 +864,12 @@ func (c *Client) send(ctx context.Context, method, path string, body, answer any
 
 // once sends a request one time. answered is whether the server's answer
 // arrived whole, whatever it said.
-func (c *Client) once(ctx context.Context, method, path string, encoded []byte, answer any, key string) (answered bool, err error) {
+func (c *Client) once(ctx context.Context, at *place, method, path string, encoded []byte, answer any, key string) (answered bool, err error) {
 	var payload io.Reader
 	if encoded != nil {
 		payload = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.base+path, payload)
+	request, err := http.NewRequestWithContext(ctx, method, at.url+path, payload)
 	if err != nil {
 		return true, fmt.Errorf("owl: %w", err)
 	}
@@ -670,12 +884,12 @@ func (c *Client) once(ctx context.Context, method, path string, encoded []byte, 
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return false, c.unanswered(ctx, err)
+		return false, c.unanswered(ctx, at, err)
 	}
 	defer response.Body.Close()
 	content, err := io.ReadAll(response.Body)
 	if err != nil {
-		return false, c.unanswered(ctx, err)
+		return false, c.unanswered(ctx, at, err)
 	}
 	return true, c.read(response, content, answer)
 }
@@ -721,13 +935,13 @@ func (c *Client) read(response *http.Response, content []byte, answer any) error
 // unanswered is the error for a request that got no answer. A caller that
 // gave up, through its context, is told so and not that the server is
 // down.
-func (c *Client) unanswered(ctx context.Context, cause error) error {
+func (c *Client) unanswered(ctx context.Context, at *place, cause error) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("owl: %w", cause)
 	}
 	return &Error{
 		Code:    Unreachable,
-		Message: fmt.Sprintf("the Owl server at %s did not answer: %v", c.base, cause),
+		Message: fmt.Sprintf("the Owl server at %s did not answer: %v", at.url, cause),
 		cause:   cause,
 	}
 }

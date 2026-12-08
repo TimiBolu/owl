@@ -10,6 +10,9 @@ import "std/result";
 
 pub struct OwlClient {
     base_url: string;
+    // Where this client's requests begin: "/v1" for the server's own
+    // database, "/v1/db/{name}" for one of its others.
+    api: string;
     token: string;
     last_lsn: i64;
     write_retries: i32;
@@ -25,6 +28,7 @@ pub struct OwlError {
 pub fn owl_new(base_url: string, token: string): OwlClient {
     return OwlClient {
         base_url: base_url,
+        api: "/v1",
         token: token,
         last_lsn: 0,
         write_retries: 2,
@@ -73,7 +77,7 @@ fn owl_send_once(
     body: string,
     idem_key: string
 ): Result<string, OwlError> {
-    let url = "${client.base_url}${path}";
+    let url = "${client.base_url}${client.api}${path}";
     let hdrs = build_headers(client.token, idem_key);
     let status = http_client_request(method, url, body, hdrs, client.timeout_ms);
     let resp = http_client_last_body();
@@ -124,11 +128,49 @@ fn record_lsn(client: &mut OwlClient, resp: string): i64 {
 }
 
 // ============================================================================
+// One database of many, and following the writer
+// ============================================================================
+
+// Talk to the database `name` of a server that holds many. Every request
+// after this goes to /v1/db/{name}/... An empty name is the server's own.
+pub fn owl_use_database(client: &mut OwlClient, name: string): void {
+    if name.len > 0 {
+        client.api = "/v1/db/${name}";
+    } else {
+        client.api = "/v1";
+    }
+}
+
+// Ask the server who the writer is now, and go there. A database kept in
+// an object store has one writer, and a standby takes its place when it
+// stops. Returns whether the client moved. Call it when a request fails
+// with the code "lease_lapsed", or after "owl_unreachable" with the
+// client pointed at another server of the database, and send the request
+// again: a write sent with owl_query, owl_insert or owl_tx_commit has a
+// key kept with the write, so the new writer makes it once.
+pub fn owl_find_writer(client: &mut OwlClient): bool {
+    let res = owl_send_once(&client, "GET", "/writer", "", "");
+    match res {
+        case Ok(resp) {
+            let address = json_get_str(resp, "address", "");
+            if address.len > 0 && address != client.base_url {
+                client.base_url = address;
+                return true;
+            }
+            return false;
+        }
+        case Err(_) {
+            return false;
+        }
+    }
+}
+
+// ============================================================================
 // Health, Schema & Introspection
 // ============================================================================
 
 pub fn owl_health(client: &OwlClient): bool {
-    let res = owl_send_once(&client, "GET", "/v1/health", "", "");
+    let res = owl_send_once(&client, "GET", "/health", "", "");
     match res {
         case Ok(_) {
             return true;
@@ -141,16 +183,16 @@ pub fn owl_health(client: &OwlClient): bool {
 
 pub fn owl_script(client: &OwlClient, source: string): Result<string, OwlError> {
     let body = json { source: source };
-    return owl_send_once(&client, "POST", "/v1/script", body, "");
+    return owl_send_once(&client, "POST", "/script", body, "");
 }
 
 pub fn owl_check(client: &OwlClient, query: string): Result<string, OwlError> {
     let body = json { query: query };
-    return owl_send_once(&client, "POST", "/v1/check", body, "");
+    return owl_send_once(&client, "POST", "/check", body, "");
 }
 
 pub fn owl_catalogue(client: &OwlClient): Result<string, OwlError> {
-    return owl_send_once(&client, "GET", "/v1/catalogue", "", "");
+    return owl_send_once(&client, "GET", "/catalogue", "", "");
 }
 
 // ============================================================================
@@ -177,7 +219,7 @@ fn build_query_payload(oql: string, params_json: string, tx_id: i64, read_only: 
 pub fn owl_query(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, 0, false);
     let key = crypto_rand_hex(16);
-    let res = owl_send_with_retry(&client, "POST", "/v1/query", body, key);
+    let res = owl_send_with_retry(&client, "POST", "/query", body, key);
     match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
@@ -193,7 +235,7 @@ pub fn owl_query(client: &mut OwlClient, oql: string, params_json: string): Resu
 // Execute a read-only OQL query (no Idempotency-Key, no write retries).
 pub fn owl_query_readonly(client: &mut OwlClient, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, 0, true);
-    let res = owl_send_once(&client, "POST", "/v1/query", body, "");
+    let res = owl_send_once(&client, "POST", "/query", body, "");
     match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
@@ -211,7 +253,7 @@ pub fn owl_insert(client: &mut OwlClient, collection: string, docs_json: string)
     let col_str = json_quote_str(collection);
     let body = "{\"collection\":${col_str},\"documents\":${docs_json}}";
     let key = crypto_rand_hex(16);
-    let res = owl_send_with_retry(&client, "POST", "/v1/insert", body, key);
+    let res = owl_send_with_retry(&client, "POST", "/insert", body, key);
     match res {
         case Ok(resp) {
             record_lsn(&mut client, resp);
@@ -229,7 +271,7 @@ pub fn owl_insert(client: &mut OwlClient, collection: string, docs_json: string)
 // ============================================================================
 
 pub fn owl_tx_begin(client: &OwlClient): Result<i64, OwlError> {
-    let res = owl_send_once(&client, "POST", "/v1/transactions", "{}", "");
+    let res = owl_send_once(&client, "POST", "/transactions", "{}", "");
     match res {
         case Ok(resp) {
             let tx_id = json_get_i64(resp, "transaction", 0);
@@ -243,7 +285,7 @@ pub fn owl_tx_begin(client: &OwlClient): Result<i64, OwlError> {
 
 pub fn owl_tx_query(client: &OwlClient, tx_id: i64, oql: string, params_json: string): Result<string, OwlError> {
     let body = build_query_payload(oql, params_json, tx_id, false);
-    let res = owl_send_once(&client, "POST", "/v1/query", body, "");
+    let res = owl_send_once(&client, "POST", "/query", body, "");
     match res {
         case Ok(resp) {
             return Result<string, OwlError>.Ok(json_get_raw(resp, "rows"));
@@ -257,7 +299,7 @@ pub fn owl_tx_query(client: &OwlClient, tx_id: i64, oql: string, params_json: st
 pub fn owl_tx_insert(client: &OwlClient, tx_id: i64, collection: string, docs_json: string): Result<string, OwlError> {
     let col_str = json_quote_str(collection);
     let body = "{\"collection\":${col_str},\"documents\":${docs_json},\"transaction\":${tx_id}}";
-    let res = owl_send_once(&client, "POST", "/v1/insert", body, "");
+    let res = owl_send_once(&client, "POST", "/insert", body, "");
     match res {
         case Ok(resp) {
             return Result<string, OwlError>.Ok(json_get_raw(resp, "ids"));
@@ -270,7 +312,7 @@ pub fn owl_tx_insert(client: &OwlClient, tx_id: i64, collection: string, docs_js
 
 pub fn owl_tx_commit(client: &mut OwlClient, tx_id: i64): Result<i64, OwlError> {
     let key = crypto_rand_hex(16);
-    let res = owl_send_with_retry(&client, "POST", "/v1/transactions/${tx_id}/commit", "{}", key);
+    let res = owl_send_with_retry(&client, "POST", "/transactions/${tx_id}/commit", "{}", key);
     match res {
         case Ok(resp) {
             let lsn = record_lsn(&mut client, resp);
@@ -283,7 +325,7 @@ pub fn owl_tx_commit(client: &mut OwlClient, tx_id: i64): Result<i64, OwlError> 
 }
 
 pub fn owl_tx_rollback(client: &OwlClient, tx_id: i64): Result<string, OwlError> {
-    return owl_send_once(&client, "POST", "/v1/transactions/${tx_id}/rollback", "{}", "");
+    return owl_send_once(&client, "POST", "/transactions/${tx_id}/rollback", "{}", "");
 }
 
 // ============================================================================

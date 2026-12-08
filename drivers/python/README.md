@@ -85,6 +85,36 @@ made with another number, and then the conflict is raised.
 `begin()`, and the `commit()` and `rollback()` of what it returns, are there
 for when you need to hold the transaction yourself.
 
+## One database of many
+
+A server started with `--databases-dir` holds more databases than one. A client made with `database` talks to that one: every request goes to `/v1/db/{name}/...`.
+
+```python
+db = Client("http://127.0.0.1:7878", token)
+db.create_database("acme")          # True if it was made now
+db.databases()                      # [{"name": "acme", "open": True}]
+
+acme = Client("http://127.0.0.1:7878", token, database="acme")
+acme.insert("orders", [{"id": "o1"}])
+
+db.delete_database("acme")          # refused, "in_use", while something is using it
+```
+
+`databases`, `create_database` and `delete_database` ask the server, whatever `database` the client was made with.
+
+## Following the writer
+
+A database kept in an object store has one writer, and a standby takes its place when it stops. Give the client the addresses of the other servers, and it finds the new writer by itself.
+
+```python
+db = Client("http://10.0.0.1:7878", token, servers=["http://10.0.0.2:7878"])
+```
+
+- **The server says it is no longer the writer** (`lease_lapsed`). Nothing was done. The client asks it and then the other servers who the writer is, moves there, and sends the request again. A statement in a transaction does not move: a transaction lives on the server that opened it.
+- **The server does not answer.** The client asks the other servers. If one names a new writer the client moves there. A request that writes nothing is sent again, and so is a write with a key: the server keeps the key in the same commit as the write, so the new writer has the key if it has the write, and makes the write once either way. A script has no key, so its failure is raised and the next request goes to the new writer.
+
+`db.url` is where the client talks now. `db.find_writer()` asks and moves when called, and `follow_writer=False` stops the client doing so by itself.
+
 ## Failures
 
 A failure reported by the server is an `OwlError`, with the server's answer

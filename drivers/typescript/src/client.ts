@@ -29,6 +29,21 @@ export interface ClientOptions {
   timeoutMs?: number;
   /** Used in place of the built-in `fetch`, for a proxy, a connection pool or a test. */
   fetch?: typeof globalThis.fetch;
+  /**
+   * One database of a server that holds many: every request then goes to
+   * `/v1/db/{database}/...`. Without it the client talks to the server's
+   * own database.
+   */
+  database?: string;
+  /**
+   * The addresses of the other servers of a database kept in an object
+   * store: its standby and its readers. When the server at `url` stops
+   * being the writer, the client asks them who the writer is now and goes
+   * there. See `Client.findWriter`.
+   */
+  servers?: readonly string[];
+  /** False stops the client going to a new writer by itself. The default is true. */
+  followWriter?: boolean;
 }
 
 export interface QueryOptions {
@@ -100,6 +115,27 @@ export interface Backup {
   bytes: number;
 }
 
+/** One database of a server that holds many, and whether the server has it open. */
+export interface Database {
+  name: string;
+  open: boolean;
+}
+
+/** How one request may be sent. See `Transport.call`. */
+interface Sending {
+  keyed?: boolean;
+  again?: boolean;
+  moves?: boolean;
+  server?: boolean;
+}
+
+/** What the server said, and how many times the request was sent again before it did. */
+interface Answered {
+  response: Response;
+  text: string;
+  resent: number;
+}
+
 /**
  * The failures the server answered with when a request was sent again
  * after a try that got no answer.
@@ -114,13 +150,29 @@ function commitNotMade(error: unknown): boolean {
   return error instanceof OwlError && error.code === "no_such_transaction" && answeredOnRetry.has(error);
 }
 
+/** The address without the slashes it ends with, or undefined if it is not an http or https address. */
+function addressOf(url: string): string | undefined {
+  try {
+    const { protocol, hostname } = new URL(url);
+    if ((protocol !== "http:" && protocol !== "https:") || !hostname) return undefined;
+  } catch {
+    return undefined;
+  }
+  return url.replace(/\/+$/, "");
+}
+
 /** One HTTP request to the server, and its answer or its failure. */
 class Transport {
-  readonly base: string;
+  /** The server the requests go to now. */
+  base: string;
   readonly #token: string | undefined;
   readonly #timeoutMs: number | undefined;
   readonly #fetch: typeof globalThis.fetch;
   readonly #retries: number;
+  /** `/v1/db/{name}` for a named database, and empty for the server's own. */
+  readonly #database: string;
+  readonly #servers: string[];
+  readonly #follow: boolean;
   /** The highest `lsn` in any answer so far. */
   lastLsn = 0;
 
@@ -131,45 +183,77 @@ class Transport {
     this.#fetch = options.fetch ?? globalThis.fetch;
     const retries = options.writeRetries ?? 2;
     this.#retries = Number.isInteger(retries) && retries >= 0 ? retries : 2;
+    if (options.database === "") throw new TypeError("database must be a name, or left out");
+    this.#database = options.database === undefined ? "" : `/v1/db/${encodeURIComponent(options.database)}`;
+    this.#servers = (options.servers ?? []).map((server) => {
+      const address = addressOf(server);
+      if (address === undefined) throw new TypeError(`not an http or https address: ${JSON.stringify(server)}`);
+      return address;
+    });
+    this.#follow = options.followWriter ?? true;
   }
 
   /**
-   * With `safeToRepeat`, the request carries a new idempotency key, and is
-   * sent again with the same key when the server gives no answer: the
-   * server runs a write once however many times it arrives. Only a query
-   * not marked read-only or an insert, outside a transaction, and a commit,
+   * With `keyed`, the request carries a new idempotency key, and is sent
+   * again with the same key when the server gives no answer: the server
+   * runs a write once however many times it arrives. Only a query not
+   * marked read-only or an insert, outside a transaction, and a commit,
    * may carry a key. An answer from the server, whatever its status, is
-   * never sent again.
+   * never sent again to the same server.
+   *
+   * `again` says the request writes nothing, so it may be sent to another
+   * server when this one cannot be reached. A request with a key may too:
+   * the key is kept in the same commit as the write, so the new writer has
+   * it if it has the write, and makes the write once either way. `moves`, unless false, says it
+   * may be sent to another server when this one refuses it for not being
+   * the writer: nothing was done, so any request may, except one in a
+   * transaction, which lives on the server that opened it. `server` says
+   * the request is about the server's databases, not of one.
    */
-  async call<Answer>(method: "GET" | "POST", path: string, body?: unknown, safeToRepeat = false): Promise<Answer> {
+  async call<Answer>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    { keyed = false, again = false, moves = true, server = false }: Sending = {},
+  ): Promise<Answer> {
     const headers: Record<string, string> = {};
     if (this.#token) headers["Authorization"] = `Bearer ${this.#token}`;
-    if (safeToRepeat) headers["Idempotency-Key"] = randomUUID();
+    if (keyed) headers["Idempotency-Key"] = randomUUID();
     const request: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       request.body = JSON.stringify(body);
     }
-    const retries = safeToRepeat ? this.#retries : 0;
+    const retries = keyed ? this.#retries : 0;
+    if (this.#database && !server) path = this.#database + path.slice("/v1".length);
 
-    let response: Response;
-    let text: string;
-    let sent = 0;
-    for (; ; sent++) {
-      if (this.#timeoutMs !== undefined) request.signal = AbortSignal.timeout(this.#timeoutMs);
-      try {
-        response = await this.#fetch(this.base + path, request);
-        text = await response.text();
-        break;
-      } catch (cause) {
-        if (sent >= retries) throw new OwlUnreachableError(this.base, cause);
-        // 50 ms, then 200 ms, and no longer than two seconds.
-        await sleep(Math.min(50 * 4 ** sent, 2000));
+    const place = this.base;
+    let answered: Answered;
+    try {
+      answered = await this.#exchange(place, path, request, retries);
+    } catch (unreachable) {
+      // Another server may know of a new writer. A request that is safe
+      // to send again goes there now: one that writes nothing, or a write
+      // with a key. Any other goes to the caller.
+      if (!(unreachable instanceof OwlUnreachableError && this.#follow)) throw unreachable;
+      if (!((await this.moveFrom(place, false)) && (again || keyed))) throw unreachable;
+      answered = await this.#exchange(this.base, path, request, retries);
+      // Sent more than once: a commit the new writer does not know of
+      // was not made, as after any commit sent again.
+      answered.resent += 1;
+    }
+    let failure = answered.response.ok ? undefined : failureOf(answered.response, answered.text);
+    if (failure?.code === "lease_lapsed" && moves && this.#follow) {
+      // Refused before anything was done, by a server that was the writer
+      // and no longer is. The key goes with the request.
+      if (await this.moveFrom(place, true)) {
+        answered = await this.#exchange(this.base, path, request, retries);
+        failure = answered.response.ok ? undefined : failureOf(answered.response, answered.text);
       }
     }
-    if (!response.ok) {
-      const failure = failureOf(response, text);
-      if (sent > 0) answeredOnRetry.add(failure);
+    const { response, text, resent } = answered;
+    if (failure) {
+      if (resent > 0) answeredOnRetry.add(failure);
       throw failure;
     }
     let answer: Answer;
@@ -183,6 +267,59 @@ class Transport {
     return answer;
   }
 
+  /**
+   * Send a request to the server at `base` and give its answer. When the
+   * server gives none it is sent again, up to `retries` more times.
+   */
+  async #exchange(base: string, path: string, request: RequestInit, retries: number): Promise<Answered> {
+    for (let sent = 0; ; sent++) {
+      if (this.#timeoutMs !== undefined) request.signal = AbortSignal.timeout(this.#timeoutMs);
+      try {
+        const response = await this.#fetch(base + path, request);
+        return { response, text: await response.text(), resent: sent };
+      } catch (cause) {
+        if (sent >= retries) throw new OwlUnreachableError(base, cause);
+        // 50 ms, then 200 ms, and no longer than two seconds.
+        await sleep(Math.min(50 * 4 ** sent, 2000));
+      }
+    }
+  }
+
+  /**
+   * Move from `place` to the writer, if a server names another. `askIt`
+   * asks `place` itself first; without it only the other servers are
+   * asked. Gives whether the client is now somewhere else than `place`.
+   */
+  async moveFrom(place: string, askIt: boolean): Promise<boolean> {
+    const asked = [...(askIt ? [place] : []), ...this.#servers.filter((server) => server !== place)];
+    for (const server of asked) {
+      // Another request has moved the client already.
+      if (this.base !== place) return true;
+      const address = await this.#writerNamedBy(server);
+      if (this.base !== place) return true;
+      if (address !== undefined && address !== place) {
+        this.base = address;
+        return true;
+      }
+    }
+    return this.base !== place;
+  }
+
+  /** The address `server` gives for the writer, or undefined if it cannot be asked or names none. */
+  async #writerNamedBy(server: string): Promise<string | undefined> {
+    const headers: Record<string, string> = {};
+    if (this.#token) headers["Authorization"] = `Bearer ${this.#token}`;
+    try {
+      const path = this.#database ? `${this.#database}/writer` : "/v1/writer";
+      const { response, text } = await this.#exchange(server, path, { method: "GET", headers }, 0);
+      if (response.status !== 200) return undefined;
+      const address: unknown = (JSON.parse(text) as { address?: unknown } | null)?.address;
+      return typeof address === "string" && address !== "" ? addressOf(address) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   query<R>(transaction: number | undefined, text: string, params?: Params, options?: QueryOptions): Promise<R[]> {
     const body: Record<string, unknown> = { query: text };
     if (params !== undefined) body["params"] = params;
@@ -192,14 +329,17 @@ class Transport {
     if (options?.maxRows !== undefined) body["max_rows"] = options.maxRows;
     if (options?.minLsn !== undefined) body["min_lsn"] = options.minLsn;
     // The server does not keep a read, so one sent again would only run again.
-    const safeToRepeat = transaction === undefined && options?.readOnly !== true && options?.reads !== true;
-    return this.call<{ rows: R[] }>("POST", "/v1/query", body, safeToRepeat).then((answer) => answer.rows);
+    const alone = transaction === undefined;
+    const keyed = alone && options?.readOnly !== true && options?.reads !== true;
+    const sending = { keyed, again: alone && !keyed, moves: alone };
+    return this.call<{ rows: R[] }>("POST", "/v1/query", body, sending).then((answer) => answer.rows);
   }
 
   insert(transaction: number | undefined, collection: string, documents: readonly object[]): Promise<string[]> {
     const body: Record<string, unknown> = { collection, documents };
     if (transaction !== undefined) body["transaction"] = transaction;
-    return this.call<{ ids: string[] }>("POST", "/v1/insert", body, transaction === undefined).then((answer) => answer.ids);
+    const alone = transaction === undefined;
+    return this.call<{ ids: string[] }>("POST", "/v1/insert", body, { keyed: alone, moves: alone }).then((answer) => answer.ids);
   }
 }
 
@@ -259,14 +399,14 @@ export class Transaction {
   async commit(): Promise<void> {
     if (this.#over) throw new Error("the transaction is already over");
     this.#over = true;
-    await this.#transport.call("POST", `/v1/transactions/${this.id}/commit`, {}, true);
+    await this.#transport.call("POST", `/v1/transactions/${this.id}/commit`, {}, { keyed: true, moves: false });
   }
 
   /** Abandon the transaction. After `commit`, or a second time, it does nothing. */
   async rollback(): Promise<void> {
     if (this.#over) return;
     this.#over = true;
-    await this.#transport.call("POST", `/v1/transactions/${this.id}/rollback`, {});
+    await this.#transport.call("POST", `/v1/transactions/${this.id}/rollback`, {}, { moves: false });
   }
 }
 
@@ -288,7 +428,10 @@ export class Client {
     this.#attempts = Number.isInteger(attempts) && attempts > 0 ? attempts : 3;
   }
 
-  /** The address this client was made for. */
+  /**
+   * The address of the server the client talks to now. It is the one the
+   * client was made with until the client follows the writer to another.
+   */
   get url(): string {
     return this.#transport.base;
   }
@@ -389,16 +532,65 @@ export class Client {
 
   /** Say whether a statement would be accepted, without running it. */
   check(text: string): Promise<Check> {
-    return this.#transport.call<Check>("POST", "/v1/check", { query: text });
+    return this.#transport.call<Check>("POST", "/v1/check", { query: text }, { again: true });
   }
 
   /** What is in the database: collections, fields, relationships, indexes and functions. */
   catalogue(): Promise<Catalogue> {
-    return this.#transport.call<Catalogue>("GET", "/v1/catalogue");
+    return this.#transport.call<Catalogue>("GET", "/v1/catalogue", undefined, { again: true });
   }
 
   /** Take a backup into the server's backup directory, while it keeps serving. */
   backup(): Promise<Backup> {
     return this.#transport.call<Backup>("POST", "/v1/backups", {});
+  }
+
+  /**
+   * The databases of a server that holds many, in order of name. It asks
+   * the server, whatever `database` the client was made with.
+   */
+  async databases(): Promise<Database[]> {
+    const answer = await this.#transport.call<{ databases: Database[] }>("GET", "/v1/db", undefined, { server: true });
+    return answer.databases;
+  }
+
+  /**
+   * Make the database `name` on a server that holds many, if it is not
+   * there. Gives whether it was made now. A client made with
+   * `database: name` then talks to it.
+   */
+  async createDatabase(name: string): Promise<boolean> {
+    const path = `/v1/db/${encodeURIComponent(name)}`;
+    const answer = await this.#transport.call<{ created: boolean }>("PUT", path, undefined, { server: true });
+    return answer.created;
+  }
+
+  /**
+   * Remove the database `name` and everything in it. The server refuses,
+   * with the code `in_use`, while a request or an open transaction is
+   * using it.
+   */
+  async deleteDatabase(name: string): Promise<void> {
+    await this.#transport.call("DELETE", `/v1/db/${encodeURIComponent(name)}`, undefined, { server: true });
+  }
+
+  /**
+   * Ask who the writer is now, and go there. Gives whether the client
+   * moved to another server.
+   *
+   * A database kept in an object store has one writer, and a standby takes
+   * its place when it stops. The server the client talks to is asked
+   * first, then each of `servers`, and the first that names a writer with
+   * an address is believed. The client calls this by itself when its
+   * server refuses a request because it is no longer the writer, or cannot
+   * be reached; the request is then sent to the new writer if it can be
+   * sent again safely. A read can, and so can a write with a key: the key
+   * is kept in the same commit as the write, so the new writer has it if
+   * it has the write, and makes the write once either way. A script or a
+   * statement in a transaction has no key: its failure goes to the caller,
+   * and the next request goes to the new writer.
+   */
+  findWriter(): Promise<boolean> {
+    return this.#transport.moveFrom(this.#transport.base, true);
   }
 }

@@ -48,7 +48,7 @@ mod queries;
 mod transaction;
 mod typed;
 
-pub use client::{Builder, Client, QueryOptions, ScriptReport};
+pub use client::{Builder, Client, Database, QueryOptions, ScriptReport};
 pub use error::Error;
 pub use queries::{load_queries, Queries};
 pub use transaction::Transaction;

@@ -145,6 +145,71 @@ If a commit gets no answer and, sent again, is answered with
 `transaction` then runs the function again, as it does for a conflict, and
 `tx.commit()` throws the server's error for you to do the same.
 
+## One database of many
+
+A server may hold many databases. Name one when the client is made, and
+every request goes to it, at `/v1/db/{name}/...`:
+
+```ts
+const shop = new Client("http://127.0.0.1:7878", { token, database: "shop" });
+```
+
+Without `database` the client talks to the server's own database.
+
+Three calls are about the server's databases, so they go to the server
+whatever `database` the client was made with:
+
+```ts
+await db.databases();            // [{ name: "shop", open: true }], in order of name
+await db.createDatabase("shop"); // true if it was made now, false if it was there
+await db.deleteDatabase("shop"); // removes it and everything in it
+```
+
+The server refuses `deleteDatabase`, with the code `in_use`, while a
+request or an open transaction is using the database.
+
+## Following the writer
+
+A database kept in an object store has one writer, and a standby takes its
+place when it stops. Give the client the addresses of the other servers,
+the standby and the readers, and it finds the new writer by itself:
+
+```ts
+const db = new Client("http://owl-a:7878", {
+  token,
+  servers: ["http://owl-b:7878", "http://owl-c:7878"],
+});
+```
+
+`findWriter()` asks the server the client talks to, then each of
+`servers`, who the writer is. The first that names a writer at another
+address is believed, and every later request goes there. It gives whether
+the client moved, and `db.url` is the address the client talks to now.
+
+The client calls it by itself in two cases:
+
+- **The server refuses a request with `lease_lapsed`.** It was the writer
+  and no longer is, and it did nothing. The same request, with the same
+  idempotency key, is sent once to the new writer. A statement inside a
+  transaction, a commit and a rollback are not: a transaction lives on the
+  server that opened it, so the refusal is thrown.
+- **The server gives no answer**, after the write was sent again as often
+  as `writeRetries` allows. Only the other `servers` are asked. A request
+  that is safe to send again is then sent to the new writer. One that
+  writes nothing is: `catalogue`, `check`, and a query marked `readOnly`
+  or `reads` outside a transaction. So is a write with an idempotency
+  key, a `query` or `insert` outside a transaction, sent with the same
+  key: the server keeps the key in the same commit as the write, so the
+  new writer has the key if it has the write, and makes the write once
+  either way. A request that may write and has no key is not sent again:
+  `script`, `backup`, `begin` and anything inside a transaction. Its
+  `OwlUnreachableError` is thrown, whether it was applied is not known,
+  and the next request goes to the new writer.
+
+When no server names another writer the client stays where it is and the
+failure is thrown. `followWriter: false` turns the two cases off;
+`findWriter()` still moves the client when you call it.
+
 ## Failures
 
 A failure reported by the server is thrown as an `OwlError`, unchanged: the
