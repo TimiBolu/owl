@@ -94,6 +94,8 @@ async fn each_database_has_its_own_rows_and_the_first_is_where_it_was() {
 
     // Every request the first database takes, the others take: a
     // catalogue, a check, a script, a transaction.
+    let (status, body) = service.send("GET", "/v1/db/acme/health", None, None).await;
+    assert_eq!((status, body["status"].as_str()), (StatusCode::OK, Some("ok")), "{body}");
     let (status, body) = service.send("GET", "/v1/db/acme/catalogue", None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["text"].as_str().is_some_and(|text| text.contains("notes")), "{body}");
@@ -274,4 +276,144 @@ async fn a_database_does_only_so_many_requests_at_a_time_and_writers_of_two_do_n
     }
     assert_eq!(service.count("/v1/db/acme").await, 2040);
     assert_eq!(service.count("/v1/db/globex").await, 40);
+}
+
+#[tokio::test]
+async fn a_database_is_removed_with_its_files_unless_it_is_in_use() {
+    let service = Service::start(Options::default(), |_| {});
+    let (status, body) = service.send("DELETE", "/v1/db/acme", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "no_such_database", "{body}");
+
+    service.make("acme").await;
+    service.make("acme-2").await;
+    service.insert("/v1/db/acme", 0..30).await;
+    service.insert("/v1/db/acme-2", 0..4).await;
+
+    // A transaction left open is someone's to come back to.
+    let (_, body) = service.post("/v1/db/acme/transactions", json!({})).await;
+    let transaction = body["transaction"].as_u64().unwrap();
+    let (status, body) = service.send("DELETE", "/v1/db/acme", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "in_use", "{body}");
+    assert_eq!(service.count("/v1/db/acme").await, 30);
+    let (status, _) = service.post(&format!("/v1/db/acme/transactions/{transaction}/rollback"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = service.send("DELETE", "/v1/db/acme", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "name": "acme", "deleted": true }));
+    let (status, body) = service.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let left: Vec<String> = std::fs::read_dir(service._directory.path().join("more"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("acme.owl"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // The one whose name begins the same is as it was, and the name is
+    // free for a new database with nothing in it.
+    assert_eq!(service.count("/v1/db/acme-2").await, 4);
+    service.make("acme").await;
+    assert_eq!(service.count("/v1/db/acme").await, 0);
+}
+
+#[tokio::test]
+async fn together_they_hold_only_so_much_and_the_quietest_is_closed_for_it() {
+    let most = 48 << 10;
+    let service = Service::start(Options::default(), |more| more.shared_decoded_bytes = Some(most));
+    let names = ["acme", "globex", "initech"];
+    for name in names {
+        service.make(name).await;
+        service.insert(&format!("/v1/db/{name}"), 0..2000).await;
+    }
+    // Reading the rows is what holds them decoded. No one database
+    // holds more than all may, and the three hold more between them.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for name in names {
+        let (status, body) = service.post(&format!("/v1/db/{name}/query"), json!({ "query": "notes" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"].as_array().map(Vec::len), Some(2000));
+    }
+
+    // A request that looks finds it so, and the one left quiet longest
+    // is closed. It is opened again with what it had.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(service.count("/v1/db/initech").await, 2000);
+    assert!(service.databases.decoded_bytes() <= most, "{}", service.databases.decoded_bytes());
+    assert!(service.databases.opened_and_closed().1 >= 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(service.count("/v1/db/acme").await, 2000);
+}
+
+/// A server whose other databases are in the object store at `bucket`.
+fn in_objects(bucket: &std::path::Path, role: owl_server::Role) -> impl FnOnce(&mut DatabasesOptions) {
+    let bucket = bucket.to_path_buf();
+    move |more| {
+        more.objects = Some(owl_server::databases::InObjects {
+            options: owl_server::ObjectOptions {
+                objects: owl_server::Objects::Directory(bucket),
+                role,
+                cache_bytes: 8 << 20,
+            },
+            replicate_wal: true,
+            taken: Some("main.owl".to_string()),
+        });
+    }
+}
+
+#[tokio::test]
+async fn in_an_object_store_another_machine_takes_them_over_with_every_row() {
+    use owl_server::Role;
+    let bucket = TempDir::new().unwrap();
+    let first = Service::start(Options::default(), in_objects(bucket.path(), Role::Writer));
+    first.make("acme").await;
+    first.insert("/v1/db/acme", 0..20).await;
+    // Closed and opened again on the machine that wrote it: claimed again.
+    first.databases.close_all().await;
+    first.insert("/v1/db/acme", 20..25).await;
+
+    // The server's own database has that name in the object store.
+    let (status, body) = first.send("PUT", "/v1/db/main", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "name_taken", "{body}");
+
+    // A reader serves none of them, and says who does.
+    let reader = Service::start(Options::default(), in_objects(bucket.path(), Role::Reader));
+    let (status, body) = reader.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_the_writer", "{body}");
+
+    // A second writer that was not told to take over is refused.
+    let second = Service::start(Options::default(), in_objects(bucket.path(), Role::Writer));
+    let (status, body) = second.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+    // One that takes over finds the database though it has no file of
+    // it, and has what was acknowledged, checkpointed or only shipped.
+    let next = Service::start(Options::default(), in_objects(bucket.path(), Role::TakeOver));
+    let (status, body) = next.send("GET", "/v1/db", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["databases"], json!([{ "name": "acme", "open": false }]));
+    assert_eq!(next.count("/v1/db/acme").await, 25);
+    next.insert("/v1/db/acme", 25..30).await;
+
+    // The machine it was taken from can no longer commit to it.
+    let documents = json!({ "collection": "notes", "documents": [{ "id": "late", "n": 1 }] });
+    let (status, body) = first.post("/v1/db/acme/insert", documents).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(next.count("/v1/db/acme").await, 30);
+
+    // Removed, it is gone from the object store too.
+    let (status, body) = next.send("DELETE", "/v1/db/acme", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let left: Vec<String> = std::fs::read_dir(bucket.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("acme.owl"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let (_, body) = next.send("GET", "/v1/db", None, None).await;
+    assert_eq!(body["databases"], json!([]));
 }

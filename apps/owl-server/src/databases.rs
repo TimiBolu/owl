@@ -9,6 +9,13 @@
 //!
 //! `/v1/db/{name}/query` is to the database `name` what `/v1/query` is to
 //! the one the server was started with, and so for every other request.
+//!
+//! When the server's own database is kept in an object store, so are
+//! these: each is claimed, published and has its log shipped as that one
+//! is, under its own name, and the directory holds only what this
+//! machine needs to write it. They have no lease of their own. The
+//! server's lease is the one that says which machine writes, and a
+//! server that loses it stops.
 
 use super::*;
 use std::path::PathBuf;
@@ -35,6 +42,27 @@ pub struct DatabasesOptions {
     /// A token for one database, by its name. It opens that database and
     /// no other. The server's own token opens them all.
     pub tokens: HashMap<String, String>,
+    /// The most memory all of them together may hold in decoded rows, in
+    /// bytes. No one database is given more, and when the open ones hold
+    /// more between them the quietest are closed until they do not.
+    pub shared_decoded_bytes: Option<usize>,
+    /// The object store they are kept in, if they are.
+    pub objects: Option<InObjects>,
+}
+
+/// The object store a server's other databases are kept in.
+#[derive(Clone, Debug)]
+pub struct InObjects {
+    /// The store, and what this server is to the databases in it. A
+    /// writer claims each database it opens. One that takes over does
+    /// that for a database another machine wrote last. A reader serves
+    /// none of them.
+    pub options: ObjectOptions,
+    /// Whether a commit is shipped before it is acknowledged.
+    pub replicate_wal: bool,
+    /// The file name of the server's own database, which no other
+    /// database may share: objects are named by it.
+    pub taken: Option<String>,
 }
 
 impl DatabasesOptions {
@@ -48,6 +76,8 @@ impl DatabasesOptions {
             most_requests: None,
             decoded_bytes: None,
             tokens: HashMap::new(),
+            shared_decoded_bytes: None,
+            objects: None,
         }
     }
 }
@@ -79,6 +109,10 @@ struct Inner {
     /// How many have been opened and how many closed, since the start.
     opened: AtomicUsize,
     closed: AtomicUsize,
+    /// What this server is to databases in an object store, now.
+    role: Mutex<Role>,
+    /// When the memory the open databases hold was last added up.
+    weighed: Mutex<Instant>,
 }
 
 /// The other databases of a server.
@@ -109,12 +143,15 @@ impl Databases {
     /// The databases of `options.directory`, each served as `serving`
     /// says the server's own is.
     pub fn new(options: DatabasesOptions, serving: &Options) -> Self {
+        let role = options.objects.as_ref().map_or(Role::Writer, |objects| objects.options.role);
         Self(Arc::new(Inner {
             options,
             serving: serving.clone(),
             places: Mutex::new(HashMap::new()),
             opened: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
+            role: Mutex::new(role),
+            weighed: Mutex::new(Instant::now()),
         }))
     }
 
@@ -122,7 +159,7 @@ impl Databases {
     pub fn routes(&self) -> Router {
         Router::new()
             .route("/v1/db", get(list))
-            .route("/v1/db/:name", axum::routing::put(create))
+            .route("/v1/db/:name", axum::routing::put(create).delete(remove))
             .route("/v1/db/:name/*rest", axum::routing::any(pass))
             .with_state(self.clone())
     }
@@ -130,6 +167,19 @@ impl Databases {
     /// How many databases are open now.
     pub fn open_now(&self) -> usize {
         self.places().iter().filter(|(_, place)| place.open.try_lock().map_or(true, |open| open.is_some())).count()
+    }
+
+    /// How many bytes the open databases hold in decoded rows, between
+    /// them. One being opened or closed at this moment is not counted.
+    pub fn decoded_bytes(&self) -> usize {
+        let mut held_now = 0usize;
+        for (_, place) in self.places() {
+            let Ok(held) = place.open.try_lock() else { continue };
+            if let Some(database) = held.as_ref() {
+                held_now = held_now.saturating_add(database.server.store.get().decoded_bytes());
+            }
+        }
+        held_now
     }
 
     /// How many times a database has been opened, and closed, since the
@@ -147,6 +197,133 @@ impl Databases {
         self.0.options.directory.join(format!("{name}.owl"))
     }
 
+    /// This server has taken its own database over, and from now on
+    /// takes over each of these as it is asked for.
+    pub fn take_over(&self) {
+        *self.0.role.lock().expect("role") = Role::TakeOver;
+    }
+
+    fn role(&self) -> Role {
+        *self.0.role.lock().expect("role")
+    }
+
+    /// The object store the databases are in, if they are in one.
+    fn objects(&self) -> Result<Option<Arc<dyn owl_db::storage_engine::ObjectStore>>, Failure> {
+        match &self.0.options.objects {
+            None => Ok(None),
+            Some(kept) => object_store(&kept.options.objects).map(Some).map_err(|error| {
+                Failure::new(StatusCode::BAD_GATEWAY, "object_store", format!("reach the object store: {error}"))
+            }),
+        }
+    }
+
+    /// Whether there is a database `name`: its file here, or its pointer
+    /// in the object store, where another machine may have made it.
+    async fn exists(&self, name: &str) -> Result<bool, Failure> {
+        if self.file(name).exists() {
+            return Ok(true);
+        }
+        let Some(objects) = self.objects()? else { return Ok(false) };
+        let key = format!("{name}.owl");
+        tokio::task::spawn_blocking(move || {
+            owl_db::storage_engine::Published::pointer_of(objects.as_ref(), &key).map(|pointer| pointer.is_some())
+        })
+        .await
+        .map_err(|error| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?
+        .map_err(|error| Failure::new(StatusCode::BAD_GATEWAY, "object_store", format!("read the pointer: {error}")))
+    }
+
+    /// Refuse what a server cannot do for databases in an object store:
+    /// serve them when it is not their writer, or keep one under the
+    /// name of its own database.
+    fn may_open(&self, name: &str) -> Result<(), Failure> {
+        let Some(kept) = &self.0.options.objects else { return Ok(()) };
+        if self.role() == Role::Reader {
+            return Err(Failure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_the_writer",
+                "this server is not the writer, and only the writer serves the other databases; \
+                 GET /v1/writer says where it is",
+            ));
+        }
+        if kept.taken.as_deref() == Some(&format!("{name}.owl")) {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "name_taken",
+                format!("'{name}' is the name the server's own database has in the object store"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Open the database `name` in its file, or in the object store.
+    fn open_store(options: &DatabasesOptions, role: Role, name: &str) -> Result<Arc<RustStore>, String> {
+        let file = options.directory.join(format!("{name}.owl"));
+        std::fs::create_dir_all(&options.directory).map_err(|error| error.to_string())?;
+        let Some(kept) = &options.objects else {
+            return Ok(Arc::new(RustStore::new(&file, options.max_size_bytes).map_err(|error| error.to_string())?));
+        };
+        // A database this directory wrote last is claimed again. One
+        // another machine wrote last is refused that, and is taken over
+        // if this server is one that takes over.
+        let claim = ObjectOptions { role: Role::Writer, ..kept.options.clone() };
+        match open_writer(&file, options.max_size_bytes, &claim, kept.replicate_wal) {
+            Ok((store, _)) => Ok(store),
+            Err(_) if role == Role::TakeOver => {
+                let take = ObjectOptions { role: Role::TakeOver, ..kept.options.clone() };
+                Ok(open_writer(&file, options.max_size_bytes, &take, kept.replicate_wal)?.0)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The most one database may hold in decoded rows.
+    fn share(&self) -> Option<usize> {
+        match (self.0.options.decoded_bytes, self.0.options.shared_decoded_bytes) {
+            (Some(own), Some(shared)) => Some(own.min(shared)),
+            (own, shared) => own.or(shared),
+        }
+    }
+
+    /// Add up what the open databases hold in decoded rows, and while it
+    /// is more than they may hold together, close the quietest that is
+    /// at rest. `but` is the one a request is about to use. Looked at
+    /// ten times a second at most.
+    async fn weigh(&self, but: &str) {
+        let Some(most) = self.0.options.shared_decoded_bytes else { return };
+        {
+            let mut weighed = self.0.weighed.lock().expect("weighed");
+            if weighed.elapsed() < Duration::from_millis(100) {
+                return;
+            }
+            *weighed = Instant::now();
+        }
+        loop {
+            let mut held_now = 0usize;
+            let mut quietest: Option<(Instant, Arc<Place>)> = None;
+            for (name, place) in self.places() {
+                let Ok(held) = place.open.try_lock() else { continue };
+                let Some(database) = held.as_ref() else { continue };
+                held_now = held_now.saturating_add(database.server.store.get().decoded_bytes());
+                let touched = *database.touched.lock().expect("touched");
+                if name != but
+                    && Self::at_rest(database)
+                    && quietest.as_ref().is_none_or(|(least, _)| touched < *least)
+                {
+                    quietest = Some((touched, place.clone()));
+                }
+            }
+            if held_now <= most {
+                return;
+            }
+            let Some((_, place)) = quietest else { return };
+            let mut held = place.open.lock().await;
+            if held.as_ref().is_some_and(Self::at_rest) {
+                self.close(&mut held).await;
+            }
+        }
+    }
+
     /// Whether a request may use the database `name`, or with `None` do
     /// what is the server's own to allow: list the databases, make one.
     fn admits(&self, name: Option<&str>, request: &Request) -> bool {
@@ -162,8 +339,8 @@ impl Databases {
     /// The database `name`, open, and a count of this request against
     /// it. It is opened if it is not, and made first if `make` says so.
     async fn enter(&self, name: &str, make: bool) -> Result<(Router, Doing), Failure> {
-        let file = self.file(name);
-        if !make && !file.exists() {
+        self.may_open(name)?;
+        if !make && !self.exists(name).await? {
             return Err(Failure::new(
                 StatusCode::NOT_FOUND,
                 "no_such_database",
@@ -178,14 +355,14 @@ impl Databases {
         if open.is_none() {
             self.make_room(name).await?;
             let (options, serving, named) = (self.0.options.clone(), self.0.serving.clone(), name.to_string());
+            let (role, share) = (self.role(), self.share());
             let opened = tokio::task::spawn_blocking(move || {
-                std::fs::create_dir_all(&options.directory).map_err(|error| error.to_string())?;
-                let store = RustStore::new(&file, options.max_size_bytes).map_err(|error| error.to_string())?;
-                if let Some(bytes) = options.decoded_bytes {
+                let store = Self::open_store(&options, role, &named)?;
+                if let Some(bytes) = share {
                     store.set_decoded_bytes_budget(Some(bytes)).map_err(|error| error.to_string())?;
                 }
                 Ok::<_, String>(Server {
-                    store: StoreSlot(Arc::new(std::sync::RwLock::new(Arc::new(store)))),
+                    store: StoreSlot(Arc::new(std::sync::RwLock::new(store))),
                     options: Arc::new(Options {
                         // Who may come in was settled at the door.
                         token: None,
@@ -218,7 +395,8 @@ impl Databases {
             };
             self.0.opened.fetch_add(1, Ordering::AcqRel);
             *open = Some(Open {
-                router: routes().with_state(server.clone()),
+                // Its health is asked for like the rest, past the door.
+                router: routes().route("/v1/health", get(health)).with_state(server.clone()),
                 server,
                 doing: Arc::new(AtomicUsize::new(0)),
                 touched: Arc::new(Mutex::new(Instant::now())),
@@ -237,7 +415,10 @@ impl Databases {
             ));
         }
         *database.touched.lock().expect("touched") = Instant::now();
-        Ok((database.router.clone(), counted))
+        let router = database.router.clone();
+        drop(open);
+        self.weigh(name).await;
+        Ok((router, counted))
     }
 
     /// Before opening `name`: if as many databases are open as may be,
@@ -370,19 +551,42 @@ async fn list(State(databases): State<Databases>, request: Request) -> Response 
         .map(|(name, _)| name)
         .collect();
     let directory = databases.0.options.directory.clone();
+    let objects = match databases.objects() {
+        Ok(objects) => objects,
+        Err(failure) => return failure.into_response(),
+    };
+    let taken = databases.0.options.objects.as_ref().and_then(|kept| kept.taken.clone());
     let names = tokio::task::spawn_blocking(move || {
-        let mut names: Vec<String> = std::fs::read_dir(directory)
+        let mut names: std::collections::BTreeSet<String> = std::fs::read_dir(directory)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".owl").map(str::to_string))
-            .filter(|name| is_name(name))
             .collect();
-        names.sort();
-        names
+        // One another machine made has no file here, and has a pointer.
+        if let Some(objects) = objects {
+            for key in objects.list("")? {
+                if taken.as_deref() == key.strip_suffix(".published") {
+                    continue;
+                }
+                if let Some(name) = key.strip_suffix(".owl.published") {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Ok::<_, std::io::Error>(names.into_iter().filter(|name| is_name(name)).collect::<Vec<String>>())
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    let names = match names {
+        Ok(Ok(names)) => names,
+        Ok(Err(error)) => {
+            return Failure::new(StatusCode::BAD_GATEWAY, "object_store", format!("list the databases: {error}"))
+                .into_response()
+        }
+        Err(error) => {
+            return Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()).into_response()
+        }
+    };
     let listed: Vec<Json> = names.iter().map(|name| json!({ "name": name, "open": open.contains(name) })).collect();
     axum::Json(json!({ "databases": listed })).into_response()
 }
@@ -395,10 +599,108 @@ async fn create(State(databases): State<Databases>, Path(name): Path<String>, re
     if !is_name(&name) {
         return bad_name(&name);
     }
-    let made = !databases.file(&name).exists();
+    let made = match databases.exists(&name).await {
+        Ok(exists) => !exists,
+        Err(failure) => return failure.into_response(),
+    };
     match databases.enter(&name, true).await {
         Ok(_) => axum::Json(json!({ "name": name, "created": made })).into_response(),
         Err(failure) => failure.into_response(),
+    }
+}
+
+/// Remove the database `name`: its files here and, where it is kept in
+/// an object store, its objects. Refused while anything is using it.
+async fn remove(State(databases): State<Databases>, Path(name): Path<String>, request: Request) -> Response {
+    if !databases.admits(None, &request) {
+        return refused();
+    }
+    if !is_name(&name) {
+        return bad_name(&name);
+    }
+    if let Err(failure) = databases.may_open(&name) {
+        return failure.into_response();
+    }
+    match databases.exists(&name).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Failure::new(
+                StatusCode::NOT_FOUND,
+                "no_such_database",
+                format!("there is no database '{name}' here"),
+            )
+            .into_response()
+        }
+        Err(failure) => return failure.into_response(),
+    }
+    let objects = match databases.objects() {
+        Ok(objects) => objects,
+        Err(failure) => return failure.into_response(),
+    };
+    let place = {
+        let mut places = databases.0.places.lock().expect("databases");
+        places.entry(name.clone()).or_default().clone()
+    };
+    // Held until the files are gone, so that no request opens the
+    // database while it is being removed.
+    let mut held = place.open.lock().await;
+    if let Some(database) = held.take() {
+        if !Databases::at_rest(&database) {
+            *held = Some(database);
+            return Failure::new(
+                StatusCode::CONFLICT,
+                "in_use",
+                format!("the database '{name}' is doing a request or has a transaction open; it is not removed"),
+            )
+            .into_response();
+        }
+        // Nothing of it is kept, so it is closed without a checkpoint.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = database.server.store.get().wait_for_maintenance();
+            drop(database);
+        })
+        .await;
+        databases.0.closed.fetch_add(1, Ordering::AcqRel);
+    }
+    let (directory, file) = (databases.0.options.directory.clone(), format!("{name}.owl"));
+    let removed = tokio::task::spawn_blocking(move || {
+        // The pointer goes first: without it there is no database, and
+        // what is left of one is only objects nothing refers to.
+        if let Some(objects) = objects {
+            objects.delete(&format!("{file}.published"))?;
+            for key in objects.list(&file)? {
+                objects.delete(&key)?;
+            }
+        }
+        // Every file of a database begins with the name of its file,
+        // and a name has no '.' in it, so no other database's does.
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with(&file) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    drop(held);
+    databases.0.places.lock().expect("databases").remove(&name);
+    match removed {
+        Ok(Ok(())) => axum::Json(json!({ "name": name, "deleted": true })).into_response(),
+        Ok(Err(error)) => Failure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("remove the database '{name}': {error}"),
+        )
+        .into_response(),
+        Err(error) => {
+            Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()).into_response()
+        }
     }
 }
 

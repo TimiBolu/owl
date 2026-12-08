@@ -131,6 +131,11 @@ struct Arguments {
     /// in MiB.
     #[arg(long)]
     database_memory_mib: Option<usize>,
+    /// Let all of them together hold at most this much memory in decoded
+    /// rows, in MiB. No one of them is given more, and the quietest are
+    /// closed when together they hold more.
+    #[arg(long)]
+    databases_memory_mib: Option<usize>,
     /// A token for one of them, as name=token. It opens that database and
     /// no other; --token opens them all. May be given more than once.
     #[arg(long = "database-token", value_name = "NAME=TOKEN", hide_env_values = true)]
@@ -317,6 +322,13 @@ async fn main() -> Result<()> {
                 most_requests: arguments.database_requests,
                 decoded_bytes: arguments.database_memory_mib.map(|mib| mib << 20),
                 tokens,
+                shared_decoded_bytes: arguments.databases_memory_mib.map(|mib| mib << 20),
+                // Where the server's own database is kept, so are they.
+                objects: objects.as_ref().map(|objects| owl_server::databases::InObjects {
+                    options: objects.clone(),
+                    replicate_wal: arguments.replicate_wal,
+                    taken: arguments.data.file_name().and_then(|name| name.to_str()).map(str::to_string),
+                }),
             })
         }
     };
@@ -367,6 +379,7 @@ async fn main() -> Result<()> {
         let patience = Duration::from_secs(arguments.lease_seconds.unwrap_or(10).max(1) * 2);
         let mut standby = Standby::new(&arguments.data, &objects, patience).map_err(|error| anyhow!(error))?;
         let (slot, gate, taken_over) = (slot.clone(), gate.clone(), taken_over.clone());
+        let others = databases.clone();
         let (data, advertise, decoded) = (arguments.data.clone(), advertise.clone(), arguments.decoded_documents);
         let (replicate_wal, checkpoint_seconds) = (arguments.replicate_wal, arguments.checkpoint_seconds);
         let lease_seconds = arguments.lease_seconds.unwrap_or(10).max(1);
@@ -410,6 +423,11 @@ async fn main() -> Result<()> {
                             let mut taken = taken_over.lock().expect("take-over flag");
                             slot.replace(store);
                             *taken = true;
+                        }
+                        // Its other databases are this server's to write
+                        // too, each taken over when first asked for.
+                        if let Some(others) = &others {
+                            others.take_over();
                         }
                         println!("took over {} at commit {commit}: this server is its writer", data.display());
                         renew_on_a_timer(lease, gate.clone());

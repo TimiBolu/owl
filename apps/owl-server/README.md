@@ -45,6 +45,7 @@ you do not trust.
 
 | `GET /v1/db` | | `{"databases": [{"name": .., "open": bool}]}`; see "More databases than one" |
 | `PUT /v1/db/{name}` | | `{"name": .., "created": bool}` |
+| `DELETE /v1/db/{name}` | | `{"name": .., "deleted": true}`; refused, `409 in_use`, while a request or an open transaction is using it |
 | any of the above at `/v1/db/{name}/..` | the same | the same, of the database `name` |
 
 `params` and `transaction` are optional.
@@ -314,7 +315,7 @@ curl -H "Authorization: Bearer only-acme" -d '{"query": "orders.count()"}' local
 
 `/v1/db/acme/query` is to `acme` what `/v1/query` is to the first
 database, and so for `insert`, `script`, `transactions`, `backups`,
-`catalogue`, `check` and `mcp`. Every path that worked before works as it
+`catalogue`, `check`, `health`, `writer` and `mcp`. Every path that worked before works as it
 did, against the database at `--data`.
 
 | Flag | What it does |
@@ -324,6 +325,7 @@ did, against the database at `--data`.
 | `--open-databases` | Keep at most this many open; 64 by default |
 | `--database-requests` | Let each do at most this many requests at a time |
 | `--database-memory-mib` | Let each hold at most this much in decoded rows |
+| `--databases-memory-mib` | Let all of them together hold at most this much in decoded rows |
 | `--database-token name=token` | A token that opens that database and no other; may be repeated |
 
 - **Each is a database of its own.** It has its own file, its own log,
@@ -345,20 +347,44 @@ did, against the database at `--data`.
   its threads and the memory for packed columns, which has one limit for
   all. `--database-memory-mib` bounds the decoded rows of each, so the
   most the server holds for them is that times `--open-databases`.
+  `--databases-memory-mib` bounds what they hold together: no one
+  database is given more, and when the open ones hold more between them
+  the one left quiet longest is closed, and then the next, until they do
+  not. That is looked at as requests arrive, ten times a second at most,
+  and a database in use is never closed for it, so the bound on each is
+  hard and the bound on all is one the server returns to.
   `--database-requests` bounds how many requests one database is doing at
   once; one more is refused, `429 busy`, so that a busy database cannot
   take every thread from the others.
-- **Tokens.** `--token` opens every database, and is what `GET /v1/db`
-  and `PUT /v1/db/{name}` ask for. A `--database-token` opens its one
+- **Tokens.** `--token` opens every database, and is what `GET /v1/db`,
+  `PUT /v1/db/{name}` and `DELETE /v1/db/{name}` ask for. A `--database-token` opens its one
   database: not another, not the first, and not the list. A request
   without a token that would let it in is told `401` whether or not the
   database exists.
 - **Names** are lower-case letters, digits, `-` and `_`, at most 64,
   beginning with a letter or a digit. A database is made only by `PUT`:
   asking for one that is not there is `404 no_such_database`.
-- **Not yet.** These databases are on the server's disk. One kept in an
-  object store, with readers and a standby, is still the one at `--data`.
-  Nothing deletes a database but removing its file while it is closed.
+- **Removing one.** `DELETE /v1/db/{name}` removes the database's files
+  and, where it is kept in an object store, its objects, the pointer
+  first. It is refused while a request is under way or a transaction is
+  open. The name is then free for a new database.
+- **In an object store.** When the database at `--data` is kept in an
+  object store, so are these, in the same bucket, each under its own
+  name: claimed when opened, published after its checkpoints, and with
+  `--replicate-wal` its log shipped before a commit is acknowledged. The
+  directory holds only what this machine needs to write them. `GET
+  /v1/db` lists the ones in the bucket, with or without a file here. A
+  database may not have the name of the file at `--data`, `409
+  name_taken`, since objects are named by it.
+- **Who writes them.** They have no lease of their own: the lease of the
+  database at `--data` says which machine is the writer, and a writer
+  that loses it stops. A server started with `--take-over`, and a standby
+  once it has taken over, takes each of these over when it is first asked
+  for, with every commit that was shipped. A reader or a standby still
+  standing by serves none of them, `503 not_the_writer`. A second writer
+  that was not told to take over is refused the claim.
+- **Not yet.** A reader does not serve these databases, so reads of them
+  are not spread.
 
 On a laptop, a debug build made a hundred databases and wrote a row to
 each in 16 seconds with eight open at a time, held 21 MiB, and read every
@@ -555,6 +581,9 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 422 | `key_reused` | The `Idempotency-Key` was used before, for a different request |
 | 422 | `rejected` | Owl refused the statement: a type, a constraint, an unknown field |
 | 404 | `no_such_database` | `/v1/db/{name}/..` names a database that has not been made |
+| 409 | `in_use` | `DELETE /v1/db/{name}` while a request or an open transaction is using the database |
+| 409 | `name_taken` | The name is the one the server's own database has in the object store |
+| 503 | `not_the_writer` | This server is not the writer, and only the writer serves the other databases |
 | 429 | `busy` | The database is doing as many requests as `--database-requests` allows |
 | 503 | `too_many_open` | As many databases are open as may be, and every one is in use |
 | 503 | `stale_replica` | The server has not reached the `min_lsn` asked for |
