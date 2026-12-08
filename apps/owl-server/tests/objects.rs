@@ -68,9 +68,12 @@ async fn a_reader_serves_what_the_writer_checkpointed_and_takes_no_writes() {
     let writer = Service::open(here.path(), bucket.path(), Role::Writer).unwrap();
     writer.insert(0..300).await;
 
-    // Nothing is published until a checkpoint, so there is nothing to read.
-    let early = Service::open(there.path(), bucket.path(), Role::Reader).err().unwrap();
-    assert!(early.contains("has not been published"), "{early}");
+    // The database was published when it was claimed, with nothing in
+    // it: a reader started beside a new writer has that to open, and
+    // none of what was written since.
+    let beside = TempDir::new().unwrap();
+    let early = Service::open(beside.path(), bucket.path(), Role::Reader).unwrap();
+    assert_eq!(early.store.committed_lsn(), 0);
 
     // A checkpoint publishes, without being asked to.
     writer.store.checkpoint().unwrap();

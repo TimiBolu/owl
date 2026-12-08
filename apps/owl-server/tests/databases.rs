@@ -379,12 +379,6 @@ async fn in_an_object_store_another_machine_takes_them_over_with_every_row() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "name_taken", "{body}");
 
-    // A reader serves none of them, and says who does.
-    let reader = Service::start(Options::default(), in_objects(bucket.path(), Role::Reader));
-    let (status, body) = reader.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "not_the_writer", "{body}");
-
     // A second writer that was not told to take over is refused.
     let second = Service::start(Options::default(), in_objects(bucket.path(), Role::Writer));
     let (status, body) = second.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
@@ -416,4 +410,84 @@ async fn in_an_object_store_another_machine_takes_them_over_with_every_row() {
     assert!(left.is_empty(), "{left:?}");
     let (_, body) = next.send("GET", "/v1/db", None, None).await;
     assert_eq!(body["databases"], json!([]));
+}
+
+#[tokio::test]
+async fn a_reader_serves_them_from_what_was_published_and_keeps_up_with_the_writer() {
+    use owl_server::Role;
+    let bucket = TempDir::new().unwrap();
+    let writer = Service::start(Options::default(), in_objects(bucket.path(), Role::Writer));
+    writer.make("acme").await;
+    writer.insert("/v1/db/acme", 0..20).await;
+
+    // A reader has no file of the database. It finds it in the object
+    // store, with what was published and what was shipped since.
+    let reader = Service::start(Options::default(), |more| {
+        in_objects(bucket.path(), Role::Reader)(more);
+        more.refresh = Some(Duration::from_millis(10));
+    });
+    let (_, body) = reader.send("GET", "/v1/db", None, None).await;
+    assert_eq!(body["databases"], json!([{ "name": "acme", "open": false }]));
+    assert_eq!(reader.count("/v1/db/acme").await, 20);
+    let (status, body) = reader.send("GET", "/v1/db/acme/health", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // It writes nothing: not a row, not a database, not the end of one.
+    let documents = json!({ "collection": "notes", "documents": [{ "id": "mine", "n": 1 }] });
+    let (status, body) = reader.post("/v1/db/acme/insert", documents).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "read_only", "{body}");
+    for (method, path) in [("PUT", "/v1/db/other"), ("DELETE", "/v1/db/acme")] {
+        let (status, body) = reader.send(method, path, None, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}: {body}");
+        assert_eq!(body["error"]["code"], "not_the_writer", "{method}: {body}");
+    }
+    let (status, body) = reader.post("/v1/db/none/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // What the writer commits next is here after the reader has looked,
+    // shipped only and then checkpointed.
+    writer.insert("/v1/db/acme", 20..30).await;
+    reader.databases.tend(Instant::now() + Duration::from_secs(1)).await;
+    assert_eq!(reader.count("/v1/db/acme").await, 30);
+    writer.insert("/v1/db/acme", 30..35).await;
+    writer.databases.close_all().await;
+    reader.databases.tend(Instant::now() + Duration::from_secs(2)).await;
+    assert_eq!(reader.count("/v1/db/acme").await, 35);
+
+    // A database made after the reader started is found as well, before
+    // anything is written to it.
+    let (status, body) = writer.send("PUT", "/v1/db/later", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = reader.send("GET", "/v1/db/later/catalogue", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Once this server has taken over, the database it was reading is
+    // its own to write, with every row.
+    reader.databases.take_over();
+    assert_eq!(reader.count("/v1/db/acme").await, 35);
+    reader.insert("/v1/db/acme", 35..40).await;
+    assert_eq!(reader.count("/v1/db/acme").await, 40);
+}
+
+#[tokio::test]
+async fn a_reader_lets_go_of_a_database_its_writer_removed() {
+    use owl_server::Role;
+    let bucket = TempDir::new().unwrap();
+    let writer = Service::start(Options::default(), in_objects(bucket.path(), Role::Writer));
+    writer.make("acme").await;
+    let reader = Service::start(Options::default(), |more| {
+        in_objects(bucket.path(), Role::Reader)(more);
+        more.refresh = Some(Duration::from_millis(10));
+    });
+    assert_eq!(reader.count("/v1/db/acme").await, 0);
+    assert_eq!(reader.databases.open_now(), 1);
+
+    let (status, body) = writer.send("DELETE", "/v1/db/acme", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reader.databases.tend(Instant::now() + Duration::from_secs(1)).await;
+    assert_eq!(reader.databases.open_now(), 0);
+    let (status, body) = reader.post("/v1/db/acme/query", json!({ "query": "notes.count()" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "no_such_database", "{body}");
 }

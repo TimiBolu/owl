@@ -181,9 +181,9 @@ pub fn open_writer(
     let local = Arc::new(RealFileSystem::new());
     let failed = |what: &str, error: std::io::Error| format!("{what} '{name}': {error}");
     let filesystem = match options.role {
-        Role::TakeOver => ObjectFileSystem::take_over(local, objects, &directory, &name, options.cache_bytes)
+        Role::TakeOver => ObjectFileSystem::take_over(local, objects.clone(), &directory, &name, options.cache_bytes)
             .map_err(|error| failed("take over", error))?,
-        _ => ObjectFileSystem::writer(local, objects, &directory, &name, options.cache_bytes)
+        _ => ObjectFileSystem::writer(local, objects.clone(), &directory, &name, options.cache_bytes)
             .map_err(|error| failed("claim", error))?,
     };
     let store = RustStore::new_with_fs(directory.join(&name), max_size_bytes, filesystem.clone())
@@ -192,6 +192,15 @@ pub fn open_writer(
         store.replicate_wal(filesystem.clone()).map_err(|error| error.to_string())?;
     }
     store.publish_after_checkpoints(filesystem.clone()).map_err(|error| error.to_string())?;
+    // A database that has never been published is published now, empty
+    // or not: a reader or a standby started beside its first writer then
+    // has something to open, and does not have to wait for a checkpoint.
+    let published = owl_db::storage_engine::Published::pointer_of(objects.as_ref(), &name)
+        .map_err(|error| failed("read the pointer of", error))?
+        .is_some_and(|pointer| pointer.number > 0);
+    if !published {
+        store.checkpoint().map_err(|error| format!("publish {}: {error}", data.display()))?;
+    }
     Ok((Arc::new(store), filesystem))
 }
 
@@ -385,6 +394,8 @@ pub struct Reader {
     /// The pointer as it was last read, so that looking for something new
     /// asks the store only whether it has moved.
     follower: owl_db::storage_engine::Follower,
+    /// Whether the last look found no publication at all.
+    gone: bool,
 }
 
 impl Reader {
@@ -428,6 +439,7 @@ impl Reader {
             published: 0,
             made: 0,
             follower: Default::default(),
+            gone: false,
         };
         let store = reader.fetch()?;
         Ok((reader, store))
@@ -469,10 +481,17 @@ impl Reader {
             .follower
             .newest(self.objects.as_ref(), &self.name)
             .map_err(|error| format!("look for a publication of '{}': {error}", self.name))?;
+        self.gone = newest.is_none();
         match newest {
             Some(newest) if newest.number != self.published => self.fetch().map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// Whether the database was not there when last looked for: it has
+    /// been removed from the object store since this reader opened it.
+    pub fn gone(&self) -> bool {
+        self.gone
     }
 
     /// Apply any replicated WAL chunks past `store.committed_lsn()` onto
@@ -600,6 +619,11 @@ impl StoreSlot {
     /// one they began with. A transaction open in the old one is lost.
     pub fn replace(&self, store: Arc<RustStore>) {
         *self.0.write().expect("store slot") = store;
+    }
+
+    /// Whether `other` is this slot, and not one like it.
+    pub fn same(&self, other: &StoreSlot) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -1309,8 +1333,13 @@ async fn catalogue(State(server): State<Server>) -> Response {
 /// client that has lost its writer asks any server this, a reader
 /// included, and goes where it is told.
 async fn writer(State(server): State<Server>) -> Response {
+    who_writes(server.options.clone()).await
+}
+
+/// The answer to `GET /v1/writer` of a server run as `options` say.
+async fn who_writes(options: Arc<Options>) -> Response {
     blocking(move || {
-        let Some(source) = &server.options.pointer else {
+        let Some(source) = &options.pointer else {
             return Err(Failure::new(
                 StatusCode::NOT_FOUND,
                 "no_object_store",

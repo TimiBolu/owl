@@ -378,13 +378,21 @@ did, against the database at `--data`.
   name_taken`, since objects are named by it.
 - **Who writes them.** They have no lease of their own: the lease of the
   database at `--data` says which machine is the writer, and a writer
-  that loses it stops. A server started with `--take-over`, and a standby
-  once it has taken over, takes each of these over when it is first asked
-  for, with every commit that was shipped. A reader or a standby still
-  standing by serves none of them, `503 not_the_writer`. A second writer
-  that was not told to take over is refused the claim.
-- **Not yet.** A reader does not serve these databases, so reads of them
-  are not spread.
+  that loses it stops. While its lease has run out it answers nothing
+  for them either, `503 lease_lapsed`. A server started with
+  `--take-over`, and a standby once it has taken over, takes each of
+  these over when it is first asked for, with every commit that was
+  shipped. A second writer that was not told to take over is refused the
+  claim. `GET /v1/db/{name}/writer` answers as `GET /v1/writer` does:
+  one server writes them all.
+- **Who reads them.** A reader, and a standby while it stands by, serves
+  each for reading from what was published: fetched when it is first
+  asked for, with what was shipped since if `--replicate-wal` is given,
+  and looked at again every `--refresh-seconds` while it is open. A write
+  to one is refused, `403 read_only`, and so is making or removing one,
+  `503 not_the_writer`. One its writer removed is closed at the next
+  look. A database is published when it is made, so a reader has it
+  before anything is written to it.
 
 On a laptop, a debug build made a hundred databases and wrote a row to
 each in 16 seconds with eight open at a time, held 21 MiB, and read every
@@ -408,7 +416,7 @@ database for reading, with nothing but the bucket.
 | `--take-over` | | Become the writer, starting from what was last published |
 | `--object-cache-mib` | | Most the local cache of parts may hold; 256 by default |
 | `--checkpoint-seconds` | `OWL_CHECKPOINT_SECONDS` | Checkpoint this often when something has been written |
-| `--refresh-seconds` | `OWL_REFRESH_SECONDS` | With `--read-only`: look this often for a newer publication |
+| `--refresh-seconds` | `OWL_REFRESH_SECONDS` | With `--read-only` or `--standby`: look this often for a newer publication, of the database and of each other one that is open |
 | `--replicate-wal` | `OWL_REPLICATE_WAL` | Ship the log to the object store before a commit is acknowledged; see below |
 | `--lease-seconds` | `OWL_LEASE_SECONDS` | On a writer: keep a lease this long. On a standby: the least silence before it takes over |
 | `--advertise` | `OWL_ADVERTISE` | The address clients reach this server at, given out by `GET /v1/writer` |
@@ -418,8 +426,10 @@ The access key and secret are read from `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`.
 
 **One server writes.** Started with a bucket and neither `--read-only` nor
-`--take-over`, a server claims the database. It publishes after every
-checkpoint, which is when readers can see what it has written. A second
+`--take-over`, a server claims the database. It publishes once when it
+first claims it, so that a reader or a standby can be started beside it
+at once, and then after every checkpoint, which is when readers can see
+what it has written. A second
 server started the same way against the same bucket is refused.
 
 Left alone, a server checkpoints by size: at about 16 MB of log or 10,000
@@ -583,7 +593,7 @@ Every failure is `{"error": {"code": .., "message": ..}}`.
 | 404 | `no_such_database` | `/v1/db/{name}/..` names a database that has not been made |
 | 409 | `in_use` | `DELETE /v1/db/{name}` while a request or an open transaction is using the database |
 | 409 | `name_taken` | The name is the one the server's own database has in the object store |
-| 503 | `not_the_writer` | This server is not the writer, and only the writer serves the other databases |
+| 503 | `not_the_writer` | This server is not the writer, and only the writer makes and removes the other databases |
 | 429 | `busy` | The database is doing as many requests as `--database-requests` allows |
 | 503 | `too_many_open` | As many databases are open as may be, and every one is in use |
 | 503 | `stale_replica` | The server has not reached the `min_lsn` asked for |

@@ -329,6 +329,7 @@ async fn main() -> Result<()> {
                     replicate_wal: arguments.replicate_wal,
                     taken: arguments.data.file_name().and_then(|name| name.to_str()).map(str::to_string),
                 }),
+                refresh: arguments.refresh_seconds.map(|seconds| Duration::from_secs(seconds.max(1))),
             })
         }
     };
@@ -405,30 +406,38 @@ async fn main() -> Result<()> {
                 println!("the writer has been silent past its lease: taking the database over");
                 let options = owl_server::ObjectOptions { role: Role::TakeOver, ..objects.clone() };
                 let (data_now, gate_now, advertise_now) = (data.clone(), gate.clone(), advertise.clone());
+                let (slot_now, taken_now, others_now) = (slot.clone(), taken_over.clone(), others.clone());
                 let took = tokio::task::spawn_blocking(move || {
                     let (store, filesystem) = owl_server::open_writer(&data_now, max_size, &options, replicate_wal)?;
+                    if let Some(budget) = decoded {
+                        let _ = store.set_decoded_budget(Some(budget));
+                    }
+                    let commit = store.committed_lsn();
+                    // The database is served for writing before the
+                    // pointer gives this server's address: a client sent
+                    // here by it is never told the database is a copy.
+                    {
+                        let mut taken = taken_now.lock().expect("take-over flag");
+                        slot_now.replace(store);
+                        *taken = true;
+                    }
+                    // Its other databases are this server's to write
+                    // too, each taken over when first asked for.
+                    if let Some(others) = &others_now {
+                        others.take_over();
+                    }
                     let lease =
                         WriterLease::new(filesystem, &advertise_now, Duration::from_secs(lease_seconds), gate_now);
-                    lease.renew()?;
-                    Ok::<_, String>((store, lease))
+                    // The database is this server's whether or not this
+                    // renewal is taken: the timer tries again.
+                    if let Err(error) = lease.renew() {
+                        eprintln!("renewing the lease after the take-over failed: {error}");
+                    }
+                    Ok::<_, String>((commit, lease))
                 })
                 .await;
                 match took {
-                    Ok(Ok((store, lease))) => {
-                        if let Some(budget) = decoded {
-                            let _ = store.set_decoded_budget(Some(budget));
-                        }
-                        let commit = store.committed_lsn();
-                        {
-                            let mut taken = taken_over.lock().expect("take-over flag");
-                            slot.replace(store);
-                            *taken = true;
-                        }
-                        // Its other databases are this server's to write
-                        // too, each taken over when first asked for.
-                        if let Some(others) = &others {
-                            others.take_over();
-                        }
+                    Ok(Ok((commit, lease))) => {
                         println!("took over {} at commit {commit}: this server is its writer", data.display());
                         renew_on_a_timer(lease, gate.clone());
                         if let Some(seconds) = checkpoint_seconds {

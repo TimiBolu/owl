@@ -16,6 +16,10 @@
 //! machine needs to write it. They have no lease of their own. The
 //! server's lease is the one that says which machine writes, and a
 //! server that loses it stops.
+//!
+//! A reader, and a standby while it stands by, serves each for reading
+//! from what its writer published: fetched when it is first asked for,
+//! and looked at again as often as the server's own database is.
 
 use super::*;
 use std::path::PathBuf;
@@ -48,6 +52,10 @@ pub struct DatabasesOptions {
     pub shared_decoded_bytes: Option<usize>,
     /// The object store they are kept in, if they are.
     pub objects: Option<InObjects>,
+    /// On a reader: how often to look for what the writer of an open
+    /// database has published or shipped since. Without it a database
+    /// is as it was when opened, until it is closed and opened again.
+    pub refresh: Option<Duration>,
 }
 
 /// The object store a server's other databases are kept in.
@@ -56,7 +64,7 @@ pub struct InObjects {
     /// The store, and what this server is to the databases in it. A
     /// writer claims each database it opens. One that takes over does
     /// that for a database another machine wrote last. A reader serves
-    /// none of them.
+    /// what was published of each, and writes none.
     pub options: ObjectOptions,
     /// Whether a commit is shipped before it is acknowledged.
     pub replicate_wal: bool,
@@ -78,6 +86,7 @@ impl DatabasesOptions {
             tokens: HashMap::new(),
             shared_decoded_bytes: None,
             objects: None,
+            refresh: None,
         }
     }
 }
@@ -90,6 +99,16 @@ struct Open {
     doing: Arc<AtomicUsize>,
     /// When the last request for it came.
     touched: Arc<Mutex<Instant>>,
+    /// Set when it is a publication being read, not the database itself.
+    reading: Option<Reading>,
+}
+
+/// What keeps a database open for reading up with its writer.
+#[derive(Clone)]
+struct Reading {
+    reader: Arc<Mutex<Reader>>,
+    /// When it last looked for more.
+    looked: Arc<Mutex<Instant>>,
 }
 
 /// A database's place in the server, open or not. The lock is held while
@@ -220,7 +239,10 @@ impl Databases {
     /// Whether there is a database `name`: its file here, or its pointer
     /// in the object store, where another machine may have made it.
     async fn exists(&self, name: &str) -> Result<bool, Failure> {
-        if self.file(name).exists() {
+        // A reader goes by the pointer alone: a file left here from when
+        // this machine was the writer says nothing of the database now.
+        let reads = self.0.options.objects.is_some() && self.role() == Role::Reader;
+        if !reads && self.file(name).exists() {
             return Ok(true);
         }
         let Some(objects) = self.objects()? else { return Ok(false) };
@@ -233,19 +255,31 @@ impl Databases {
         .map_err(|error| Failure::new(StatusCode::BAD_GATEWAY, "object_store", format!("read the pointer: {error}")))
     }
 
-    /// Refuse what a server cannot do for databases in an object store:
-    /// serve them when it is not their writer, or keep one under the
-    /// name of its own database.
-    fn may_open(&self, name: &str) -> Result<(), Failure> {
-        let Some(kept) = &self.0.options.objects else { return Ok(()) };
-        if self.role() == Role::Reader {
+    /// Refuse to make or remove a database on a server that is not the
+    /// writer.
+    fn may_write(&self) -> Result<(), Failure> {
+        if self.0.options.objects.is_some() && self.role() == Role::Reader {
             return Err(Failure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not_the_writer",
-                "this server is not the writer, and only the writer serves the other databases; \
+                "this server is not the writer, and only the writer makes and removes databases; \
                  GET /v1/writer says where it is",
             ));
         }
+        Ok(())
+    }
+
+    /// What every request for one of them is answered with by a writer
+    /// whose lease has run out, as a request for its own database is.
+    fn lapsed(&self) -> Option<Response> {
+        let why = self.0.serving.lease.refusal()?;
+        Some(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why).into_response())
+    }
+
+    /// Refuse a database in an object store the name of the server's
+    /// own.
+    fn may_open(&self, name: &str) -> Result<(), Failure> {
+        let Some(kept) = &self.0.options.objects else { return Ok(()) };
         if kept.taken.as_deref() == Some(&format!("{name}.owl")) {
             return Err(Failure::new(
                 StatusCode::CONFLICT,
@@ -256,22 +290,38 @@ impl Databases {
         Ok(())
     }
 
-    /// Open the database `name` in its file, or in the object store.
-    fn open_store(options: &DatabasesOptions, role: Role, name: &str) -> Result<Arc<RustStore>, String> {
+    /// Open the database `name` in its file, or in the object store. A
+    /// reader opens what was published of it, and is given what keeps
+    /// that up with the writer.
+    fn open_store(
+        options: &DatabasesOptions,
+        role: Role,
+        name: &str,
+    ) -> Result<(Arc<RustStore>, Option<Reader>), String> {
         let file = options.directory.join(format!("{name}.owl"));
         std::fs::create_dir_all(&options.directory).map_err(|error| error.to_string())?;
         let Some(kept) = &options.objects else {
-            return Ok(Arc::new(RustStore::new(&file, options.max_size_bytes).map_err(|error| error.to_string())?));
+            let store = RustStore::new(&file, options.max_size_bytes).map_err(|error| error.to_string())?;
+            return Ok((Arc::new(store), None));
         };
+        if role == Role::Reader {
+            let (mut reader, store) = Reader::open(&file, options.max_size_bytes, &kept.options)?;
+            if kept.replicate_wal {
+                // What was shipped since the publication. Without it the
+                // publication is still a true state of the database.
+                let _ = reader.catch_up(&store);
+            }
+            return Ok((store, Some(reader)));
+        }
         // A database this directory wrote last is claimed again. One
         // another machine wrote last is refused that, and is taken over
         // if this server is one that takes over.
         let claim = ObjectOptions { role: Role::Writer, ..kept.options.clone() };
         match open_writer(&file, options.max_size_bytes, &claim, kept.replicate_wal) {
-            Ok((store, _)) => Ok(store),
+            Ok((store, _)) => Ok((store, None)),
             Err(_) if role == Role::TakeOver => {
                 let take = ObjectOptions { role: Role::TakeOver, ..kept.options.clone() };
-                Ok(open_writer(&file, options.max_size_bytes, &take, kept.replicate_wal)?.0)
+                Ok((open_writer(&file, options.max_size_bytes, &take, kept.replicate_wal)?.0, None))
             }
             Err(error) => Err(error),
         }
@@ -340,6 +390,9 @@ impl Databases {
     /// it. It is opened if it is not, and made first if `make` says so.
     async fn enter(&self, name: &str, make: bool) -> Result<(Router, Doing), Failure> {
         self.may_open(name)?;
+        if make {
+            self.may_write()?;
+        }
         if !make && !self.exists(name).await? {
             return Err(Failure::new(
                 StatusCode::NOT_FOUND,
@@ -352,16 +405,21 @@ impl Databases {
             places.entry(name.to_string()).or_default().clone()
         };
         let mut open = place.open.lock().await;
+        // One opened for reading before this server took over is now
+        // this server's to write: it is closed, and opened as that.
+        if open.as_ref().is_some_and(|database| database.reading.is_some()) && self.role() != Role::Reader {
+            self.close(&mut open).await;
+        }
         if open.is_none() {
             self.make_room(name).await?;
             let (options, serving, named) = (self.0.options.clone(), self.0.serving.clone(), name.to_string());
             let (role, share) = (self.role(), self.share());
             let opened = tokio::task::spawn_blocking(move || {
-                let store = Self::open_store(&options, role, &named)?;
+                let (store, reader) = Self::open_store(&options, role, &named)?;
                 if let Some(bytes) = share {
                     store.set_decoded_bytes_budget(Some(bytes)).map_err(|error| error.to_string())?;
                 }
-                Ok::<_, String>(Server {
+                let server = Server {
                     store: StoreSlot(Arc::new(std::sync::RwLock::new(store))),
                     options: Arc::new(Options {
                         // Who may come in was settled at the door.
@@ -373,11 +431,12 @@ impl Databases {
                     }),
                     transactions: Arc::new(Mutex::new(HashMap::new())),
                     keys_in_hand: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
-                })
+                };
+                Ok::<_, String>((server, reader))
             })
             .await;
-            let server = match opened {
-                Ok(Ok(server)) => server,
+            let (server, reader) = match opened {
+                Ok(Ok(opened)) => opened,
                 Ok(Err(error)) => {
                     return Err(Failure::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -400,6 +459,10 @@ impl Databases {
                 server,
                 doing: Arc::new(AtomicUsize::new(0)),
                 touched: Arc::new(Mutex::new(Instant::now())),
+                reading: reader.map(|reader| Reading {
+                    reader: Arc::new(Mutex::new(reader)),
+                    looked: Arc::new(Mutex::new(Instant::now())),
+                }),
             });
         }
         let database = open.as_ref().expect("opened above");
@@ -471,12 +534,15 @@ impl Databases {
     }
 
     /// Close the database in a place that is held: a checkpoint if
-    /// anything was written, and then its files.
+    /// anything was written, and then its files. One that was only
+    /// being read has nothing of its own to keep.
     async fn close(&self, held: &mut Option<Open>) {
         let Some(database) = held.take() else { return };
         let _ = tokio::task::spawn_blocking(move || {
             let store = database.server.store.get();
-            let _ = checkpoint_if_written(&store);
+            if database.reading.is_none() {
+                let _ = checkpoint_if_written(&store);
+            }
             let _ = store.wait_for_maintenance();
             drop(store);
             drop(database);
@@ -486,11 +552,13 @@ impl Databases {
     }
 
     /// What is done for the open databases on a timer: transactions left
-    /// idle are rolled back, and a database no request has touched since
-    /// `idle` before `now` is closed. Says how many were closed.
+    /// idle are rolled back, a database no request has touched since
+    /// `idle` before `now` is closed, and one being read is brought up
+    /// with its writer when that is due. Says how many were closed.
     pub async fn tend(&self, now: Instant) -> usize {
         let mut closed = 0;
-        for (_, place) in self.places() {
+        let mut reading = Vec::new();
+        for (name, place) in self.places() {
             let Ok(mut held) = place.open.try_lock() else { continue };
             let Some(database) = held.as_ref() else { continue };
             let janitor = Janitor { server: database.server.clone() };
@@ -499,14 +567,77 @@ impl Databases {
             if quiet >= self.0.options.idle && Self::at_rest(database) {
                 self.close(&mut held).await;
                 closed += 1;
+                continue;
+            }
+            if let (Some(every), Some(read)) = (self.0.options.refresh, &database.reading) {
+                let mut looked = read.looked.lock().expect("looked");
+                if now.saturating_duration_since(*looked) >= every {
+                    *looked = now;
+                    reading.push((name, place.clone(), read.reader.clone(), database.server.store.clone()));
+                }
             }
         }
+        // The place is not held while a database is fetched, so that the
+        // requests for it are answered meanwhile from what it has.
+        for (name, place, reader, slot) in reading {
+            closed += usize::from(self.refresh(&name, &place, reader, slot).await);
+        }
         closed
+    }
+
+    /// Bring a database being read up with its writer. If the database
+    /// has been removed it is closed, requests under way finishing
+    /// against the copy they began with, and this says so.
+    async fn refresh(&self, name: &str, place: &Arc<Place>, reader: Arc<Mutex<Reader>>, slot: StoreSlot) -> bool {
+        let live = self.0.options.objects.as_ref().is_some_and(|kept| kept.replicate_wal);
+        let (current, share) = (slot.get(), self.share());
+        let looked = tokio::task::spawn_blocking(move || {
+            let mut reader = reader.lock().expect("reader");
+            let newer = if live { reader.refresh_live(&current) } else { reader.refresh() };
+            if reader.gone() {
+                return Ok(Err(()));
+            }
+            let newer = newer?;
+            if let (Some(store), Some(bytes)) = (&newer, share) {
+                store.set_decoded_bytes_budget(Some(bytes)).map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(Ok(newer))
+        })
+        .await;
+        match looked {
+            // Removed by its writer: there is nothing left to read.
+            Ok(Ok(Err(()))) => {
+                let mut held = place.open.lock().await;
+                if held.as_ref().is_some_and(|database| database.reading.is_some()) {
+                    self.close(&mut held).await;
+                    return true;
+                }
+                false
+            }
+            Ok(Ok(Ok(Some(store)))) => {
+                let held = place.open.lock().await;
+                // Closed meanwhile, or opened as the writer after a
+                // take-over: what was fetched is of no use then.
+                if held.as_ref().is_some_and(|database| database.reading.is_some() && database.server.store.same(&slot))
+                {
+                    slot.replace(store);
+                }
+                false
+            }
+            Ok(Ok(Ok(None))) => false,
+            // What it has is still served.
+            Ok(Err(error)) => {
+                eprintln!("refresh of the database '{name}' failed: {error}");
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Tend the databases for as long as the server runs.
     pub async fn run(self) {
         let every = (self.0.options.idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(15));
+        let every = self.0.options.refresh.map_or(every, |refresh| every.min(refresh.max(Duration::from_millis(50))));
         let mut tick = tokio::time::interval(every);
         loop {
             tick.tick().await;
@@ -599,6 +730,9 @@ async fn create(State(databases): State<Databases>, Path(name): Path<String>, re
     if !is_name(&name) {
         return bad_name(&name);
     }
+    if let Some(lapsed) = databases.lapsed() {
+        return lapsed;
+    }
     let made = match databases.exists(&name).await {
         Ok(exists) => !exists,
         Err(failure) => return failure.into_response(),
@@ -618,7 +752,10 @@ async fn remove(State(databases): State<Databases>, Path(name): Path<String>, re
     if !is_name(&name) {
         return bad_name(&name);
     }
-    if let Err(failure) = databases.may_open(&name) {
+    if let Some(lapsed) = databases.lapsed() {
+        return lapsed;
+    }
+    if let Err(failure) = databases.may_open(&name).and_then(|()| databases.may_write()) {
         return failure.into_response();
     }
     match databases.exists(&name).await {
@@ -716,6 +853,15 @@ async fn pass(
     }
     if !databases.admits(Some(&name), &request) {
         return refused();
+    }
+    // The server's lease is theirs, and so is its answer to who the
+    // writer is: a client of one of these asks here, and is told where
+    // the server that writes them all is.
+    if rest == "writer" && databases.0.options.objects.is_some() {
+        return who_writes(Arc::new(databases.0.serving.clone())).await;
+    }
+    if let Some(lapsed) = databases.lapsed() {
+        return lapsed;
     }
     let (router, _doing) = match databases.enter(&name, false).await {
         Ok(entered) => entered,
