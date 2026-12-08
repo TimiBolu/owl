@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Owl: the film</title>
+<style>
+@font-face { font-family: "Anton"; src: url("fonts/anton-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Lexend"; font-weight: 100 900; src: url("fonts/lexend-latin-wght-normal.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 100 800; src: url("fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2"); }
+:root {
+  --paper: #e9e0c9; --paper-2: #f4eedd; --ink: #14120f; --ink-soft: #5c5646;
+  --tape: #f2c230; --red: #c4432c; --night: #100f15; --night-2: #1b1a23; --cream: #f1ecdc;
+  --display: "Anton", Impact, sans-serif; --body: "Lexend", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; background: #000; overflow: hidden; }
+#stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; overflow: hidden; background: var(--night); font-family: var(--body); }
+.scene { position: absolute; inset: 0; display: none; overflow: hidden; }
+.night { background: var(--night); color: var(--cream); }
+.paper { background: var(--paper); color: var(--ink); }
+.tape { background: var(--tape); color: var(--ink); }
+#grain { position: absolute; inset: 0; z-index: 90; pointer-events: none; opacity: .30; mix-blend-mode: multiply;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1.1 .62'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+#bar { position: absolute; left: 0; bottom: 0; height: 6px; background: var(--tape); z-index: 95; }
+.abs { position: absolute; }
+.center { position: absolute; left: 0; right: 0; text-align: center; }
+.d { font-family: var(--display); text-transform: uppercase; letter-spacing: .01em; line-height: 1.1; font-weight: 400; }
+.m { font-family: var(--mono); }
+.tag { display: inline-block; font: 600 22px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; padding: 12px 16px; background: var(--ink); color: var(--paper); }
+.night .tag { background: var(--tape); color: var(--ink); }
+.hl { background: var(--tape); color: var(--ink); padding: 0 .12em; }
+.red { color: var(--red); }
+.stampbox { display: inline-block; border: 10px solid var(--red); color: var(--red); font: 400 120px/1 var(--display); text-transform: uppercase; padding: 14px 34px 20px; letter-spacing: .03em; }
+.card { background: var(--night-2); color: var(--cream); border: 3px solid #34323f; padding: 34px 40px; font: 500 30px/1.55 var(--mono); white-space: pre; }
+.paper .card { background: var(--ink); border-color: var(--ink); }
+.card .k { color: var(--tape); } .card .s { color: #9fd3a6; } .card .n { color: #f0a58f; } .card .c { color: #8a8698; } .card .f { color: #bcd0ff; }
+.caret { display: inline-block; width: .55em; height: 1.05em; background: var(--tape); vertical-align: -0.16em; }
+.obj { position: absolute; width: 400px; background: var(--paper-2); color: var(--ink); border: 4px solid var(--ink); font: 500 26px/1.5 var(--mono); padding: 0 0 16px; box-shadow: 12px 12px 0 rgba(0,0,0,.55); }
+.obj h4 { font: 400 34px/1 var(--display); letter-spacing: .06em; text-transform: uppercase; background: var(--ink); color: var(--paper); padding: 12px 18px; margin-bottom: 12px; }
+.obj p { padding: 2px 18px; white-space: pre; }
+.obj p span { transition: none; }
+.row { position: absolute; left: 0; width: 100%; height: 76px; display: flex; align-items: center; font: 500 30px/1 var(--mono); border-bottom: 3px solid var(--ink); background: var(--paper-2); }
+.row > div { padding: 0 24px; }
+.cardlet { position: absolute; width: 540px; height: 250px; background: var(--paper-2); border: 4px solid var(--ink); padding: 26px 30px; box-shadow: 10px 10px 0 var(--ink); }
+.cardlet h5 { font: 400 46px/1 var(--display); text-transform: uppercase; letter-spacing: .03em; margin-bottom: 14px; }
+.cardlet p { font: 400 25px/1.4 var(--body); color: var(--ink-soft); }
+.cardlet b { color: var(--ink); font-weight: 600; }
+#hud { position: fixed; left: 12px; bottom: 12px; z-index: 200; font: 14px var(--mono); color: #fff; background: rgba(0,0,0,.6); padding: 6px 10px; display: flex; gap: 10px; align-items: center; }
+#hud input { width: 520px; }
+</style>
+</head>
+<body>
+<div id="stage">
+
+<!-- 1. Cold open -->
+<section class="scene night" data-start="0" data-end="11" id="s1">
+  <canvas class="abs" id="c1" width="1920" height="1080"></canvas>
+  <div class="center d" style="top:330px;font-size:170px;line-height:1.12" data-in="1.0" data-out="6.4" data-fx="up">Your data is<br>already a <span class="hl">graph</span>.</div>
+  <div class="center d" style="top:320px;font-size:190px;line-height:1.08" data-in="6.8" data-fx="slam">So why are you<br>still <span class="red">joining tables</span>?</div>
+</section>
+
+<!-- 2. The pain -->
+<section class="scene paper" data-start="11" data-end="27" id="s2">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">One question: who bought what, and where do they live?</div>
+  <div class="abs card" style="left:110px;top:170px;width:1120px;font-size:29px" data-in="0.6"><span data-type="1.0,9.0"><span class="k">SELECT</span> o.id, c.name, p.title, a.city
+<span class="k">FROM</span> orders o
+<span class="k">JOIN</span> customers c    <span class="k">ON</span> c.id = o.customer_id
+<span class="k">JOIN</span> order_items i  <span class="k">ON</span> i.order_id = o.id
+<span class="k">JOIN</span> products p     <span class="k">ON</span> p.id = i.product_id
+<span class="k">JOIN</span> addresses a    <span class="k">ON</span> a.id = c.address_id
+<span class="k">WHERE</span> o.status = <span class="s">'paid'</span>
+<span class="k">ORDER BY</span> o.total <span class="k">DESC</span>
+<span class="k">LIMIT</span> 3;</span><span class="caret" data-in="1.0" data-out="9.2" data-fx="none"></span></div>
+  <div class="abs d" style="left:1300px;top:210px;font-size:340px;color:var(--red)" id="joins">0</div>
+  <div class="abs d" style="left:1306px;top:540px;font-size:92px" data-in="3.0">joins</div>
+  <div class="abs" style="left:1306px;top:650px;width:520px;font:400 34px/1.35 var(--body);color:var(--ink-soft)" data-in="9.6" data-fx="up">You knew the shape of the answer.<br>You wrote plumbing anyway.</div>
+  <div class="abs" style="left:150px;top:850px;transform:rotate(-4deg)"><div class="stampbox" data-in="11.6" data-fx="stamp">There is a shorter way</div></div>
+</section>
+
+<!-- 3. Title -->
+<section class="scene tape" data-start="27" data-end="37" id="s3">
+  <svg class="abs" id="owl3" style="left:735px;top:50px" width="450" height="352" viewBox="0 0 600 470"></svg>
+  <div class="center d" style="top:455px;font-size:330px;letter-spacing:.04em" data-in="1.6" data-fx="slam">OWL</div>
+  <div class="center" style="top:850px;font:500 50px/1.2 var(--body)" data-in="2.6" data-fx="up">The object-graph database.</div>
+  <div class="center m" style="top:940px;font-size:28px;letter-spacing:.14em;text-transform:uppercase" data-in="3.6" data-fx="up">Written in Rust &nbsp;·&nbsp; its own engine &nbsp;·&nbsp; its own language</div>
+</section>
+
+<!-- 4. The dot -->
+<section class="scene night" data-start="37" data-end="60" id="s4">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">Follow a reference with a dot</div>
+  <div class="center m" style="top:190px;font-size:98px;font-weight:700"><span id="p1" style="color:var(--cream)">orders</span><span id="p2" style="color:var(--tape)">.customer</span><span id="p3" style="color:#9fd3a6">.name</span></div>
+  <svg class="abs" style="left:0;top:0" width="1920" height="1080" id="arrows4"></svg>
+  <div class="obj" style="left:150px;top:470px" id="o1"><h4>Order</h4><p>id:       <b>"o-1042"</b></p><p>status:   "paid"</p><p>total:    86</p><p id="o1c">customer: <b>→</b></p></div>
+  <div class="obj" style="left:760px;top:470px" id="o2"><h4>Customer</h4><p>id:    "chen"</p><p id="o2n">name:  <b>"Chen"</b></p><p>email: "chen@shop.test"</p><p id="o2a">address: <b>→</b></p></div>
+  <div class="obj" style="left:1370px;top:470px" id="o3"><h4>Address</h4><p>street: "14 Marina Rd"</p><p id="o3c">city:   <b>"Lagos"</b></p><p>country: "NG"</p></div>
+  <div class="center d" style="top:830px;font-size:92px" data-in="9.0" data-out="15.4" data-fx="up">A path you walk.</div>
+  <div class="center d" style="top:830px;font-size:92px" data-in="15.8" data-fx="up">Not a join you write.</div>
+  <div class="center m" style="top:960px;font-size:30px;color:#8a8698;letter-spacing:.06em" data-in="17.2">no JOIN &nbsp;·&nbsp; no ON &nbsp;·&nbsp; no foreign keys to keep in your head</div>
+</section>
+
+<!-- 5. The chain -->
+<section class="scene paper" data-start="60" data-end="86" id="s5">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">OQL: start from a collection, apply steps</div>
+  <div class="abs card" style="left:110px;top:180px;width:850px;height:420px;font-size:30px;line-height:1.9"><span data-type="1.0,2.0">orders</span>
+<span data-type="4.5,6.5">  .<span class="k">where</span> { .status == <span class="s">"paid"</span> }</span>
+<span data-type="9.5,11.0">  .<span class="k">sort</span> { .total <span class="k">desc</span> }</span>
+<span data-type="14.0,15.0">  .<span class="k">limit</span>(<span class="n">3</span>)</span>
+<span data-type="17.5,20.0">  .<span class="k">select</span> { id, who: <span class="f">.customer.name</span>, total }</span></div>
+  <div class="abs d" style="left:110px;top:650px;width:880px;font-size:66px">
+    <div class="abs" data-in="2.2" data-out="6.6" style="top:0">Every order.</div>
+    <div class="abs" data-in="6.9" data-out="11.2" style="top:0">Keep the paid ones.</div>
+    <div class="abs" data-in="11.5" data-out="15.2" style="top:0">Biggest first.</div>
+    <div class="abs" data-in="15.5" data-out="20.2" style="top:0">Top three.</div>
+    <div class="abs" data-in="20.5" style="top:0">Shape the answer.<br><span class="hl">Walk to the customer</span> on the way.</div>
+  </div>
+  <div class="abs" id="table5" style="left:1030px;top:180px;width:800px;height:620px"></div>
+  <div class="abs m" style="left:1030px;top:820px;font-size:26px;color:var(--ink-soft)" data-in="20.6">3 rows &nbsp;·&nbsp; one statement &nbsp;·&nbsp; reads top to bottom</div>
+</section>
+
+<!-- 6. Backwards and all the way down -->
+<section class="scene night" data-start="86" data-end="106" id="s6">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">Backwards, and all the way down</div>
+  <svg class="abs" style="left:0;top:0" width="1920" height="1080" id="svg6"></svg>
+  <div class="abs card" style="left:110px;top:830px;width:800px;font-size:28px" data-in="1.0"><span data-type="1.2,4.0">customers.<span class="k">select</span> { name, n: <span class="f">.orders</span>.<span class="k">count</span>() }</span></div>
+  <div class="abs" style="left:110px;top:950px;width:800px;font:400 27px/1.3 var(--body);color:#b9b4a4" data-in="4.4">Every reference can be followed backwards. Owl keeps the index.</div>
+  <div class="abs card" style="left:1010px;top:830px;width:800px;font-size:28px" data-in="9.0"><span data-type="9.2,11.6">categories.<span class="k">walk</span>(<span class="f">.children</span>).<span class="k">select</span> { name }</span></div>
+  <div class="abs" style="left:1010px;top:950px;width:800px;font:400 27px/1.3 var(--body);color:#b9b4a4" data-in="12.0">A tree, a chain of managers, a thread of replies: one step, any depth.</div>
+</section>
+
+<!-- 7. Blocks and functions -->
+<section class="scene paper" data-start="106" data-end="126" id="s7">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">Name a value once. Use it everywhere.</div>
+  <div class="abs card" style="left:110px;top:180px;width:880px;font-size:27px;line-height:1.7" data-in="0.6"><span data-type="1.0,7.5">customers {
+  <span class="f">paid</span>  = .orders.<span class="k">where</span> { .status == <span class="s">"paid"</span> }
+  <span class="f">spent</span> = paid.<span class="k">sum</span>(.total)
+
+  <span class="k">where</span>  { spent > <span class="n">80</span> }
+  <span class="k">select</span> { name, orders: paid.<span class="k">count</span>(), spent }
+}</span></div>
+  <div class="abs card" style="left:1030px;top:180px;width:780px;font-size:27px;line-height:1.7" data-in="9.0"><span data-type="9.4,14.0"><span class="k">fn</span> <span class="f">spent</span>(c: customers) {
+  c.orders
+   .<span class="k">where</span> { .status == <span class="s">"paid"</span> }
+   .<span class="k">sum</span>(.total)
+}
+
+customers.<span class="k">select</span> { name, <span class="f">spent</span>(*) }</span></div>
+  <div class="abs d" style="left:110px;top:640px;font-size:80px" data-in="7.8" data-fx="up">Queries that read<br>like the thought.</div>
+  <div class="abs d" style="left:1030px;top:640px;font-size:80px" data-in="14.4" data-fx="up">Functions that live<br><span class="hl">in the database</span>.</div>
+  <div class="abs m" style="left:1030px;top:860px;font-size:27px;color:var(--ink-soft)" data-in="15.6">written in OQL &nbsp;·&nbsp; chain like built-in steps</div>
+</section>
+
+<!-- 8. Rules -->
+<section class="scene night" data-start="126" data-end="141" id="s8">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">The rules live with the data</div>
+  <div class="abs card" style="left:110px;top:180px;width:900px;font-size:32px;line-height:1.6" data-in="0.5"><span data-type="0.8,5.0"><span class="k">schema</span> products {
+  id:    String <span class="k">unique</span>,
+  price: Integer <span class="k">check</span>(.price >= <span class="n">0</span>),
+  maker: <span class="k">Ref</span>(makers) <span class="k">on delete cascade</span>
+}</span></div>
+  <div class="abs card" style="left:110px;top:560px;width:900px;font-size:32px" data-in="5.6"><span data-type="5.8,7.8">products.<span class="k">insert</span> { id: <span class="s">"kettle"</span>, price: <span class="n">-5</span> }</span></div>
+  <div class="abs" style="left:330px;top:700px;transform:rotate(-6deg)"><div class="stampbox" style="background:rgba(16,15,21,.86)" data-in="8.4" data-fx="stamp">Refused</div></div>
+  <div class="abs d" style="left:1090px;top:220px;font-size:96px" data-in="9.2" data-fx="up">A bad write<br>never lands.</div>
+  <div class="abs" style="left:1090px;top:470px;width:720px;font:400 34px/1.45 var(--body);color:#b9b4a4" data-in="10.2" data-fx="up">Unique, checks, references, cascades.<br>One statement is atomic.<br>A <span class="m" style="color:var(--tape)">transaction { … }</span> makes several succeed or fail together.</div>
+</section>
+
+<!-- 9. Vectors -->
+<section class="scene paper" data-start="141" data-end="154" id="s9">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">Find rows by what they are about</div>
+  <canvas class="abs" id="c9" width="1000" height="760" style="left:860px;top:160px"></canvas>
+  <div class="abs card" style="left:110px;top:200px;width:700px;font-size:30px;line-height:1.6" data-in="0.5"><span data-type="0.8,4.6">docs
+  .<span class="k">where</span> { .lang == <span class="s">"en"</span> }
+  .<span class="k">nearest</span> { field: <span class="f">.about</span>,
+             query: <span class="n">$q</span>, k: <span class="n">3</span> }</span></div>
+  <div class="abs d" style="left:110px;top:520px;font-size:92px" data-in="5.0" data-fx="up">Vector search,<br>built in.</div>
+  <div class="abs" style="left:110px;top:740px;width:700px;font:400 34px/1.4 var(--body);color:var(--ink-soft)" data-in="6.4" data-fx="up">Filter first, then find the nearest. Same language, same database, same transaction.</div>
+</section>
+
+<!-- 10. Durability -->
+<section class="scene night" data-start="154" data-end="176" id="s10">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.3">We crash it on purpose</div>
+  <canvas class="abs" id="c10" width="1920" height="300" style="left:0;top:170px"></canvas>
+  <div class="abs m" style="left:110px;top:500px;font-size:28px;letter-spacing:.14em;color:#8a8698">SIMULATED CRASHES</div>
+  <div class="abs d" style="left:104px;top:535px;font-size:300px;color:var(--cream)" id="crashes">0</div>
+  <div class="abs m" style="left:1010px;top:500px;font-size:28px;letter-spacing:.14em;color:#8a8698">ACKNOWLEDGED WRITES LOST</div>
+  <div class="abs d" style="left:1004px;top:535px;font-size:300px;color:var(--tape)">0</div>
+  <div class="abs" style="left:110px;top:880px;width:1700px;font:400 34px/1.4 var(--body);color:#b9b4a4" data-in="9.0" data-fx="up">Every commit is checksummed and synced to a log before it is acknowledged. A simulator kills the machine mid-write, tears pages, reorders the disk, and then checks what came back.</div>
+  <div class="abs m" style="left:110px;top:1000px;font-size:26px;letter-spacing:.1em;color:var(--tape)" data-in="13.0">1,359 TESTS &nbsp;·&nbsp; ITS OWN STORAGE ENGINE &nbsp;·&nbsp; NO OTHER DATABASE UNDERNEATH</div>
+</section>
+
+<!-- 11. Everywhere -->
+<section class="scene paper" data-start="176" data-end="194" id="s11">
+  <div class="abs tag" style="left:110px;top:70px" data-in="0.3">One engine, wherever you need it</div>
+  <div class="cardlet" style="left:110px;top:170px" data-in="1.0" data-fx="up"><h5>In your browser</h5><p>The whole engine in a tab, <b>under 1 MB</b> on the wire. Try it with nothing to install.</p></div>
+  <div class="cardlet" style="left:690px;top:170px" data-in="2.6" data-fx="up"><h5>As a server</h5><p>One binary over HTTP. Transactions, backups, and <b>safe retries</b> with idempotency keys.</p></div>
+  <div class="cardlet" style="left:1270px;top:170px" data-in="4.2" data-fx="up"><h5>On object storage</h5><p>Keep the database in a bucket. <b>One writer, any number of readers</b>, take-over when one fails.</p></div>
+  <div class="cardlet" style="left:110px;top:470px" data-in="5.8" data-fx="up"><h5>From your language</h5><p><b>Go, Python, TypeScript, Rust.</b> Typed functions generated from your queries.</p></div>
+  <div class="cardlet" style="left:690px;top:470px" data-in="7.4" data-fx="up"><h5>For AI assistants</h5><p>A built-in <b>MCP endpoint</b>: describe, check, explain, query. Read-only by design.</p></div>
+  <div class="cardlet" style="left:1270px;top:470px" data-in="9.0" data-fx="up"><h5>Checked before it runs</h5><p>Ask what a query <b>takes and gives</b> without running it. Typos are caught with the nearest name.</p></div>
+  <div class="center d" style="top:790px;font-size:104px" data-in="11.0" data-fx="slam">Same data. Same language. <span class="hl">Everywhere.</span></div>
+</section>
+
+<!-- 12. Honesty -->
+<section class="scene night" data-start="194" data-end="204" id="s12">
+  <div class="abs tag" style="left:110px;top:80px" data-in="0.2">And what Owl is not, today</div>
+  <div class="abs d" style="left:110px;top:190px;font-size:104px" data-in="0.8" data-fx="up">One machine writes.</div>
+  <div class="abs d" style="left:110px;top:320px;font-size:104px" data-in="2.0" data-fx="up">It is not all of SQL.</div>
+  <div class="abs d" style="left:110px;top:450px;font-size:104px" data-in="3.2" data-fx="up">It is young.</div>
+  <div class="abs d" style="left:110px;top:660px;font-size:132px;color:var(--tape)" data-in="4.8" data-fx="slam">We publish the list.</div>
+  <div class="abs m" style="left:114px;top:830px;font-size:36px;color:#b9b4a4" data-in="6.0">owldb.tech/matrix — every feature, checked against Postgres and MongoDB</div>
+</section>
+
+<!-- 13. Close -->
+<section class="scene tape" data-start="204" data-end="216" id="s13">
+  <svg class="abs" id="owl13" style="left:760px;top:60px" width="400" height="313" viewBox="0 0 600 470"></svg>
+  <div class="center d" style="top:380px;font-size:150px" data-in="0.8" data-fx="slam">Query your data<br>the way you think about it.</div>
+  <div class="center m" style="top:760px;font-size:84px;font-weight:800" data-in="3.4" data-fx="up">owldb.tech</div>
+  <div class="center" style="top:890px;font:500 38px/1.2 var(--body)" data-in="4.6" data-fx="up">Try it in your browser. Nothing to install.</div>
+  <div class="center m" style="top:970px;font-size:24px;letter-spacing:.16em" data-in="5.6">MIT LICENSED &nbsp;·&nbsp; WRITTEN IN RUST</div>
+</section>
+
+<div id="grain"></div>
+<div id="bar"></div>
+</div>
+<div id="hud"><button id="play">play</button><input id="scrub" type="range" min="0" max="216" step="0.01" value="0"><span id="clock">0.0</span></div>
+
+<script>
+const DURATION = 216;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const ease = x => 1 - Math.pow(1 - clamp(x), 3);
+const easeIO = x => { x = clamp(x); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const lerp = (a, b, p) => a + (b - a) * p;
+const $ = id => document.getElementById(id);
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+// Typed text: every character is its own span, so nothing moves as it appears.
+document.querySelectorAll('[data-type]').forEach(el => {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const texts = []; while (walker.nextNode()) texts.push(walker.currentNode);
+  el._chars = [];
+  texts.forEach(node => {
+    const frag = document.createDocumentFragment();
+    [...node.textContent].forEach(ch => { const s = document.createElement('span'); s.textContent = ch; frag.appendChild(s); el._chars.push(s); });
+    node.replaceWith(frag);
+  });
+  const [a, b] = el.dataset.type.split(',').map(Number); el._a = a; el._b = b;
+});
+
+function owl(svg, open, look) {
+  // Two eyes that are also two nodes joined. `open` 0..1, `look` -1..1.
+  const r = 150 * ease(open), pr = 46, dx = look * 34;
+  svg.innerHTML = `
+    <circle cx="170" cy="190" r="${r}" fill="#f1ecdc"/><circle cx="430" cy="190" r="${r}" fill="#f1ecdc"/>
+    <circle cx="${170 + dx}" cy="190" r="${pr * clamp(open * 1.4 - .4)}" fill="#14120f"/>
+    <circle cx="${430 + dx}" cy="190" r="${pr * clamp(open * 1.4 - .4)}" fill="#14120f"/>
+    <path d="M300 ${330} l46 62 l-46 62 l-46 -62 z" fill="#14120f" opacity="${clamp(open * 2 - 1)}"/>`;
+}
+
+const custom = {};
+
+// 1. A field of objects that find each other.
+const N1 = (() => { const r = rng(7); return Array.from({ length: 46 }, () => ({ x: r() * 1920, y: r() * 1080, a: r() * 6.28, v: 6 + r() * 10, at: r() * 4 })); })();
+custom.s1 = lt => {
+  const c = $('c1').getContext('2d'); c.clearRect(0, 0, 1920, 1080);
+  const pts = N1.map(n => ({ x: n.x + Math.cos(n.a) * n.v * lt, y: n.y + Math.sin(n.a) * n.v * lt, o: clamp((lt - n.at) / .6) }));
+  const reach = 300 * ease((lt - 1.5) / 6);
+  c.lineWidth = 2;
+  for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+    const d = Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y);
+    if (d < reach) { c.strokeStyle = `rgba(242,194,48,${.5 * (1 - d / reach) * pts[i].o * pts[j].o})`; c.beginPath(); c.moveTo(pts[i].x, pts[i].y); c.lineTo(pts[j].x, pts[j].y); c.stroke(); }
+  }
+  pts.forEach(p => { c.fillStyle = `rgba(241,236,220,${.55 * p.o})`; c.beginPath(); c.arc(p.x, p.y, 7, 0, 6.3); c.fill(); });
+  c.fillStyle = 'rgba(16,15,21,.30)'; c.fillRect(0, 0, 1920, 1080);
+};
+
+// 2. The joins are counted as they are typed.
+custom.s2 = lt => {
+  const typed = document.querySelector('#s2 [data-type]');
+  const shown = typed._chars.filter(s => s.style.visibility !== 'hidden').map(s => s.textContent).join('');
+  const n = (shown.match(/JOIN/g) || []).length;
+  $('joins').textContent = n; $('joins').style.opacity = lt > 2.6 ? 1 : 0;
+  $('joins').style.transform = `scale(${1 + .12 * Math.max(0, 1 - ((lt * 1.0) % 1.75))})`; $('joins').style.transformOrigin = '0 50%';
+};
+
+custom.s3 = lt => owl($('owl3'), lt / 1.4, Math.sin((lt - 3) * 1.2) * clamp((lt - 3) / 1));
+custom.s13 = lt => owl($('owl13'), lt / 1.0, Math.sin(lt * 1.1) * .8);
+
+// 4. The path lights up the objects it walks through.
+custom.s4 = lt => {
+  const steps = [[1.0, 2.2], [3.4, 5.0], [6.0, 7.4]];
+  ['p1', 'p2', 'p3'].forEach((id, i) => { const full = $(id).dataset.full || ($(id).dataset.full = $(id).textContent); const p = clamp((lt - steps[i][0]) / (steps[i][1] - steps[i][0])); $(id).textContent = full.slice(0, Math.round(full.length * p)); });
+  const on = [clamp((lt - 1.4) / .6), clamp((lt - 4.2) / .6), clamp((lt - 11.0) / .6)];
+  ['o1', 'o2', 'o3'].forEach((id, i) => { const e = $(id); e.style.opacity = lerp(.22, 1, ease(on[i])); e.style.transform = `translateY(${(1 - ease(on[i])) * 26}px)`; });
+  $('o1c').style.background = lt > 3.6 ? 'var(--tape)' : 'none';
+  $('o2n').style.background = lt > 6.6 ? '#9fd3a6' : 'none';
+  $('o2a').style.background = lt > 10.4 && lt < 15 ? 'var(--tape)' : 'none';
+  $('o3c').style.background = lt > 11.8 && lt < 15 ? '#9fd3a6' : 'none';
+  const a1 = ease((lt - 3.6) / .9), a2 = ease((lt - 10.4) / .9);
+  const arrow = (x1, y1, x2, y2, p) => p <= 0 ? '' : `<line x1="${x1}" y1="${y1}" x2="${lerp(x1, x2, p)}" y2="${lerp(y1, y2, p)}" stroke="#f2c230" stroke-width="8"/>` + (p > .97 ? `<path d="M${x2} ${y2} l-26 -16 v32 z" fill="#f2c230"/>` : '');
+  $('arrows4').innerHTML = arrow(552, 668, 756, 590, a1) + arrow(1162, 706, 1366, 590, a2);
+  // A second, longer path, to show the dot keeps going.
+  if (lt > 9.6 && lt < 15.2) { const p = clamp((lt - 9.8) / 1.4), full = '.address.city'; $('p3').textContent = full.slice(0, Math.round(full.length * p)); }
+};
+
+// 5. A table that changes as each step is typed.
+const ROWS5 = [
+  { id: 'o-1', st: 'paid', tot: 120, who: 'Chen' }, { id: 'o-2', st: 'pending', tot: 40, who: 'Ada' },
+  { id: 'o-3', st: 'paid', tot: 86, who: 'Tunde' }, { id: 'o-4', st: 'cancelled', tot: 15, who: 'Chen' },
+  { id: 'o-5', st: 'paid', tot: 310, who: 'Ada' }, { id: 'o-6', st: 'paid', tot: 54, who: 'Maya' }];
+(() => {
+  const t = $('table5');
+  t.innerHTML = `<div class="row" style="top:0;background:var(--ink);color:var(--paper);font-weight:700" id="head5"></div>` + ROWS5.map((r, i) => `<div class="row" id="r5${i}"></div>`).join('');
+})();
+custom.s5 = lt => {
+  const slot = [[0, 1, 2, 3, 4, 5], [0, null, 1, null, 2, 3], [1, null, 2, null, 0, 3], [1, null, 2, null, 0, null]];
+  const times = [2.0, 6.8, 11.4, 15.4];
+  const sel = ease((lt - 20.4) / .6);
+  $('head5').innerHTML = sel < .5 ? `<div style="width:170px">id</div><div style="width:280px">status</div><div style="width:150px">total</div><div>customer</div>` : `<div style="width:170px">id</div><div style="width:330px;color:var(--tape)">who</div><div>total</div>`;
+  $('head5').style.opacity = clamp((lt - 1.6) / .4);
+  ROWS5.forEach((r, i) => {
+    let y = 0, o = 0, stage = -1;
+    times.forEach((tm, k) => { if (lt >= tm) stage = k; });
+    if (stage >= 0) {
+      const cur = slot[stage][i], prev = stage > 0 ? slot[stage - 1][i] : cur;
+      const p = easeIO((lt - times[stage]) / .9);
+      const cy = cur === null ? (prev === null ? 0 : prev) : cur, py = prev === null ? cy : prev;
+      y = lerp(py, cy, p) * 76 + 76;
+      const co = cur === null ? 0 : 1, po = stage === 0 ? 0 : (prev === null ? 0 : 1);
+      o = lerp(po, co, clamp((lt - times[stage]) / .5));
+      if (stage === 0) y = cy * 76 + 76 + (1 - ease((lt - times[0] - i * .08) / .5)) * 30, o = clamp((lt - times[0] - i * .08) / .4);
+    }
+    const e = $('r5' + i); e.style.top = y + 'px'; e.style.opacity = o;
+    const mark = r.st === 'paid' ? '' : (lt > 6.2 ? 'color:var(--red);text-decoration:line-through' : '');
+    e.innerHTML = sel < .5 ? `<div style="width:170px">${r.id}</div><div style="width:280px;${mark}">${r.st}</div><div style="width:150px">${r.tot}</div><div>→ ${r.who.toLowerCase()}</div>` : `<div style="width:170px">${r.id}</div><div style="width:330px"><span class="hl">"${r.who}"</span></div><div>${r.tot}</div>`;
+  });
+};
+
+// 6. A reference followed backwards, and a tree walked to any depth.
+custom.s6 = lt => {
+  let s = '';
+  const box = (x, y, w, h, label, fill, o, ink) => `<g opacity="${o}"><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}" stroke="#14120f" stroke-width="4"/><text x="${x + w / 2}" y="${y + h / 2 + 11}" text-anchor="middle" font-family="JetBrains Mono" font-weight="600" font-size="30" fill="${ink || '#14120f'}">${label}</text></g>`;
+  // Left: three orders point at one customer; the light travels back along them.
+  s += box(110, 400, 260, 90, 'chen', '#f2c230', clamp(lt / .5));
+  [0, 1, 2].forEach(i => {
+    const y = 210 + i * 190, o = clamp((lt - .6 - i * .25) / .5);
+    s += box(620, y, 290, 90, 'order o-' + (i + 1), '#f4eedd', o);
+    s += `<line x1="620" y1="${y + 45}" x2="374" y2="445" stroke="#5c5646" stroke-width="4" opacity="${o}"/>`;
+    const p = easeIO((lt - 4.2 - i * .5) / 1.3);
+    if (p > 0 && p < 1) s += `<circle cx="${lerp(374, 620, p)}" cy="${lerp(445, y + 45, p)}" r="14" fill="#f2c230"/>`;
+    if (p >= 1) s += `<rect x="614" y="${y - 6}" width="302" height="102" fill="none" stroke="#f2c230" stroke-width="7"/>`;
+  });
+  if (lt > 6.2) s += `<text x="240" y="560" text-anchor="middle" font-family="Anton" font-size="62" fill="#f2c230">3 ORDERS</text>`;
+  // Right: a tree that opens level by level.
+  const levels = [[['shop', 1410]], [['home', 1210], ['garden', 1610]], [['kitchen', 1110], ['bath', 1310], ['tools', 1610]], [['kettles', 1030], ['pans', 1200], ['spades', 1610]]];
+  const parent = [[], [0, 0], [0, 0, 1], [0, 0, 2]];
+  levels.forEach((lv, d) => lv.forEach(([name, x], i) => {
+    const o = ease((lt - 12.0 - d * 1.3 - i * .12) / .5), y = 200 + d * 150;
+    if (d > 0) s += `<line x1="${x}" y1="${y}" x2="${levels[d - 1][parent[d][i]][1]}" y2="${y - 80}" stroke="#f2c230" stroke-width="4" opacity="${o}"/>`;
+    s += box(x - 82, y, 164, 70, name, d === 0 ? '#f2c230' : '#f4eedd', o);
+  }));
+  $('svg6').innerHTML = s;
+};
+
+// 9. Points in space, and the three nearest to the one asked about.
+const P9 = (() => { const r = rng(21); return Array.from({ length: 70 }, () => ({ x: 60 + r() * 880, y: 50 + r() * 660 })); })();
+custom.s9 = lt => {
+  const c = $('c9').getContext('2d'); c.clearRect(0, 0, 1000, 760);
+  const q = { x: 520, y: 380 };
+  const near = P9.map((p, i) => [Math.hypot(p.x - q.x, p.y - q.y), i]).sort((a, b) => a[0] - b[0]).slice(0, 3);
+  P9.forEach((p, i) => { const o = clamp((lt - .4 - i * .02) / .4); c.fillStyle = `rgba(20,18,15,${.75 * o})`; c.beginPath(); c.arc(p.x, p.y, 9, 0, 6.3); c.fill(); });
+  const qo = ease((lt - 4.2) / .5);
+  const ring = ease((lt - 4.8) / 1.6) * (near[2][0] + 14);
+  c.strokeStyle = 'rgba(196,67,44,.85)'; c.lineWidth = 4; c.setLineDash([12, 10]); c.beginPath(); c.arc(q.x, q.y, ring, 0, 6.3); if (lt > 4.8) c.stroke(); c.setLineDash([]);
+  near.forEach(([d, i], k) => { const p = ease((lt - 6.2 - k * .35) / .5); if (p <= 0) return; const t = P9[i];
+    c.strokeStyle = '#14120f'; c.lineWidth = 5; c.beginPath(); c.moveTo(q.x, q.y); c.lineTo(lerp(q.x, t.x, p), lerp(q.y, t.y, p)); c.stroke();
+    c.fillStyle = '#f2c230'; c.strokeStyle = '#14120f'; c.beginPath(); c.arc(t.x, t.y, 9 + 11 * p, 0, 6.3); c.fill(); c.stroke(); });
+  c.fillStyle = '#c4432c'; c.strokeStyle = '#14120f'; c.lineWidth = 5; c.beginPath(); c.arc(q.x, q.y, 22 * qo, 0, 6.3); c.fill(); if (qo > 0) c.stroke();
+  if (qo > .9) { c.fillStyle = '#14120f'; c.font = '700 30px "JetBrains Mono"'; c.fillText('$q', q.x + 30, q.y - 22); }
+};
+
+// 10. Log frames go by; the machine is killed again and again; the count of losses stays at nought.
+const CRASH_AT = [2.4, 3.6, 4.5, 5.2, 5.8, 6.3, 6.7, 7.0, 7.3, 7.55, 7.8];
+custom.s10 = lt => {
+  const c = $('c10').getContext('2d'); c.clearRect(0, 0, 1920, 300);
+  const since = Math.min(...CRASH_AT.map(t => lt >= t ? lt - t : 9));
+  const flash = since < .22;
+  const off = (lt * 260) % 150;
+  for (let i = -1; i < 14; i++) {
+    const x = i * 150 + off, done = x > 900;
+    c.fillStyle = done ? '#f2c230' : '#1b1a23'; c.strokeStyle = done ? '#f2c230' : '#4a4858'; c.lineWidth = 4;
+    c.fillRect(x, 90, 120, 120); c.strokeRect(x, 90, 120, 120);
+    c.fillStyle = done ? '#14120f' : '#8a8698'; c.font = '700 24px "JetBrains Mono"'; c.fillText(done ? 'synced' : 'commit', x + 14, 160);
+  }
+  c.fillStyle = '#f1ecdc'; c.fillRect(898, 40, 6, 220); c.font = '700 24px "JetBrains Mono"'; c.fillText('on disk →', 920, 60);
+  if (flash) { c.fillStyle = `rgba(196,67,44,${.75 * (1 - since / .22)})`; c.fillRect(0, 0, 1920, 300); c.fillStyle = '#f1ecdc'; c.font = '400 150px Anton'; c.fillText('CRASH', 720 + (since * 300 % 16), 215); }
+  const n = Math.round(3000 * easeIO((lt - 2.2) / 7.4));
+  $('crashes').textContent = n.toLocaleString('en-US');
+  $('s10').style.transform = flash ? `translate(${Math.sin(lt * 190) * 7}px, ${Math.cos(lt * 170) * 5}px)` : 'none';
+};
+
+function fx(el, lt) {
+  const a = parseFloat(el.dataset.in), b = el.dataset.out ? parseFloat(el.dataset.out) : null, kind = el.dataset.fx || 'fade';
+  let o = 1, tf = '';
+  if (kind === 'none') o = lt >= a ? 1 : 0;
+  else if (kind === 'stamp') { const p = clamp((lt - a) / .16); o = lt >= a ? 1 : 0; tf = `scale(${lerp(2.4, 1, p * p)})`; }
+  else if (kind === 'slam') { const p = ease((lt - a) / .35); o = clamp((lt - a) / .12); tf = `scale(${lerp(1.35, 1, p)})`; }
+  else if (kind === 'up') { const p = ease((lt - a) / .6); o = p; tf = `translateY(${(1 - p) * 44}px)`; }
+  else o = ease((lt - a) / .5);
+  if (b !== null) o *= 1 - clamp((lt - b) / .35);
+  el.style.opacity = o; el.style.transform = tf;
+}
+
+const scenes = [...document.querySelectorAll('.scene')].map(el => ({ el, a: +el.dataset.start, b: +el.dataset.end, fxs: [...el.querySelectorAll('[data-in]')], typed: [...el.querySelectorAll('[data-type]')] }));
+function setTime(t) {
+  t = clamp(t, 0, DURATION - 0.001);
+  scenes.forEach(s => {
+    const on = t >= s.a && t < s.b; s.el.style.display = on ? 'block' : 'none'; if (!on) return;
+    const lt = t - s.a;
+    // A short cut-in at each scene's start, and a dip at the very end of the film.
+    s.el.style.opacity = s.b === DURATION ? 1 - clamp((lt - (s.b - s.a - 1.2)) / 1.0) : 1;
+    s.typed.forEach(el => { const n = Math.round(el._chars.length * clamp((lt - el._a) / (el._b - el._a))); el._chars.forEach((c, i) => c.style.visibility = i < n ? 'visible' : 'hidden'); });
+    s.fxs.forEach(el => fx(el, lt));
+    if (custom[s.el.id]) custom[s.el.id](lt);
+  });
+  $('bar').style.width = (t / DURATION * 1920) + 'px';
+  return t;
+}
+window.setTime = setTime; window.DURATION = DURATION;
+
+// What is said over each part: used for a spoken track, and as the script.
+window.NARRATION = [
+  [0.6, "Your data is already a graph. Orders point at customers. Customers point at addresses."],
+  [6.8, "So why are you still joining tables?"],
+  [11.6, "One simple question, and you are writing plumbing. Four joins, to say something you already knew the shape of."],
+  [22.6, "There is a shorter way."],
+  [28.4, "This is Owl. The object graph database. Written in Rust, with its own engine and its own language."],
+  [38.0, "In Owl, a reference is part of the data. So you follow it with a dot. Orders, dot customer, dot name."],
+  [46.6, "Keep going. Address. City. It is a path you walk, not a join you write."],
+  [61.0, "The language is called O Q L. Start from a collection, and apply steps."],
+  [66.8, "Keep the paid ones. Biggest first. Top three."],
+  [78.0, "Then shape the answer, and walk to the customer on the way. It reads top to bottom, like the thought."],
+  [87.0, "Every reference can be followed backwards too. A customer's orders are just there. Owl keeps the index."],
+  [95.5, "And with walk, one step follows a relationship to any depth. Trees, managers, threads."],
+  [107.0, "In a block, you name a value once, and use it everywhere."],
+  [115.4, "Functions are written in the same language, and they live in the database."],
+  [127.0, "The rules live with the data. Unique. Checks. References. Cascades."],
+  [133.6, "A bad write is refused. It never lands."],
+  [142.0, "Vector search is built in. Filter first, then find the nearest. Same language, same transaction."],
+  [155.0, "And we crash it on purpose. A simulator kills the machine in the middle of a write, thousands of times."],
+  [163.6, "Acknowledged writes lost: zero. It is its own storage engine. There is no other database underneath."],
+  [177.0, "It runs in your browser, in under a megabyte. As a server. On object storage, with one writer and any number of readers."],
+  [185.6, "From Go, Python, TypeScript and Rust. And for A I assistants, out of the box."],
+  [194.6, "Here is what Owl is not, today. One machine writes. It is not all of S Q L. It is young. We publish the list."],
+  [204.8, "Owl. Query your data the way you think about it. Try it now, at owl D B dot tech."],
+];
+
+// Preview: fit the window, play in real time, scrub. A renderer calls setTime itself.
+const render = location.search.includes('render');
+function fit() { const k = render ? 1 : Math.min(innerWidth / 1920, innerHeight / 1080); $('stage').style.transform = `scale(${k})`; }
+addEventListener('resize', fit); fit();
+if (render) $('hud').style.display = 'none';
+let playing = false, t0 = 0, base = +(new URLSearchParams(location.search).get('t') || 0);
+function tick() { if (playing) { const t = base + (performance.now() - t0) / 1000; if (t >= DURATION) playing = false; $('scrub').value = t; $('clock').textContent = setTime(t).toFixed(1); } requestAnimationFrame(tick); }
+$('play').onclick = () => { playing = !playing; t0 = performance.now(); base = +$('scrub').value; $('play').textContent = playing ? 'pause' : 'play'; };
+$('scrub').oninput = () => { playing = false; base = +$('scrub').value; $('clock').textContent = setTime(base).toFixed(1); };
+document.fonts.ready.then(() => { setTime(base); $('scrub').value = base; window.READY = true; });
+tick();
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Owl posters</title>
+<style>
+@font-face { font-family: "Anton"; src: url("../film/fonts/anton-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Lexend"; font-weight: 100 900; src: url("../film/fonts/lexend-latin-wght-normal.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 100 800; src: url("../film/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2"); }
+:root { --paper: #e9e0c9; --paper-2: #f4eedd; --ink: #14120f; --ink-soft: #5c5646; --tape: #f2c230; --red: #c4432c; --night: #100f15; --night-2: #1b1a23; --cream: #f1ecdc; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1200px; height: 675px; overflow: hidden; background: #000; }
+.p { position: absolute; inset: 0; display: none; overflow: hidden; font-family: "Lexend", sans-serif; }
+.p::after { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .30; mix-blend-mode: multiply;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1.1 .62'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.night { background: var(--night); color: var(--cream); } .paper { background: var(--paper); color: var(--ink); } .tape { background: var(--tape); color: var(--ink); }
+.a { position: absolute; }
+.d { font-family: "Anton", Impact, sans-serif; text-transform: uppercase; line-height: 1.08; letter-spacing: .01em; }
+.m { font-family: "JetBrains Mono", monospace; }
+.hl { background: var(--tape); color: var(--ink); padding: 0 .12em; }
+.tag { display: inline-block; font: 600 14px/1 "JetBrains Mono", monospace; letter-spacing: .16em; text-transform: uppercase; padding: 8px 11px; background: var(--ink); color: var(--paper); }
+.night .tag { background: var(--tape); color: var(--ink); }
+.brand { position: absolute; right: 44px; bottom: 36px; display: flex; align-items: center; gap: 12px; font: 700 20px/1 "JetBrains Mono", monospace; }
+.brand svg { width: 46px; height: 36px; }
+.card { background: var(--ink); color: var(--cream); padding: 24px 28px; font: 500 21px/1.7 "JetBrains Mono", monospace; white-space: pre; }
+.night .card { background: var(--night-2); border: 2px solid #34323f; }
+.k { color: var(--tape); } .s { color: #9fd3a6; } .n { color: #f0a58f; } .f { color: #bcd0ff; }
+</style>
+</head>
+<body>
+
+<!-- 1. The name -->
+<div class="p tape" id="p1">
+  <svg class="a" style="left:86px;top:132px" width="420" height="330" viewBox="0 0 600 470"><circle cx="170" cy="190" r="150" fill="#f1ecdc"/><circle cx="430" cy="190" r="150" fill="#f1ecdc"/><circle cx="196" cy="190" r="46" fill="#14120f"/><circle cx="456" cy="190" r="46" fill="#14120f"/><path d="M300 330 l46 62 l-46 62 l-46 -62 z" fill="#14120f"/></svg>
+  <div class="a d" style="left:560px;top:96px;font-size:230px;letter-spacing:.04em;line-height:1">OWL</div>
+  <div class="a" style="left:566px;top:352px;font:500 34px/1.2 Lexend">The object-graph database.</div>
+  <div class="a d" style="left:86px;top:478px;font-size:58px">Query your data the way you think about it.</div>
+  <div class="a m" style="left:88px;top:590px;font-size:17px;letter-spacing:.14em">WRITTEN IN RUST · ITS OWN ENGINE · ITS OWN LANGUAGE · MIT</div>
+  <div class="a m" style="right:44px;bottom:36px;font-size:26px;font-weight:800">owldb.tech</div>
+</div>
+
+<!-- 2. The dot against the join -->
+<div class="p paper" id="p2">
+  <div class="a tag" style="left:56px;top:48px">Same question, two databases</div>
+  <div class="a card" style="left:56px;top:100px;width:540px;font-size:16px;line-height:1.75;opacity:.92"><span class="k">SELECT</span> o.id, c.name, a.city
+<span class="k">FROM</span> orders o
+<span class="k">JOIN</span> customers c <span class="k">ON</span> c.id = o.customer_id
+<span class="k">JOIN</span> addresses a <span class="k">ON</span> a.id = c.address_id
+<span class="k">WHERE</span> o.status = <span class="s">'paid'</span>;</div>
+  <svg class="a" style="left:56px;top:100px" width="540" height="190"><line x1="14" y1="176" x2="526" y2="14" stroke="#c4432c" stroke-width="9"/></svg>
+  <div class="a card" style="left:56px;top:330px;width:1088px;font-size:25px;line-height:1.6;border-left:14px solid var(--tape)">orders.<span class="k">where</span> { .status == <span class="s">"paid"</span> }
+      .<span class="k">select</span> { id, <span class="f">.customer.name</span>, <span class="f">.customer.address.city</span> }</div>
+  <div class="a d" style="left:630px;top:112px;font-size:57px;line-height:1.2">A path you walk.<br><span class="hl">Not a join</span> you write.</div>
+  <div class="a" style="left:56px;top:500px;width:760px;font:400 23px/1.45 Lexend;color:var(--ink-soft)">In Owl a reference is part of the data, so a query follows it with a dot. Forwards, backwards, and to any depth.</div>
+  <div class="brand"><svg viewBox="0 0 600 470"><rect width="600" height="470" rx="90" fill="#14120f"/><circle cx="190" cy="200" r="120" fill="#f1ecdc"/><circle cx="410" cy="200" r="120" fill="#f1ecdc"/><circle cx="190" cy="200" r="40" fill="#14120f"/><circle cx="410" cy="200" r="40" fill="#14120f"/><path d="M300 310 l40 54 l-40 54 l-40 -54 z" fill="#f2c230"/></svg>owldb.tech</div>
+</div>
+
+<!-- 3. The language -->
+<div class="p night" id="p3">
+  <div class="a tag" style="left:56px;top:48px">OQL, the Owl query language</div>
+  <div class="a card" style="left:56px;top:104px;width:640px;font-size:23px;line-height:1.85">orders
+  .<span class="k">where</span> { .status == <span class="s">"paid"</span> }
+  .<span class="k">sort</span> { .total <span class="k">desc</span> }
+  .<span class="k">limit</span>(<span class="n">3</span>)
+  .<span class="k">select</span> { id, who: <span class="f">.customer.name</span>,
+            total }</div>
+  <div class="a d" style="left:744px;top:104px;font-size:84px">Reads top<br>to bottom.<br><span style="color:var(--tape)">Like the<br>thought.</span></div>
+  <div class="a m" style="left:56px;top:470px;width:640px;font-size:18px;line-height:1.9;color:#b9b4a4">where · select · sort · limit · group_by · having<br>count · sum · avg · walk · nearest · transaction<br>functions written in OQL, kept in the database</div>
+  <div class="brand" style="color:var(--cream)"><svg viewBox="0 0 600 470"><rect width="600" height="470" rx="90" fill="#f2c230"/><circle cx="190" cy="200" r="120" fill="#f1ecdc"/><circle cx="410" cy="200" r="120" fill="#f1ecdc"/><circle cx="190" cy="200" r="40" fill="#14120f"/><circle cx="410" cy="200" r="40" fill="#14120f"/><path d="M300 310 l40 54 l-40 54 l-40 -54 z" fill="#14120f"/></svg>owldb.tech</div>
+</div>
+
+<!-- 4. The crashes -->
+<div class="p night" id="p4">
+  <div class="a tag" style="left:56px;top:48px">We crash it on purpose</div>
+  <div class="a m" style="left:58px;top:124px;font-size:17px;letter-spacing:.16em;color:#8a8698">SIMULATED CRASHES</div>
+  <div class="a d" style="left:52px;top:136px;font-size:250px;line-height:1.1">3,000</div>
+  <div class="a m" style="left:698px;top:124px;font-size:17px;letter-spacing:.16em;color:#8a8698">ACKNOWLEDGED WRITES LOST</div>
+  <div class="a d" style="left:692px;top:136px;font-size:250px;line-height:1.1;color:var(--tape)">0</div>
+  <div class="a" style="left:900px;top:262px;transform:rotate(-8deg);border:7px solid var(--red);color:var(--red);font:400 62px/1 Anton;padding:8px 20px 12px;background:rgba(16,15,21,.9);letter-spacing:.03em">CRASH</div>
+  <div class="a" style="left:56px;top:452px;width:900px;font:400 23px/1.45 Lexend;color:#b9b4a4">Every commit is checksummed and synced to a log before it is acknowledged. A simulator kills the machine mid-write, tears pages and reorders the disk, then checks what came back.</div>
+  <div class="a m" style="left:58px;top:600px;font-size:16px;letter-spacing:.12em;color:var(--tape)">1,359 TESTS · ITS OWN STORAGE ENGINE · NO OTHER DATABASE UNDERNEATH</div>
+  <div class="brand" style="color:var(--cream)"><svg viewBox="0 0 600 470"><rect width="600" height="470" rx="90" fill="#f2c230"/><circle cx="190" cy="200" r="120" fill="#f1ecdc"/><circle cx="410" cy="200" r="120" fill="#f1ecdc"/><circle cx="190" cy="200" r="40" fill="#14120f"/><circle cx="410" cy="200" r="40" fill="#14120f"/><path d="M300 310 l40 54 l-40 54 l-40 -54 z" fill="#14120f"/></svg>owldb.tech</div>
+</div>
+
+<!-- 5. The browser -->
+<div class="p paper" id="p5">
+  <div class="a tag" style="left:56px;top:48px">Nothing to install</div>
+  <div class="a d" style="left:56px;top:88px;font-size:100px;line-height:1.22">A whole database<br>in a <span class="hl">browser tab</span>.</div>
+  <div class="a" style="left:56px;top:372px;width:560px;font:400 24px/1.45 Lexend;color:var(--ink-soft)">The same engine that runs the server, compiled for the browser. Under 1 MB on the wire. Write a schema, insert rows and query them without leaving the page.</div>
+  <div class="a" style="left:690px;top:356px;width:454px;border:4px solid var(--ink);background:var(--paper-2);box-shadow:10px 10px 0 var(--ink)">
+    <div style="background:var(--ink);color:var(--paper);font:600 14px/1 'JetBrains Mono';padding:11px 14px;letter-spacing:.06em">● ● ● &nbsp; owldb.tech/try</div>
+    <div class="m" style="padding:16px 18px;font-size:17px;line-height:1.7;white-space:pre">customers.<b>select</b> {
+  name, n: .orders.<b>count</b>()
+}
+<span style="color:var(--ink-soft)">→ { name: "Chen", n: 3 }</span></div>
+  </div>
+  <div class="a d" style="left:56px;top:566px;font-size:44px">Try it at <span class="m" style="font-weight:800;text-transform:none;font-size:38px">owldb.tech/try</span></div>
+  <div class="brand"><svg viewBox="0 0 600 470"><rect width="600" height="470" rx="90" fill="#14120f"/><circle cx="190" cy="200" r="120" fill="#f1ecdc"/><circle cx="410" cy="200" r="120" fill="#f1ecdc"/><circle cx="190" cy="200" r="40" fill="#14120f"/><circle cx="410" cy="200" r="40" fill="#14120f"/><path d="M300 310 l40 54 l-40 54 l-40 -54 z" fill="#f2c230"/></svg>owldb.tech</div>
+</div>
+
+<script>
+const n = new URLSearchParams(location.search).get('n') || '1';
+document.getElementById('p' + n).style.display = 'block';
+</script>
+</body>
+</html>
