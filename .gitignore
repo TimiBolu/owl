@@ -135,3 +135,8 @@ docs/reference_queries/sql/join-order-benchmark/
 
 # Claude Code session files
 .claude/
+
+# Build output of the explorer and rendered media
+owl_explorer/*.tsbuildinfo
+film/out/
+promo/*.png

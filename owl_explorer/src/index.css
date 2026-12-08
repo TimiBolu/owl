@@ -3,35 +3,176 @@
 @tailwind utilities;
 
 :root {
-  --background: 36 23% 95%;
-  --foreground: 20 10% 11%;
-  --card: 42 33% 98%;
-  --card-foreground: 20 10% 11%;
-  --primary: 28 30% 35%;
-  --primary-foreground: 40 43% 97%;
-  --secondary: 36 21% 90%;
-  --secondary-foreground: 20 10% 11%;
-  --muted: 36 18% 87%;
-  --muted-foreground: 30 7% 38%;
-  --accent: 35 36% 90%;
-  --accent-foreground: 22 12% 18%;
-  --border: 31 20% 78%;
-  --input: 30 22% 77%;
-  --ring: 27 40% 43%;
-  --radius: 0.65rem;
+  /* Core OwlDB brand palette (owldb.tech) */
+  --paper: #e9e0c9;
+  --paper-2: #f4eedd;
+  --ink: #14120f;
+  --ink-soft: #5c5646;
+  --tape: #f2c230;
+  --red: #c4432c;
+  --night: #100f15;
+  --night-2: #1b1a23;
+
+  /* Semantic theme tokens — Day (Paper) mode */
+  --bg: #e9e0c9;
+  --surface: #f4eedd;
+  --surface-2: #fbf7eb;
+  --surface-hover: #efe6cf;
+  --fg: #14120f;
+  --fg-muted: #5c5646;
+  --border: #14120f;
+  --border-subtle: rgba(20, 18, 15, 0.16);
+  --shadow-color: #14120f;
+  --code-bg: #14120f;
+  --code-fg: #efe7d2;
+  --code-muted: #9b937e;
+  --chip-bg: #f4eedd;
+  --grain-opacity: 0.22;
+
+  /* Syntax colors on Paper */
+  --syn-id: #c4432c;
+  --syn-ref: #9e321e;
+  --syn-date: #1b5e63;
+  --syn-str: #235c35;
+  --syn-num: #8a5600;
+  --syn-bool: #2b4c8c;
 }
 
-* {
-  @apply border-border;
+html.night {
+  /* Semantic theme tokens — Night (Owl Night) mode */
+  --bg: #100f15;
+  --surface: #1b1a23;
+  --surface-2: #242230;
+  --surface-hover: #292736;
+  --fg: #ece5d2;
+  --fg-muted: #9d9684;
+  --border: #3d3a4b;
+  --border-subtle: rgba(236, 229, 210, 0.12);
+  --shadow-color: #060609;
+  --code-bg: #0b0a0f;
+  --code-fg: #efe7d2;
+  --code-muted: #8f8873;
+  --chip-bg: #1b1a23;
+  --grain-opacity: 0.06;
+
+  /* Syntax colors on Night */
+  --syn-id: #f2c230;
+  --syn-ref: #f5b942;
+  --syn-date: #6ee7df;
+  --syn-str: #a7e3a1;
+  --syn-num: #f7c96b;
+  --syn-bool: #93c5fd;
 }
 
-body {
-  @apply bg-background text-foreground antialiased;
-  font-family: "Titillium Web", "Segoe UI", sans-serif;
-  background-image: radial-gradient(circle at 0% -15%, rgba(186, 164, 143, 0.28), transparent 36%),
-    radial-gradient(circle at 100% -10%, rgba(210, 198, 186, 0.35), transparent 30%);
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: "Lexend", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
 }
 
-.mono {
-  font-family: "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
+/* Subtle archival paper grain overlay (owldb.tech signature) */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  opacity: var(--grain-opacity);
+  mix-blend-mode: multiply;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1.1 .62'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Tactile OwlDB utilities */
+.owl-card {
+  background: var(--surface);
+  border: 2px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 4px 4px 0 var(--shadow-color);
+}
+
+.owl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 2px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: 2px 3px 0 var(--shadow-color);
+  transition: transform 0.1s ease, box-shadow 0.1s ease, background-color 0.12s ease;
+}
+.owl-btn:hover:not(:disabled) {
+  transform: translate(1px, 1.5px);
+  box-shadow: 1px 1.5px 0 var(--shadow-color);
+}
+.owl-btn:active:not(:disabled) {
+  transform: translate(2px, 3px);
+  box-shadow: 0 0 0 var(--shadow-color);
+}
+.owl-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.owl-btn-ink {
+  background: #14120f;
+  color: #f4eedd;
+  border-color: #14120f;
+  box-shadow: 2.5px 3px 0 #f2c230;
+}
+html.night .owl-btn-ink {
+  background: #f2c230;
+  color: #14120f;
+  border-color: #f2c230;
+  box-shadow: 2.5px 3px 0 #060609;
+}
+
+.owl-btn-tape {
+  background: #f2c230;
+  color: #14120f;
+  border-color: #14120f;
+  box-shadow: 2.5px 3px 0 var(--shadow-color);
+}
+
+/* Blinking owl eyes */
+@keyframes owl-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  96% { transform: scaleY(0.08); }
+}
+.owl-eye-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: owl-blink 5.5s infinite;
+}
+
+/* Marching dashed graph edges */
+@keyframes owl-march {
+  to { stroke-dashoffset: -18; }
+}
+.owl-edge-active {
+  stroke-dasharray: 6 5;
+  animation: owl-march 0.9s linear infinite;
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(92, 86, 70, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(92, 86, 70, 0.55);
 }
