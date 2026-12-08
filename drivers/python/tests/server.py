@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -71,6 +73,86 @@ def start(case: unittest.TestCase, schema: str = "") -> Client:
     if schema:
         db.script(schema)
     return db
+
+
+class Pair:
+    """A writer and a standby of one database kept in a directory that
+    stands for the object store, both real servers. `writer` and `standby`
+    are their addresses, and `stop`, `halt` and `resume` act on the
+    writer's process."""
+
+    LEASE = 1
+
+    def __init__(self, case: unittest.TestCase) -> None:
+        binary = server_binary()
+        if binary is None:
+            case.skipTest("no owl-server binary: run `cargo build -p owl-server` or set OWL_SERVER_BIN")
+        folder = tempfile.TemporaryDirectory()
+        case.addCleanup(folder.cleanup)
+        self._case, self._binary, self._folder = case, binary, folder.name
+        self.writer, self._writing = self._start("a", [])
+        self._wait(self.writer, lambda db: db.health())
+        self.standby, self._standing_by = self._start("b", ["--standby", "--refresh-seconds", "1"])
+        self._wait(self.standby, lambda db: db.health())
+
+    def _start(self, name: str, more: list[str]) -> tuple[str, subprocess.Popen]:
+        address = free_address()
+        server = subprocess.Popen([
+            self._binary,
+            "--data", os.path.join(self._folder, name, "db.owl"),
+            "--objects-dir", os.path.join(self._folder, "objects"),
+            "--databases-dir", os.path.join(self._folder, name, "more"),
+            "--replicate-wal",
+            "--lease-seconds", str(self.LEASE),
+            "--advertise", "http://" + address,
+            "--listen", address,
+            "--token", TOKEN,
+            "--max-gib", "1",
+            *more,
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._case.addCleanup(server.wait)
+        self._case.addCleanup(server.kill)
+        return "http://" + address, server
+
+    def _wait(self, url: str, ready, seconds: float = 30) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                with Client(url, TOKEN, timeout=2, follow_writer=False) as db:
+                    if ready(db) is not False:
+                        return
+            except OwlError:
+                pass
+            if time.monotonic() > deadline:
+                self._case.fail("%s was not ready in %d seconds" % (url, seconds))
+            time.sleep(0.05)
+
+    def stop(self) -> None:
+        """The writer is gone, with no word to anyone."""
+        self._writing.kill()
+        self._writing.wait()
+
+    def halt(self) -> None:
+        """The writer stops running, and does not know it."""
+        self._writing.send_signal(signal.SIGSTOP)
+
+    def resume(self) -> None:
+        self._writing.send_signal(signal.SIGCONT)
+
+    def taken_over(self) -> None:
+        """Waits until the standby says it is the writer."""
+        def named(db: Client) -> bool:
+            asking = http.client.HTTPConnection(self.standby.removeprefix("http://"), timeout=2)
+            try:
+                asking.request("GET", "/v1/writer", headers={"Authorization": "Bearer " + TOKEN})
+                answer = asking.getresponse()
+                return answer.status == 200 and json.loads(answer.read()).get("address") == self.standby
+            except OSError:
+                return False
+            finally:
+                asking.close()
+
+        self._wait(self.standby, named)
 
 
 class ServerCase(unittest.TestCase):

@@ -42,8 +42,11 @@ export interface Running {
   stop(): Promise<void>;
 }
 
-/** Run an owl-server on a free port over an empty database. */
-export async function startServer(binary: string): Promise<Running> {
+/**
+ * Run an owl-server on a free port over an empty database. It rolls back
+ * a transaction left untouched for `idleSeconds`.
+ */
+export async function startServer(binary: string, idleSeconds = 1): Promise<Running> {
   const folder = mkdtempSync(join(tmpdir(), "owl-ts-"));
   const url = `http://127.0.0.1:${await freePort()}`;
   const server: ChildProcess = spawn(
@@ -53,7 +56,7 @@ export async function startServer(binary: string): Promise<Running> {
       "--listen", url.slice("http://".length),
       "--token", TOKEN,
       "--max-gib", "1",
-      "--transaction-idle-seconds", "1",
+      "--transaction-idle-seconds", String(idleSeconds),
       "--backup-dir", join(folder, "backups"),
     ],
     { stdio: ["ignore", "inherit", "inherit"] },
@@ -161,4 +164,104 @@ export async function startProxy(target: string): Promise<Proxy> {
       server.closeAllConnections();
     });
   return proxy;
+}
+
+/**
+ * A writer and a standby of one database kept in a directory that stands
+ * for the object store, both real servers.
+ */
+export interface Pair {
+  /** The address of the server that starts as the writer. */
+  writer: string;
+  /** The address of the standby. */
+  standby: string;
+  /** The writer is gone, with no word to anyone. */
+  stop(): Promise<void>;
+  /** The writer stops running, and does not know it. */
+  halt(): void;
+  /** The halted writer runs again. */
+  resume(): void;
+  /** Waits until the standby says it is the writer. */
+  takenOver(): Promise<void>;
+  /** Both servers are gone, and their files with them. */
+  close(): Promise<void>;
+}
+
+/** The writer's lease, in seconds. The standby takes over after the writer has been silent for twice this. */
+const LEASE = 1;
+
+/** Run a writer and a standby on free ports over one empty database. */
+export async function startPair(binary: string): Promise<Pair> {
+  const folder = mkdtempSync(join(tmpdir(), "owl-ts-"));
+  const servers: ChildProcess[] = [];
+
+  const gone = async (server: ChildProcess): Promise<void> => {
+    if (server.exitCode !== null || server.signalCode !== null) return;
+    const exited = new Promise((done) => server.once("exit", done));
+    // A halted process is killed all the same.
+    server.kill("SIGKILL");
+    await exited;
+  };
+  const close = async (): Promise<void> => {
+    await Promise.all(servers.map(gone));
+    rmSync(folder, { recursive: true, force: true });
+  };
+  const start = async (name: string, more: string[]): Promise<[string, ChildProcess]> => {
+    const address = `127.0.0.1:${await freePort()}`;
+    const server = spawn(
+      binary,
+      [
+        "--data", join(folder, name, "db.owl"),
+        "--objects-dir", join(folder, "objects"),
+        "--replicate-wal",
+        "--lease-seconds", String(LEASE),
+        "--advertise", `http://${address}`,
+        "--listen", address,
+        "--token", TOKEN,
+        "--max-gib", "1",
+        ...more,
+      ],
+      { stdio: "ignore" },
+    );
+    servers.push(server);
+    return [`http://${address}`, server];
+  };
+  /** Ask `ready` of the server at `url` until it holds. */
+  const wait = async (url: string, ready: (db: Client) => Promise<boolean>): Promise<void> => {
+    const db = new Client(url, { token: TOKEN, timeoutMs: 2000, followWriter: false });
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (await ready(db).catch(() => false)) return;
+      if (Date.now() > deadline) throw new Error(`${url} was not ready in 30 seconds`);
+      await sleep(50);
+    }
+  };
+  const up = (db: Client): Promise<boolean> => db.health().then(() => true);
+
+  try {
+    const [writer, writing] = await start("a", []);
+    await wait(writer, up);
+    const [standby] = await start("b", ["--standby", "--refresh-seconds", "1"]);
+    await wait(standby, up);
+    return {
+      writer,
+      standby,
+      stop: () => gone(writing),
+      halt: () => void writing.kill("SIGSTOP"),
+      resume: () => void writing.kill("SIGCONT"),
+      takenOver: () =>
+        wait(standby, async () => {
+          const answer = await fetch(`${standby}/v1/writer`, {
+            headers: { Authorization: `Bearer ${TOKEN}` },
+            signal: AbortSignal.timeout(2000),
+          });
+          if (answer.status !== 200) return false;
+          return ((await answer.json()) as { address?: unknown } | null)?.address === standby;
+        }),
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }

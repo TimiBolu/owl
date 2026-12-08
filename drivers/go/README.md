@@ -359,8 +359,9 @@ The client does the same without being asked in two cases:
   transaction. So is a write with a key: a statement or insert outside a
   transaction, and a commit. The key is kept in the same commit as the
   write, so the new writer has it if it has the write, and makes the write
-  once either way. A script, a backup, a begin and a statement in a
-  transaction have no key and may have been run. They are not sent again:
+  once either way. Opening a transaction is sent again too, since it
+  writes nothing. A script, a backup and a statement in a transaction
+  have no key and may have been run. They are not sent again:
   the caller gets the error for which `owl.IsUnreachable` holds, and the
   next request goes to the new writer.
 

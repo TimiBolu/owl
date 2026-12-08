@@ -432,7 +432,8 @@ impl Client {
     /// new writer if it can be sent again safely. A read can, and so can a
     /// write with a key: the key is kept in the same commit as the write,
     /// so the new writer has it if it has the write, and makes the write
-    /// once either way. A script or a statement in a transaction has no
+    /// once either way. Opening a transaction is sent again too, since it
+    /// writes nothing. A script or a statement in a transaction has no
     /// key: its failure goes to the caller, and the next request goes to
     /// the new writer.
     pub async fn find_writer(&self) -> bool {
@@ -443,7 +444,10 @@ impl Client {
     /// rolls back and retries for you. A transaction left untouched for
     /// longer than the server's idle time is rolled back by the server.
     pub async fn begin(&self) -> Result<Transaction, Error> {
-        let opened: Opened = self.call(Method::POST, "/v1/transactions", Some(json!({}))).await?;
+        // Opening one writes nothing: if this server cannot be reached and
+        // another is the writer, it is opened there. One the lost server
+        // did open is rolled back by it when left idle.
+        let opened: Opened = self.request(Method::POST, "/v1/transactions", Some(&json!({})), None, Sent::READ).await.0?;
         Ok(Transaction::new(self.clone(), opened.transaction))
     }
 

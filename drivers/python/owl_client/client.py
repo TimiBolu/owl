@@ -251,7 +251,10 @@ class Client:
         """Open a transaction. Prefer `transaction`, which commits, rolls
         back and retries for you. A transaction left untouched for longer
         than the server's idle time is rolled back by the server."""
-        opened = self._call("POST", "/v1/transactions", {})
+        # Opening one writes nothing: if this server cannot be reached and
+        # another is the writer, it is opened there. One the lost server
+        # did open is rolled back by it when left idle.
+        opened = self._call("POST", "/v1/transactions", {}, again=True)
         return Transaction(self, opened["transaction"])
 
     def transaction(self, work: Callable[[Transaction], T]) -> T:

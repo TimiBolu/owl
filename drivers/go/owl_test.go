@@ -2,6 +2,7 @@ package owl_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -88,6 +90,116 @@ func start(t testing.TB) *owl.Client {
 		time.Sleep(20 * time.Millisecond)
 	}
 	return client
+}
+
+// pair is a writer and a standby of one database kept in a directory that
+// stands for the object store, both real servers. writer and standby are
+// their addresses, and stop, halt and resume act on the writer's process.
+type pair struct {
+	t       *testing.T
+	writer  string
+	standby string
+	writing *exec.Cmd
+}
+
+// startPair runs the writer, waits for it, and then runs the standby. Both
+// hold the writer's lease for one second, so a take-over is quick.
+func startPair(t *testing.T) *pair {
+	t.Helper()
+	binary := serverBinary(t)
+	folder := t.TempDir()
+	run := func(name string, more ...string) (string, *exec.Cmd) {
+		address := freeAddress(t)
+		server := exec.Command(binary, append([]string{
+			"--data", filepath.Join(folder, name, "db.owl"),
+			"--objects-dir", filepath.Join(folder, "objects"),
+			"--replicate-wal",
+			"--lease-seconds", "1",
+			"--advertise", "http://" + address,
+			"--listen", address,
+			"--token", token,
+			"--max-gib", "1",
+		}, more...)...)
+		if err := server.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			// A halted process is killed all the same.
+			_ = server.Process.Kill()
+			_, _ = server.Process.Wait()
+		})
+		return "http://" + address, server
+	}
+	servers := &pair{t: t}
+	servers.writer, servers.writing = run("a")
+	servers.wait(servers.writer, func() bool { return servers.asks(servers.writer, "/v1/health", nil) })
+	servers.standby, _ = run("b", "--standby", "--refresh-seconds", "1")
+	servers.wait(servers.standby, func() bool { return servers.asks(servers.standby, "/v1/health", nil) })
+	return servers
+}
+
+// asks sends one GET to a server and reports whether it answered with 200.
+// The answer is decoded into answer when that is not nil.
+func (p *pair) asks(server, path string, answer any) bool {
+	request, err := http.NewRequest(http.MethodGet, server+path, nil)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return false
+	}
+	return answer == nil || json.NewDecoder(response.Body).Decode(answer) == nil
+}
+
+// wait fails the test unless ready holds within 30 seconds.
+func (p *pair) wait(server string, ready func() bool) {
+	p.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			p.t.Fatalf("%s was not ready in 30 seconds", server)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// stop ends the writer, with no word to anyone.
+func (p *pair) stop() {
+	_ = p.writing.Process.Kill()
+	_, _ = p.writing.Process.Wait()
+}
+
+// halt stops the writer running, and the writer does not know it.
+func (p *pair) halt() {
+	p.t.Helper()
+	if err := p.writing.Process.Signal(syscall.SIGSTOP); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// resume lets a halted writer run again.
+func (p *pair) resume() {
+	p.t.Helper()
+	if err := p.writing.Process.Signal(syscall.SIGCONT); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// takenOver waits until the standby says it is the writer.
+func (p *pair) takenOver() {
+	p.t.Helper()
+	p.wait(p.standby, func() bool {
+		var named struct {
+			Address string `json:"address"`
+		}
+		return p.asks(p.standby, "/v1/writer", &named) && named.Address == p.standby
+	})
 }
 
 type Item struct {

@@ -111,7 +111,7 @@ db = Client("http://10.0.0.1:7878", token, servers=["http://10.0.0.2:7878"])
 ```
 
 - **The server says it is no longer the writer** (`lease_lapsed`). Nothing was done. The client asks it and then the other servers who the writer is, moves there, and sends the request again. A statement in a transaction does not move: a transaction lives on the server that opened it.
-- **The server does not answer.** The client asks the other servers. If one names a new writer the client moves there. A request that writes nothing is sent again, and so is a write with a key: the server keeps the key in the same commit as the write, so the new writer has the key if it has the write, and makes the write once either way. A script has no key, so its failure is raised and the next request goes to the new writer.
+- **The server does not answer.** The client asks the other servers. If one names a new writer the client moves there. A request that writes nothing is sent again, and so is a write with a key: the server keeps the key in the same commit as the write, so the new writer has the key if it has the write, and makes the write once either way. Opening a transaction is sent again too, since it writes nothing. A script has no key, so its failure is raised and the next request goes to the new writer.
 
 `db.url` is where the client talks now. `db.find_writer()` asks and moves when called, and `follow_writer=False` stops the client doing so by itself.
 

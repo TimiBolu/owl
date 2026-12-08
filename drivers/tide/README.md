@@ -47,3 +47,5 @@ owl_use_database(&mut db, "acme");
 ```
 
 A database kept in an object store has one writer, and a standby takes its place when it stops. `owl_find_writer` asks the server the client talks to who the writer is now, and moves the client there. It returns whether the client moved. Call it when a request fails with the code `lease_lapsed`, and send the request again. A write sent with `owl_query`, `owl_insert` or `owl_tx_commit` carries a key that the server keeps with the write, so the new writer makes it once however many times it arrives.
+
+When the server does not answer at all, point the client at another server of the database by setting `db.base_url`, call `owl_find_writer`, and send the request again. `examples/take_over.tide` does this against a real writer and standby, and `sh examples/take_over.sh` runs it, stopping the writer while it writes.

@@ -203,10 +203,11 @@ The client does this by itself in two cases:
   `check`, and a query marked `read_only` or `reads` outside a
   transaction) is then sent to the new writer. So is a write with a key:
   the key is kept in the same commit as the write, so the new writer has
-  it if it has the write, and makes the write once either way. A script,
-  a backup, `begin` and a statement in a transaction have no key and may
-  have been run: `Unreachable` is returned, and the next request goes to
-  the new writer.
+  it if it has the write, and makes the write once either way. Opening a
+  transaction is sent again too, since it writes nothing. A script, a
+  backup and a statement in a transaction have no key and may have been
+  run: `Unreachable` is returned, and the next request goes to the new
+  writer.
 
 `Builder::follow_writer(false)` turns this off. `find_writer()` still
 works when called.
@@ -395,8 +396,9 @@ the `code` inside the server's `problem`, and empty for any other failure:
 
 ## Testing
 
-The tests in `tests/server.rs` start a real server on a free port. Those
-in `tests/writer.rs` use stand-in servers and need none
+The tests in `tests/server.rs` start a real server on a free port, and
+those in `tests/take_over.rs` a writer and a standby that takes over from
+it. Those in `tests/writer.rs` use stand-in servers and need none
 (`cargo test -p owl-client --test writer`). Build the server first:
 
 ```bash

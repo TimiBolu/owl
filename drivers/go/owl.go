@@ -533,7 +533,10 @@ func (c *Client) Begin(ctx context.Context) (*Tx, error) {
 	var opened struct {
 		Transaction uint64 `json:"transaction"`
 	}
-	if err := c.call(ctx, http.MethodPost, "/v1/transactions", struct{}{}, &opened, how{}); err != nil {
+	// Opening one writes nothing: if this server cannot be reached and
+	// another is the writer, it is opened there. One the lost server did
+	// open is rolled back by it when left idle.
+	if err := c.call(ctx, http.MethodPost, "/v1/transactions", struct{}{}, &opened, how{again: true}); err != nil {
 		return nil, err
 	}
 	return &Tx{client: c, id: opened.Transaction}, nil

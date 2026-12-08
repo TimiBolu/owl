@@ -18,12 +18,15 @@ interface Order {
 const binary = serverBinary();
 const skip = binary ? false : "no owl-server binary: run `cargo build -p owl-server` or set OWL_SERVER_BIN";
 
-/** A new server with two customers and two orders, for each group of tests. */
-function shop(): () => Running {
+/**
+ * A new server with two customers and two orders, for each group of tests.
+ * It rolls back a transaction left untouched for `idleSeconds`.
+ */
+function shop(idleSeconds = 1): () => Running {
   let running: Running | undefined;
   before(async () => {
     if (!binary) return;
-    running = await startServer(binary);
+    running = await startServer(binary, idleSeconds);
     const { db } = running;
     await db.script(`
       schema customers { id: String, name: String, email: String unique }
@@ -290,6 +293,24 @@ describe("transactions", { skip }, () => {
     }
   });
 
+  test("an abandoned transaction is rolled back by the server", async () => {
+    const { db } = running();
+    const tx = await db.begin();
+    await tx.query(`orders.where { .id == "o1" }.delete`);
+    // The server was started with a one second idle limit.
+    await sleep(1800);
+    const failure = await failureOf(tx.commit());
+    assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
+    assert.deepEqual(await db.query(`orders.count()`), [{ count: 2 }]);
+  });
+});
+
+describe("callers at once", { skip }, () => {
+  // On a busy machine a transaction here can wait more than a second for
+  // its turn. The one second idle limit of the other groups would roll it
+  // back, and its commit would be refused with `no_such_transaction`.
+  const running = shop(60);
+
   test("many callers at once lose nothing", async () => {
     const { db, url } = running();
     await db.query(`orders.where { .id == "o1" }.update { total: 12.5, stock: 10 }`);
@@ -319,17 +340,6 @@ describe("transactions", { skip }, () => {
       { id: "o1", stock: 0, total: 12.5 - moved },
       { id: "o2", stock: 10, total: 40 + moved },
     ]);
-  });
-
-  test("an abandoned transaction is rolled back by the server", async () => {
-    const { db } = running();
-    const tx = await db.begin();
-    await tx.query(`orders.where { .id == "o1" }.delete`);
-    // The server was started with a one second idle limit.
-    await sleep(1800);
-    const failure = await failureOf(tx.commit());
-    assert.deepEqual([failure.status, failure.code], [404, "no_such_transaction"]);
-    assert.deepEqual(await db.query(`orders.count()`), [{ count: 2 }]);
   });
 });
 

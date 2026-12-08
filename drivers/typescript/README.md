@@ -201,8 +201,9 @@ The client calls it by itself in two cases:
   key, a `query` or `insert` outside a transaction, sent with the same
   key: the server keeps the key in the same commit as the write, so the
   new writer has the key if it has the write, and makes the write once
-  either way. A request that may write and has no key is not sent again:
-  `script`, `backup`, `begin` and anything inside a transaction. Its
+  either way. Opening a transaction is sent again too, since it writes
+  nothing. A request that may write and has no key is not sent again:
+  `script`, `backup` and anything inside a transaction. Its
   `OwlUnreachableError` is thrown, whether it was applied is not known,
   and the next request goes to the new writer.
 

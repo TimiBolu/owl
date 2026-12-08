@@ -1,0 +1,57 @@
+// Writes through a take-over, with real servers. `take_over.sh` starts a
+// writer at :7897 and a standby at :7898, runs this, and stops the writer
+// while it is writing. Every note this was told was written must be there
+// at the end, once each, on the standby that took over.
+import "../src/lib.tide";
+import "std/json_dyn";
+import "std/time";
+import "std/result";
+
+fn main(): void {
+    let writer = "http://127.0.0.1:7897";
+    let standby = "http://127.0.0.1:7898";
+    var db = owl_new(writer, "");
+    assert(owl_health(&db), "the writer does not answer");
+    match owl_script(&db, "schema notes { id: String, n: Integer }") {
+        case Ok(_) {}
+        case Err(e) {
+            println("schema:", e.code, e.message);
+            assert(false, "the schema was refused");
+        }
+    }
+
+    var n: i32 = 0;
+    var waited: i32 = 0;
+    while n < 40 {
+        let doc = json { id: "n${n}", n: n };
+        match owl_insert(&mut db, "notes", json_array_push_raw("[]", doc)) {
+            case Ok(_) {
+                n = n + 1;
+                time_sleep_ms(100);
+            }
+            case Err(e) {
+                // The writer is gone or no longer the writer. The standby
+                // is asked who is: itself, once it has taken over.
+                assert(e.code == "owl_unreachable" || e.code == "lease_lapsed" || e.code == "read_only",
+                    "note ${n} failed with ${e.code}: ${e.message}");
+                db.base_url = standby;
+                owl_find_writer(&mut db);
+                waited = waited + 1;
+                assert(waited < 150, "no writer took note ${n} in 30 seconds");
+                time_sleep_ms(200);
+            }
+        }
+    }
+    assert(db.base_url == standby, "the writer was never stopped, so nothing was shown");
+
+    match owl_query_readonly(&mut db, "notes.sort { n }", "{}") {
+        case Ok(rows) {
+            assert(json_array_len(rows) == 40, "expected 40 notes, found ${json_array_len(rows)}");
+        }
+        case Err(e) {
+            println("query:", e.code, e.message);
+            assert(false, "the notes could not be read");
+        }
+    }
+    println("take-over: 40 notes written, ${waited} tries refused while there was no writer");
+}

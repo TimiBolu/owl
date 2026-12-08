@@ -492,7 +492,10 @@ export class Client {
    * server's idle time is rolled back by the server.
    */
   async begin(): Promise<Transaction> {
-    const opened = await this.#transport.call<{ transaction: number }>("POST", "/v1/transactions", {});
+    // Opening one writes nothing: if this server cannot be reached and
+    // another is the writer, it is opened there. One the lost server did
+    // open is rolled back by it when left idle.
+    const opened = await this.#transport.call<{ transaction: number }>("POST", "/v1/transactions", {}, { again: true });
     return new Transaction(this.#transport, opened.transaction);
   }
 
