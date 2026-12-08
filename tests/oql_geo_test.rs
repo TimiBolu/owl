@@ -234,11 +234,10 @@ fn a_search_of_a_place_reads_that_place_from_the_index_and_finds_what_a_scan_fin
         let found = db.rows(&format!("places.nearest {{ field: .at, query: {place}, k: {k}{within} }}"));
         let read = owl_db::executor::point_index_entries_read();
         assert!(read.is_some(), "the search of {place} did not use the index");
-        // A filter every row passes sends the search down the path that
-        // reads and measures every row.
-        let scanned = db.rows(&format!(
-            r#"places.where {{ .id != "" }}.nearest {{ field: .at, query: {place}, k: {k}{within} }}"#
-        ));
+        // Asked of rows already taken, the search reads and measures
+        // every one of them.
+        let scanned =
+            db.rows(&format!("places.offset(0).nearest {{ field: .at, query: {place}, k: {k}{within} }}"));
         assert!(owl_db::executor::point_index_entries_read().is_none());
         assert_eq!(scored(&found), scored(&scanned), "{place} k {k}{within}");
     }
@@ -252,6 +251,45 @@ fn a_search_of_a_place_reads_that_place_from_the_index_and_finds_what_a_scan_fin
     // Across the line where longitude turns over, Fiji and Samoa are
     // both near.
     assert_eq!(db.ids("places.nearest { field: .at, query: [-15.0, -179.5], k: 2 }"), ["fiji", "samoa"]);
+}
+
+#[test]
+fn a_search_after_a_filter_reads_the_index_and_asks_the_filter_of_the_rows_it_finds() {
+    let db = grid();
+    let scored = |rows: &[Document]| -> Vec<(String, i64)> {
+        rows.iter().map(|row| (row.id.clone(), (db.number(row, "_score") * 1000.0).round() as i64)).collect()
+    };
+    for (filter, place, k, within) in [
+        (r#".kind == "grid""#, "[6.4541, 3.3947]", 7, None),
+        (r#".kind == "grid""#, "[6.4541, 3.3947]", 500, Some(2_000)),
+        (r#".kind == "grid""#, "[-15.0, -179.5]", 3, None),
+        // Few rows pass, and they are far: the search goes on outward
+        // until it has them.
+        (r#".kind == "far""#, "[6.4541, 3.3947]", 2, None),
+        (r#".kind == "far""#, "[6.4541, 3.3947]", 10, None),
+        (r#".kind == "far""#, "[6.4541, 3.3947]", 2, Some(50_000)),
+        (r#".id >= "p3" && .kind != "far""#, "[6.52, 3.41]", 40, None),
+        (r#".kind == "none""#, "[6.52, 3.41]", 4, None),
+    ] {
+        let within = within.map_or(String::new(), |metres| format!(", within: {metres}"));
+        let search = format!("nearest {{ field: .at, query: {place}, k: {k}{within} }}");
+        owl_db::executor::point_index_entries_read();
+        let found = db.rows(&format!("places.where {{ {filter} }}.{search}"));
+        assert!(
+            owl_db::executor::point_index_entries_read().is_some(),
+            "the search of {place} after {filter} did not use the index"
+        );
+        let scanned = db.rows(&format!("places.offset(0).where {{ {filter} }}.{search}"));
+        assert!(owl_db::executor::point_index_entries_read().is_none());
+        assert_eq!(scored(&found), scored(&scanned), "{filter} {place} k {k}{within}");
+    }
+
+    // Seven of the grid near its middle: the filter is asked of a few
+    // rows, and the index is not read to its end.
+    owl_db::executor::point_index_entries_read();
+    db.rows(r#"places.where { .kind == "grid" }.nearest { field: .at, query: [6.4541, 3.3947], k: 7 }"#);
+    let read = owl_db::executor::point_index_entries_read().unwrap();
+    assert!(read < 400, "{read} entries read");
 }
 
 #[test]

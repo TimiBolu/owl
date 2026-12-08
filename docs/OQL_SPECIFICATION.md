@@ -922,7 +922,8 @@ degrees. It is written, stored and returned as that list of two numbers.
 | No further than | `within: 2000` in the block | Works: metres, nought or more. It is refused on a search of vectors. |
 | After a filter, through a relationship | `drivers.where { .state == "free" }.nearest { .. }` | Works, as for vectors: the nearest of the rows that pass. |
 | An index | None is declared: every `Point` field has one. | Each point is in a cell under two centimetres across, numbered so that cells near each other mostly have numbers near each other, and the numbers are kept in the ordered index that other fields use. A search of a whole collection reads the entries of a circle around the place, measures them from their cells, and reads only the rows found. With `within` the circle is that one. Without, it starts at a kilometre and is widened fourfold until it holds `k` rows. |
-| Where the index is not used | After a filter, through a relationship, and in a transaction that has written. | Those read each candidate row and measure it. The answers are the same. |
+| After `where` filters | `drivers.where { .state == "free" }.nearest { .. }` | The index is read the same way, nearest first, and each row found is read and asked the filters until `k` have passed and nothing unread is nearer than the last of them. When few rows pass, the circle is widened as it is without a filter; after about sixty-four rows read for each one asked for, and four thousand at the least, the search gives up on the index and goes through the rows once instead. |
+| Where the index is not used | Through a relationship, after any step that is not a `where`, and in a transaction that has written. | Those read each candidate row and measure it. The answers are the same. |
 | Not there | Lines, areas, and whether one shape holds another. | A point is the only shape. |
 
 ---

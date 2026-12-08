@@ -6148,6 +6148,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         };
         if filters > 0 {
+            if let Some(rows) = self.nearest_points_from_index(query, block, &query.operations[..filters])? {
+                return Ok(Some((rows, filters + 1)));
+            }
             return self.nearest_of_filtered(query, filters, block);
         }
         Ok(self.nearest_of_all(query, block)?.map(|rows| (rows, 1)))
@@ -6432,7 +6435,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// field's index when it has one, and otherwise by comparing every
     /// vector where the store keeps them packed.
     fn nearest_of_all(&self, query: &OQLQuery, block: &NearestBlock) -> OQLResult<Option<Vec<Document>>> {
-        if let Some(rows) = self.nearest_points_from_index(query, block)? {
+        if let Some(rows) = self.nearest_points_from_index(query, block, &[])? {
             return Ok(Some(rows));
         }
         let Some((field, wanted, metric, k)) = self.search_asked(&query.collection, block)? else {
@@ -6641,7 +6644,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// `None` when the field is not a point or has no such index, and
     /// inside a transaction that has written, whose rows the index does
     /// not hold yet: the rows are then read and measured one by one.
-    fn nearest_points_from_index(&self, query: &OQLQuery, block: &NearestBlock) -> OQLResult<Option<Vec<Document>>> {
+    fn nearest_points_from_index(
+        &self,
+        query: &OQLQuery,
+        block: &NearestBlock,
+        filters: &[Operation],
+    ) -> OQLResult<Option<Vec<Document>>> {
         use crate::storage::{ScalarIndexBound, ScalarIndexDirection, ScalarIndexRange};
         let [field] = block.field.path.as_slice() else {
             return Ok(None);
@@ -6670,6 +6678,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let furthest = 20_100_000.0;
         let mut radius = if within.is_finite() { within } else { 1_000.0 };
         let mut entries_read = 0usize;
+        // With filters before the search, the rows are read nearest
+        // first and asked the filters, until `k` have passed.
+        let mut passed: Vec<(f64, crate::document::ObjRef, Document)> = Vec::new();
+        let mut asked_already: HashSet<crate::document::ObjRef> = HashSet::new();
         let near = loop {
             let reach = radius.min(furthest);
             // Each entry's cell says where its point is to within two
@@ -6707,8 +6719,66 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }
                 }
             }
-            if within.is_finite() || near.len() >= k || reach >= furthest {
-                break near;
+            if filters.is_empty() {
+                if within.is_finite() || near.len() >= k || reach >= furthest {
+                    break near;
+                }
+                radius *= 4.0;
+                continue;
+            }
+            near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            near.retain(|(_, row)| !asked_already.contains(row));
+            for some in near.chunks(k.clamp(16, 256)) {
+                // Nothing left unread is nearer than the k-th that passed.
+                let kth = (passed.len() >= k).then(|| passed[k - 1].0);
+                if kth.is_some_and(|kth| some[0].0 > kth + 0.5) {
+                    break;
+                }
+                // A filter that few rows pass is answered sooner by
+                // going through the rows once than by asking for them
+                // here a few at a time.
+                if asked_already.len() > k.saturating_mul(64).max(4096) {
+                    return Ok(None);
+                }
+                let refs: Vec<crate::document::ObjRef> = some.iter().map(|(_, row)| *row).collect();
+                for (row, at) in self.store.navigate_references(&refs)?.into_iter().zip(refs) {
+                    asked_already.insert(at);
+                    let Some(row) = row.filter(|row| row.schema == query.collection) else { continue };
+                    let Some(place) = row.fields.get(field).and_then(crate::geo::pair) else { continue };
+                    let metres = crate::geo::metres(from, place);
+                    if metres > within {
+                        continue;
+                    }
+                    let mut passes = true;
+                    for filter in filters {
+                        if let Operation::Where(filter) = filter {
+                            if !self.evaluate_condition(&row, &filter.condition)? {
+                                passes = false;
+                                break;
+                            }
+                        }
+                    }
+                    if passes {
+                        passed.push((metres, at, row));
+                    }
+                }
+                passed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            }
+            // Enough, when the k-th is no further than was looked: what
+            // is further out cannot come before it.
+            let enough = passed.len() >= k && passed[k - 1].0 <= reach;
+            if within.is_finite() || enough || reach >= furthest {
+                POINT_INDEX_SEARCHES.with(|last| last.set(Some(entries_read)));
+                passed.truncate(k);
+                return Ok(Some(
+                    passed
+                        .into_iter()
+                        .map(|(metres, _, mut row)| {
+                            row.fields.insert("_score".to_string(), Value::Float(metres));
+                            row
+                        })
+                        .collect(),
+                ));
             }
             radius *= 4.0;
         };

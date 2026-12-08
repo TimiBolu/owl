@@ -243,7 +243,8 @@ projects.where { within(.site, [6.0, 3.0], [7.0, 4.0]) }.select { name }
   surface. `within(point, south_west, north_east)` says whether a point is
   in a box.
 - A `Point` field is indexed without being asked, so a search of a whole
-  collection reads the entries around the place and not every row.
+  collection, or of one after `where` filters, reads the entries around
+  the place and not every row.
 - A row with no point is never found. Latitude is -90 to 90 and longitude
   -180 to 180; anything else is refused when it is written.
 
