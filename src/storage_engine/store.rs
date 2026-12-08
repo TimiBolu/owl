@@ -2696,6 +2696,12 @@ pub struct StoreCore {
     /// to the active WAL, snapshotted before `wal.sync()` so appends can
     /// pipeline concurrently with disk fsync.
     wal_cursor: Mutex<(u64, u64)>,
+    /// Held while a piece of log is shipped and the place shipped up to
+    /// is moved, from before the piece is chosen. A sync ships after it
+    /// lets go of the log, and a checkpoint seals that log: without this
+    /// the two ship the same frames, and the sync then records a place
+    /// in a file that is no longer the log. Taken before the log.
+    shipping: Mutex<()>,
     /// Readers share this; only a commit, a checkpoint or caching a decoded
     /// row takes it alone.
     state: RwLock<State>,
@@ -3277,6 +3283,7 @@ impl RustStore {
             max_size_bytes,
             wal: RwLock::new(Some(wal)),
             wal_cursor: Mutex::new((recovered_lsn, valid_wal_len)),
+            shipping: Mutex::new(()),
             state: RwLock::new(state),
             commit_lock: Mutex::new(()),
             checkpoint_lock: Mutex::new(()),
@@ -3812,6 +3819,7 @@ impl RustStore {
                 .lock()
                 .map_err(|_| lost())?
                 .clone();
+            let shipping = self.shipping.lock().map_err(|_| lost())?;
             let synced = self
                 .wal
                 .read()
@@ -3854,6 +3862,7 @@ impl RustStore {
                     }
                     Ok(through)
                 });
+            drop(shipping);
 
             durability = self.durability.lock().map_err(|_| lost())?;
             durability.syncing = false;
@@ -4112,6 +4121,10 @@ impl RustStore {
             .lock()
             .map_err(|_| OQLError::generic("storage commit lock poisoned"))?;
         {
+            let _shipping = self
+                .shipping
+                .lock()
+                .map_err(|_| OQLError::generic("WAL shipping lock poisoned"))?;
             let wal = self
                 .wal
                 .read()
@@ -5656,6 +5669,12 @@ impl StoreCore {
                     storage_io("reclaim published sealed WAL", &self.sealed_wal_path, error)
                 })?;
         }
+        // A sync may be shipping a piece of this log. Wait for it, and keep
+        // the next one out until the new log is in place.
+        let _shipping = self
+            .shipping
+            .lock()
+            .map_err(|_| OQLError::generic("WAL shipping lock poisoned"))?;
         let mut wal_guard = self
             .wal
             .write()
