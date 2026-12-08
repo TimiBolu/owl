@@ -518,10 +518,17 @@ fn operations() -> Vec<Row> {
             "tests/concurrent_transactions_test.rs", "updates_to_many_rows_at_once_do_not_tear"),
         no("Users, roles and permissions", "CREATE ROLE, GRANT, row-level security", "createUser(), roles",
             "Whoever can open the database can read and write all of it."),
-        no("Copies of the database on other machines", "streaming replication", "replica sets",
-            "One process owns a database. There is replication code in the repository, but no test drives it, so it is not counted."),
+        tested("Copies of the database on other machines, for reading", "streaming replication", "replica sets",
+            "apps/owl-server/tests/objects.rs", "replicated_wal_keeps_live_reader_fresh_between_checkpoints_and_survives_take_over")
+            .note("One server writes. The database's files and its log go to an object store, an S3 bucket or a directory, and any number of other servers read from it. They are behind the writer by how often they look."),
+        tested("A copy takes over when the writer stops", "(tools such as Patroni)", "replica set elections",
+            "apps/owl-server/tests/objects.rs", "a_standby_takes_over_from_a_writer_that_has_gone_silent_and_the_writer_then_answers_nothing")
+            .note("A standby takes over once the writer's lease in the object store has been still for twice its length. Nothing acknowledged is lost when the log is shipped."),
+        tested("Several databases in one server", "CREATE DATABASE", "use <name>",
+            "apps/owl-server/tests/databases.rs", "each_database_has_its_own_rows_and_the_first_is_where_it_was")
+            .note("Each is its own file with its own log, opened when first asked for and closed when left quiet."),
         no("One database spread over machines", "(extensions such as Citus)", "sharding",
-            "A database lives on one machine."),
+            "One server writes a database, and it is not split between machines."),
     ]
 }
 

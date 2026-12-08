@@ -221,7 +221,7 @@ export function Evidence() {
           <span className="stamp">Not for production yet</span>
           <h3>What Owl is not, today</h3>
           <ul>
-            <li>It runs on one machine. The clustering code is experimental.</li>
+            <li>One server writes a database. Others read it or stand by; none shares the writing.</li>
             <li>Writes are applied one at a time.</li>
             <li>
               It does not cover all of SQL and MongoDB. <a href="/matrix">The matrix</a> lists what is missing.

@@ -21,7 +21,7 @@ orders
 - Steps: `where`, `select`, `sort`, `limit`, `offset`, `group_by`, `having`, `count`, `sum`, `avg`, `min`, `max`, `first`, `nearest`.
 - Forward reference: `.customer.name`. Reverse reference: `.orders` on a customer, derived from the schema with its own index.
 - Recursion: `.walk(.children)` follows a relationship to any depth.
-- Places: a `Point` field holds `[latitude, longitude]`. `drivers.nearest { field: .at, query: [6.45, 3.39], k: 5, within: 2000 }` gives the nearest rows with the metres as `._score`; `distance(a, b)` is metres between two points.
+- Places: a `Point` field holds `[latitude, longitude]`. `drivers.nearest { field: .at, query: [6.45, 3.39], k: 5, within: 2000 }` gives the nearest rows with the metres as `._score`; `distance(a, b)` is metres between two points. After a `where` it still reads the index of places, nearest first, and asks the filter of each row it finds.
 - Row positions: `partition_by`, `row_number()`, `rank()`, `prev()`, `so_far()`.
 - Values enter a query as `$name` parameters and are never read as query text.
 
@@ -69,9 +69,18 @@ A schema declares its rules: `unique`, `check(.price >= 0)`, `Ref(customers)` an
 - Every commit is checksummed and synced to a write-ahead log; recovery loads the last checkpoint and replays the rest.
 - Indexes: ordered, unique, composite, a reverse index for every reference, and vector search.
 
+## The server
+
+`owl-server` serves a database over HTTP, with drivers for Python, TypeScript, Go, Rust and Tide.
+
+- Many databases in one server: `PUT /v1/db/{name}` makes one, `DELETE /v1/db/{name}` removes it, and `/v1/db/{name}/query` is to it what `/v1/query` is to the first. Each is opened when first asked for and closed when left quiet, and together they can be held to a bound on memory.
+- A database can be kept in an object store, an S3 bucket or a directory. One server writes it. Any number of others read it from the store, the other databases of the server included.
+- A standby takes over when the writer has gone silent for twice its lease. With the log shipped before a commit is acknowledged, nothing acknowledged is lost.
+- `GET /v1/writer` on any server says where the writer is. The drivers ask it when the writer refuses or does not answer, move there, and send again what is safe to send twice: a read, or a write that carries an idempotency key.
+
 ## What Owl is not, today
 
-- It runs on one machine. The clustering code is experimental.
+- One server writes a database. Others read it or stand by; none shares the writing.
 - Writes are applied one at a time.
 - It does not cover all of SQL and MongoDB. The matrix at https://owldb.tech/matrix lists what is missing.
 

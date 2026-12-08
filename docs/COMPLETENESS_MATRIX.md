@@ -45,8 +45,8 @@ of items, each of which refers to a product.
 | Indexes | 6 | 0 | 3 |
 | Transactions | 7 | 0 | 3 |
 | Search and specialised data | 3 | 0 | 3 |
-| Operations | 3 | 0 | 3 |
-| **All** | **152** | **3** | **19** |
+| Operations | 6 | 0 | 2 |
+| **All** | **155** | **3** | **18** |
 
 ## Filtering
 
@@ -284,8 +284,10 @@ of items, each of which refers to a product.
 | Backup while writes continue | `pg_basebackup` | `mongodump --oplog` | yes | Covered by `a_backup_taken_during_writes_is_one_moment_of_the_database` in `tests/backup_restore_test.rs`. |
 | Readers never see half of a write | `MVCC` | `WiredTiger snapshots` | yes | Covered by `updates_to_many_rows_at_once_do_not_tear` in `tests/concurrent_transactions_test.rs`. |
 | Users, roles and permissions | `CREATE ROLE, GRANT, row-level security` | `createUser(), roles` | no | Whoever can open the database can read and write all of it. |
-| Copies of the database on other machines | `streaming replication` | `replica sets` | no | One process owns a database. There is replication code in the repository, but no test drives it, so it is not counted. |
-| One database spread over machines | Extensions such as Citus | `sharding` | no | A database lives on one machine. |
+| Copies of the database on other machines, for reading | `streaming replication` | `replica sets` | yes | Covered by `replicated_wal_keeps_live_reader_fresh_between_checkpoints_and_survives_take_over` in `apps/owl-server/tests/objects.rs`.<br>One server writes. The database's files and its log go to an object store, an S3 bucket or a directory, and any number of other servers read from it. They are behind the writer by how often they look. |
+| A copy takes over when the writer stops | Tools such as Patroni | `replica set elections` | yes | Covered by `a_standby_takes_over_from_a_writer_that_has_gone_silent_and_the_writer_then_answers_nothing` in `apps/owl-server/tests/objects.rs`.<br>A standby takes over once the writer's lease in the object store has been still for twice its length. Nothing acknowledged is lost when the log is shipped. |
+| Several databases in one server | `CREATE DATABASE` | `use <name>` | yes | Covered by `each_database_has_its_own_rows_and_the_first_is_where_it_was` in `apps/owl-server/tests/databases.rs`.<br>Each is its own file with its own log, opened when first asked for and closed when left quiet. |
+| One database spread over machines | Extensions such as Citus | `sharding` | no | One server writes a database, and it is not split between machines. |
 
 ## Defects
 

@@ -2127,16 +2127,40 @@
         "test": null
       },
       {
-        "answer": "no",
+        "answer": "yes",
         "check": "",
-        "feature": "Copies of the database on other machines",
+        "feature": "Copies of the database on other machines, for reading",
         "gives": "",
         "mongo": "replica sets",
-        "note": "One process owns a database. There is replication code in the repository, but no test drives it, so it is not counted.",
+        "note": "One server writes. The database's files and its log go to an object store, an S3 bucket or a directory, and any number of other servers read from it. They are behind the writer by how often they look.",
         "oql": "",
         "refuses": "",
         "sql": "streaming replication",
-        "test": null
+        "test": "replicated_wal_keeps_live_reader_fresh_between_checkpoints_and_survives_take_over in apps/owl-server/tests/objects.rs"
+      },
+      {
+        "answer": "yes",
+        "check": "",
+        "feature": "A copy takes over when the writer stops",
+        "gives": "",
+        "mongo": "replica set elections",
+        "note": "A standby takes over once the writer's lease in the object store has been still for twice its length. Nothing acknowledged is lost when the log is shipped.",
+        "oql": "",
+        "refuses": "",
+        "sql": "(tools such as Patroni)",
+        "test": "a_standby_takes_over_from_a_writer_that_has_gone_silent_and_the_writer_then_answers_nothing in apps/owl-server/tests/objects.rs"
+      },
+      {
+        "answer": "yes",
+        "check": "",
+        "feature": "Several databases in one server",
+        "gives": "",
+        "mongo": "use <name>",
+        "note": "Each is its own file with its own log, opened when first asked for and closed when left quiet.",
+        "oql": "",
+        "refuses": "",
+        "sql": "CREATE DATABASE",
+        "test": "each_database_has_its_own_rows_and_the_first_is_where_it_was in apps/owl-server/tests/databases.rs"
       },
       {
         "answer": "no",
@@ -2144,7 +2168,7 @@
         "feature": "One database spread over machines",
         "gives": "",
         "mongo": "sharding",
-        "note": "A database lives on one machine.",
+        "note": "One server writes a database, and it is not split between machines.",
         "oql": "",
         "refuses": "",
         "sql": "(extensions such as Citus)",
