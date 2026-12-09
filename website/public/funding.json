@@ -1,0 +1,80 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Timi Adesina",
+    "email": "timiboluade@gmail.com",
+    "description": "Timi Adesina is the author and maintainer of Owl. Owl is independent: no company owns it and no part of it is kept behind a paywall.",
+    "webpageUrl": {
+      "url": "https://owldb.tech"
+    }
+  },
+  "projects": [
+    {
+      "guid": "owl",
+      "name": "Owl",
+      "description": "Owl is an object-graph database written in Rust. Data is stored as objects that refer to each other, and a query follows a reference with a dot, so there are no joins to write. Owl is under active development and is not yet suitable for production data.",
+      "webpageUrl": {
+        "url": "https://owldb.tech"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/TimiBolu/owl",
+        "wellKnown": "https://github.com/TimiBolu/owl/blob/main/.well-known/funding-manifest-urls"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "database",
+        "storage",
+        "data",
+        "server",
+        "developer-tools"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/TimiBolu",
+        "description": "GitHub Sponsors, monthly or once."
+      },
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "Bank transfer. Write to the email address above for the account details."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "one-year",
+        "status": "active",
+        "name": "A year of work on Owl",
+        "description": "Pays for a year of part-time work on Owl: storage and recovery, replication, the query language, the drivers, and the machines the tests and benchmarks run on.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank",
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "Any amount",
+        "description": "Pays for the time and the machines that building and testing the project takes.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": [
+          "github-sponsors"
+        ]
+      }
+    ]
+  }
+}
