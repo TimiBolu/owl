@@ -277,7 +277,8 @@ full document. This is the primary mechanism for selective field reads.
 
 - One serialized writer, atomic mutation batches
 - Checksummed WAL frames with contiguous commit LSNs
-- One durability sync (`fsync`) before publication
+- One durability sync (`fsync`) before a commit is acknowledged. The commit
+  is applied first, so other readers can see it a moment before it is on disk
 - Group commit: concurrent producers share one WAL batch and sync
 - Local transactions with begin/commit/rollback and read-your-writes
 - Unique constraint checks before WAL commit (no partial batch on conflict)
