@@ -8801,30 +8801,49 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 prefix_end,
             })
         };
-        let mut range = ScalarIndexRange {
+        let range = ScalarIndexRange {
             lower: bound(false),
             upper: bound(true),
             limit: None,
             after: None,
             direction: ScalarIndexDirection::Ascending,
         };
+        // Many rows are filed under one key, next to each other: the key
+        // is read once for all of them.
         let mut tally: HashMap<ObjRef, i64> = HashMap::new();
-        loop {
-            let Some(page) = self.store.scan_scalar_index(source, &index.name, &range)? else {
-                return Ok(None);
-            };
-            for key in &page.encoded_keys {
-                match crate::storage_engine::TypedKey::decode_component(key, equal.len())? {
-                    Value::Reference(reference) => *tally.entry(reference).or_insert(0) += 1,
-                    Value::Null => {}
+        let mut last: Vec<u8> = Vec::new();
+        let mut named: Option<ObjRef> = None;
+        let mut counted = 0i64;
+        let mut unreadable: Option<OQLResult<()>> = None;
+        let visited = self.store.visit_scalar_index(source, &index.name, &range, &mut |key, _| {
+            if unreadable.is_some() {
+                return;
+            }
+            if key != last.as_slice() {
+                if let Some(reference) = named.take() {
+                    *tally.entry(reference).or_insert(0) += counted;
+                }
+                counted = 0;
+                last.clear();
+                last.extend_from_slice(key);
+                match crate::storage_engine::TypedKey::decode_component(key, equal.len()) {
+                    Ok(Value::Reference(reference)) => named = Some(reference),
+                    Ok(Value::Null) => {}
                     // A reference in another form is not one this counts by.
-                    _ => return Ok(None),
+                    Ok(_) => unreadable = Some(Ok(())),
+                    Err(error) => unreadable = Some(Err(error)),
                 }
             }
-            match page.next_cursor {
-                Some(cursor) => range.after = Some(cursor),
-                None => break,
-            }
+            counted += 1;
+        })?;
+        if !visited {
+            return Ok(None);
+        }
+        if let Some(found) = unreadable {
+            return found.map(|()| None);
+        }
+        if let Some(reference) = named {
+            *tally.entry(reference).or_insert(0) += counted;
         }
         INDEX_TALLIES_RUN.with(|count| count.set(count.get() + 1));
         Ok(Some(

@@ -958,6 +958,21 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Show `visitor` every entry of a native scalar index in `range`, as
+    /// its encoded key and the object filed under it, in key order, without
+    /// copying the keys. The range's limit and cursor are not applied. The
+    /// visitor must not call back into the store. `false` means this backend
+    /// has no such index.
+    fn visit_scalar_index(
+        &self,
+        _schema: &str,
+        _name: &str,
+        _range: &ScalarIndexRange,
+        _visitor: &mut dyn FnMut(&[u8], crate::document::ObjRef),
+    ) -> OQLResult<bool> {
+        Ok(false)
+    }
+
     fn list_references_to(
         &self,
         _target_schema: &str,

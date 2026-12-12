@@ -12769,6 +12769,52 @@ fn decoded_scan_predicate_matches(document: &Document, predicate: &ScanPredicate
     }
 }
 
+/// The keys a range of an index runs between, as the index holds them.
+/// `None` when nothing can lie in it.
+fn encoded_bounds(range: &ScalarIndexRange) -> OQLResult<Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>> {
+    let lower = match &range.lower {
+        Some(bound) => {
+            let key = TypedKey::encode(&bound.values)?;
+            let key = if bound.prefix_end {
+                let Some(successor) = TypedKey::prefix_successor(key) else {
+                    return Ok(None);
+                };
+                successor
+            } else {
+                key
+            };
+            if bound.inclusive {
+                Bound::Included(key)
+            } else {
+                Bound::Excluded(key)
+            }
+        }
+        None => Bound::Unbounded,
+    };
+    let upper = match &range.upper {
+        Some(bound) => {
+            let key = TypedKey::encode(&bound.values)?;
+            let key = if bound.prefix_end {
+                TypedKey::prefix_successor(key).ok_or_else(|| {
+                    OQLError::storage_error(
+                        "typed index upper prefix has no finite successor",
+                        None,
+                    )
+                })?
+            } else {
+                key
+            };
+            if bound.inclusive {
+                Bound::Included(key)
+            } else {
+                Bound::Excluded(key)
+            }
+        }
+        None => Bound::Unbounded,
+    };
+    Ok(Some((lower, upper)))
+}
+
 fn scan_typed_base_with_row_delta(
     state: &State,
     schema: &str,
@@ -14588,49 +14634,12 @@ impl DocumentStore for RustStore {
                 "index cursor does not belong to the selected index",
             ));
         }
-        let lower = match &range.lower {
-            Some(bound) => {
-                let key = TypedKey::encode(&bound.values)?;
-                let key = if bound.prefix_end {
-                    let Some(successor) = TypedKey::prefix_successor(key) else {
-                        return Ok(Some(ScalarIndexScanPage {
-                            object_refs: Vec::new(),
-                            encoded_keys: Vec::new(),
-                            next_cursor: None,
-                        }));
-                    };
-                    successor
-                } else {
-                    key
-                };
-                if bound.inclusive {
-                    Bound::Included(key)
-                } else {
-                    Bound::Excluded(key)
-                }
-            }
-            None => Bound::Unbounded,
-        };
-        let upper = match &range.upper {
-            Some(bound) => {
-                let key = TypedKey::encode(&bound.values)?;
-                let key = if bound.prefix_end {
-                    TypedKey::prefix_successor(key).ok_or_else(|| {
-                        OQLError::storage_error(
-                            "typed index upper prefix has no finite successor",
-                            None,
-                        )
-                    })?
-                } else {
-                    key
-                };
-                if bound.inclusive {
-                    Bound::Included(key)
-                } else {
-                    Bound::Excluded(key)
-                }
-            }
-            None => Bound::Unbounded,
+        let Some((lower, upper)) = encoded_bounds(range)? else {
+            return Ok(Some(ScalarIndexScanPage {
+                object_refs: Vec::new(),
+                encoded_keys: Vec::new(),
+                next_cursor: None,
+            }));
         };
         let Some(index) = self
             .state
@@ -14668,6 +14677,31 @@ impl DocumentStore for RustStore {
                 direction: range.direction,
             }),
         }))
+    }
+
+    fn visit_scalar_index(
+        &self,
+        schema: &str,
+        name: &str,
+        range: &ScalarIndexRange,
+        visitor: &mut dyn FnMut(&[u8], ObjRef),
+    ) -> OQLResult<bool> {
+        let Some(index) = self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+            .scalar_index_data
+            .get(&(schema.to_string(), name.to_string()))
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if let Some((lower, upper)) = encoded_bounds(range)? {
+            index
+                .visit_range(lower, upper, visitor)
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+        }
+        Ok(true)
     }
 
     fn upsert_vector_index(&self, index: VectorIndexDefinition) -> OQLResult<()> {
