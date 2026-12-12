@@ -2102,54 +2102,20 @@ impl FileIndexBase {
     }
 }
 
-impl OrderedIndexBase for FileIndexBase {
-    fn file_base(&self) -> Option<&FileIndexBase> {
-        Some(self)
-    }
-
-    fn search_key(&self, key: &[u8]) -> Result<Vec<ObjRef>, String> {
-        if self.is_ordered() {
-            let page_index = self
-                .pages
-                .partition_point(|page| page.last_key.as_deref().is_some_and(|last| last < key));
-            let holds = self
-                .pages
-                .get(page_index)
-                .and_then(|page| page.first_key.as_deref())
-                .is_some_and(|first| first <= key);
-            if !holds {
-                return Ok(Vec::new());
-            }
-            let entries = self.read_page(page_index)?;
-            // Reading the page may have found it out of order.
-            if self.is_ordered() {
-                return Ok(entries
-                    .binary_search_by(|(candidate, _)| candidate.as_slice().cmp(key))
-                    .map(|position| entries[position].1.clone())
-                    .unwrap_or_default());
-            }
-        }
-        let Some(page_index) = self.pages.iter().position(|page| {
-            page.first_key
-                .as_deref()
-                .zip(page.last_key.as_deref())
-                .is_some_and(|(first, last)| first <= key && key <= last)
-        }) else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .read_page(page_index)?
-            .iter()
-            .find_map(|(candidate, postings)| (candidate == key).then(|| postings.clone()))
-            .unwrap_or_default())
-    }
-
-    fn range_entries(
+impl FileIndexBase {
+    /// The entries of a range, in order, until they hold `limit` postings.
+    ///
+    /// With `within_page` unset the read stops at the end of the page that
+    /// reaches the limit, and returns every entry of that page in the
+    /// range. Set, it stops at the entry that reaches it, so a read of
+    /// twenty rows from a page of thousands copies about twenty entries.
+    fn range_entries_cut(
         &self,
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
         limit: Option<usize>,
         descending: bool,
+        within_page: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<ObjRef>)>, String> {
         let mut entries = Vec::new();
         let before_start = |key: &[u8]| match &start {
@@ -2204,6 +2170,32 @@ impl OrderedIndexBase for FileIndexBase {
                 continue;
             }
             let page = self.read_page(page_index)?;
+            if let (true, true, Some(limit)) = (within_page, self.is_ordered(), limit) {
+                // Keys within a page are in order too, so the entries
+                // wanted are read off its end and nothing else is copied.
+                let from = page.partition_point(|(key, _)| before_start(key));
+                let to = page.partition_point(|(key, _)| within_end(key));
+                let wanted = &page[from..to.max(from)];
+                let mut copy = |entry: &(Vec<u8>, Vec<ObjRef>)| {
+                    // The first entry is not counted. The caller may be
+                    // resuming inside that key, and then keeps only the
+                    // postings past where it stopped, which may be none.
+                    if !entries.is_empty() {
+                        posting_count += entry.1.len();
+                    }
+                    entries.push(entry.clone());
+                    posting_count >= limit
+                };
+                let full = if descending {
+                    wanted.iter().rev().any(&mut copy)
+                } else {
+                    wanted.iter().any(&mut copy)
+                };
+                if full {
+                    break;
+                }
+                continue;
+            }
             let mut page_entries = if self.is_ordered() {
                 // Keys within a page are in order too.
                 let from = page.partition_point(|(key, _)| before_start(key));
@@ -2228,6 +2220,69 @@ impl OrderedIndexBase for FileIndexBase {
             }
         }
         Ok(entries)
+    }
+}
+
+impl OrderedIndexBase for FileIndexBase {
+    fn file_base(&self) -> Option<&FileIndexBase> {
+        Some(self)
+    }
+
+    fn search_key(&self, key: &[u8]) -> Result<Vec<ObjRef>, String> {
+        if self.is_ordered() {
+            let page_index = self
+                .pages
+                .partition_point(|page| page.last_key.as_deref().is_some_and(|last| last < key));
+            let holds = self
+                .pages
+                .get(page_index)
+                .and_then(|page| page.first_key.as_deref())
+                .is_some_and(|first| first <= key);
+            if !holds {
+                return Ok(Vec::new());
+            }
+            let entries = self.read_page(page_index)?;
+            // Reading the page may have found it out of order.
+            if self.is_ordered() {
+                return Ok(entries
+                    .binary_search_by(|(candidate, _)| candidate.as_slice().cmp(key))
+                    .map(|position| entries[position].1.clone())
+                    .unwrap_or_default());
+            }
+        }
+        let Some(page_index) = self.pages.iter().position(|page| {
+            page.first_key
+                .as_deref()
+                .zip(page.last_key.as_deref())
+                .is_some_and(|(first, last)| first <= key && key <= last)
+        }) else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .read_page(page_index)?
+            .iter()
+            .find_map(|(candidate, postings)| (candidate == key).then(|| postings.clone()))
+            .unwrap_or_default())
+    }
+
+    fn range_entries(
+        &self,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<ObjRef>)>, String> {
+        self.range_entries_cut(start, end, limit, descending, false)
+    }
+
+    fn range_entries_from(
+        &self,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<ObjRef>)>, String> {
+        self.range_entries_cut(start, end, limit, descending, true)
     }
 
     fn visit_range(

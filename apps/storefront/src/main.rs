@@ -129,6 +129,16 @@ fn main() -> Result<()> {
                     ),
                     Err(error) => println!("failed: {error}  {query}"),
                 }
+                // What reading the text costs on its own, so it can be set
+                // beside the whole run above.
+                let started = Instant::now();
+                for _ in 0..1000 {
+                    std::hint::black_box(owl_db::parse_oql(std::hint::black_box(&query)).is_ok());
+                }
+                println!(
+                    "{:>10.3} ms to parse, mean of 1000",
+                    started.elapsed().as_secs_f64()
+                );
             }
             Ok(())
         }

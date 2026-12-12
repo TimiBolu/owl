@@ -12,6 +12,19 @@ pub(crate) trait OrderedIndexBase: Send + Sync {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<ObjRef>)>, String>;
+    /// As `range_entries`, for a caller that takes the first `limit`
+    /// postings and may be resuming inside the first key: every posting of
+    /// the first key, then entries until those after it hold `limit`
+    /// postings. A base that can stop there copies nothing further.
+    fn range_entries_from(
+        &self,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<ObjRef>)>, String> {
+        self.range_entries(start, end, limit, descending)
+    }
     fn visit_entries(
         &self,
         visitor: &mut dyn FnMut(&[u8], &[ObjRef]) -> Result<(), String>,
@@ -690,7 +703,7 @@ impl BTreeIndex {
                 .flatten()
         };
         if let Some(base) = base_only {
-            let entries = base.range_entries(start, end, take, descending)?;
+            let entries = base.range_entries_from(start, end, take, descending)?;
             let mut page = if descending {
                 entries
                     .into_iter()
@@ -725,6 +738,12 @@ impl BTreeIndex {
                     .take(take.unwrap_or(usize::MAX))
                     .collect::<Vec<_>>()
             };
+            // A resumed read asks its source for one entry more, for the
+            // cursor's own, which is dropped above and never counted. Left
+            // in, the page would be one row longer than asked for.
+            if let Some(limit) = limit {
+                page.truncate(limit.saturating_add(1));
+            }
             let has_more = limit.is_some_and(|limit| page.len() > limit);
             if has_more {
                 page.pop();
@@ -775,7 +794,13 @@ impl BTreeIndex {
                         }
                     }
                 }
-                let has_more = limit.is_some_and(|limit| page.len() > limit);
+                // A resumed read asks its source for one entry more, for the
+            // cursor's own, which is dropped above and never counted. Left
+            // in, the page would be one row longer than asked for.
+            if let Some(limit) = limit {
+                page.truncate(limit.saturating_add(1));
+            }
+            let has_more = limit.is_some_and(|limit| page.len() > limit);
                 if has_more {
                     page.pop();
                 }
@@ -783,48 +808,64 @@ impl BTreeIndex {
                 return Ok((page, next));
             }
         }
-        let entries = self.merged_entries(start.clone(), end.clone(), take, descending)?;
-        let mut page = if descending {
-            let values = entries
-                .range((start, end))
-                .rev()
-                .flat_map(|(key, postings)| {
-                    postings
-                        .iter()
-                        .rev()
-                        .copied()
-                        .map(move |object_ref| (key.clone(), object_ref))
-                })
-                .filter(|(key, object_ref)| {
-                    after.is_none_or(|(cursor_key, cursor_ref)| {
-                        key.as_slice() < cursor_key
-                            || (key.as_slice() == cursor_key && *object_ref < cursor_ref)
+        // Ask for a little, and for more only when what came back was cut
+        // short of the range and holds too few rows to fill the page.
+        let mut request = take;
+        let mut page = loop {
+            let (entries, complete) =
+                self.merged_reach(start.clone(), end.clone(), request, descending)?;
+            let page = if descending {
+                let values = entries
+                    .range((start.clone(), end.clone()))
+                    .rev()
+                    .flat_map(|(key, postings)| {
+                        postings
+                            .iter()
+                            .rev()
+                            .copied()
+                            .map(move |object_ref| (key.clone(), object_ref))
                     })
-                });
-            match take {
-                Some(take) => values.take(take).collect::<Vec<_>>(),
-                None => values.collect(),
-            }
-        } else {
-            let values = entries
-                .range((start, end))
-                .flat_map(|(key, postings)| {
-                    postings
-                        .iter()
-                        .copied()
-                        .map(move |object_ref| (key.clone(), object_ref))
-                })
-                .filter(|(key, object_ref)| {
-                    after.is_none_or(|(cursor_key, cursor_ref)| {
-                        key.as_slice() > cursor_key
-                            || (key.as_slice() == cursor_key && *object_ref > cursor_ref)
+                    .filter(|(key, object_ref)| {
+                        after.is_none_or(|(cursor_key, cursor_ref)| {
+                            key.as_slice() < cursor_key
+                                || (key.as_slice() == cursor_key && *object_ref < cursor_ref)
+                        })
+                    });
+                match take {
+                    Some(take) => values.take(take).collect::<Vec<_>>(),
+                    None => values.collect(),
+                }
+            } else {
+                let values = entries
+                    .range((start.clone(), end.clone()))
+                    .flat_map(|(key, postings)| {
+                        postings
+                            .iter()
+                            .copied()
+                            .map(move |object_ref| (key.clone(), object_ref))
                     })
-                });
-            match take {
-                Some(take) => values.take(take).collect::<Vec<_>>(),
-                None => values.collect(),
+                    .filter(|(key, object_ref)| {
+                        after.is_none_or(|(cursor_key, cursor_ref)| {
+                            key.as_slice() > cursor_key
+                                || (key.as_slice() == cursor_key && *object_ref > cursor_ref)
+                        })
+                    });
+                match take {
+                    Some(take) => values.take(take).collect::<Vec<_>>(),
+                    None => values.collect(),
+                }
+            };
+            if complete || take.is_none_or(|take| page.len() >= take) {
+                break page;
             }
+            request = request.map(|request| request.saturating_mul(4));
         };
+        // A resumed read asks its source for one entry more, for the
+        // cursor's own, which is dropped above and never counted. Left
+        // in, the page would be one row longer than asked for.
+        if let Some(limit) = limit {
+            page.truncate(limit.saturating_add(1));
+        }
         let has_more = limit.is_some_and(|limit| page.len() > limit);
         if has_more {
             page.pop();
@@ -848,6 +889,26 @@ impl BTreeIndex {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<BTreeMap<Vec<u8>, Postings>, String> {
+        Ok(self.merged_reach(start, end, limit, descending)?.0)
+    }
+
+    /// The entries of a range with what is held in memory laid over what is
+    /// checkpointed, and whether that is all of the range.
+    ///
+    /// With a limit each source is read only so far: the checkpoint until
+    /// it has given `limit` postings, memory for `limit` keys. Past where
+    /// either stopped, the other can no longer be trusted: a checkpointed
+    /// key there may have been replaced or removed in memory, and a key in
+    /// memory there may have checkpointed keys before it that were never
+    /// read. So the answer ends at the nearer of the two stops, and says
+    /// whether it was cut. A caller that needs more asks again for more.
+    fn merged_reach(
+        &self,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<(BTreeMap<Vec<u8>, Postings>, bool), String> {
         let (base, local, tombstones) = {
             let inner = self
                 .inner
@@ -889,10 +950,29 @@ impl BTreeIndex {
             (inner.base.clone(), local, tombstones)
         };
         let base_limit = limit.map(|limit| limit.saturating_add(tombstones.len()));
-        let mut merged = base
-            .map(|base| base.range_entries(start, end, base_limit, descending))
+        let base_entries = base
+            .map(|base| base.range_entries_from(start, end, base_limit, descending))
             .transpose()?
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Where each source may have stopped short of the range's end. The
+        // checkpoint stops only once it has given its limit in postings.
+        let base_stop = base_limit
+            .filter(|limit| {
+                base_entries
+                    .iter()
+                    .map(|(_, postings)| postings.len())
+                    .sum::<usize>()
+                    >= *limit
+            })
+            .and_then(|_| base_entries.last().map(|(key, _)| key.clone()));
+        let local_stop = base_limit
+            .filter(|limit| local.len() >= *limit)
+            .and_then(|_| local.last().map(|(key, _)| key.clone()));
+        let stop = match (base_stop, local_stop) {
+            (Some(base), Some(local)) => Some(if descending { base.max(local) } else { base.min(local) }),
+            (stop, None) | (None, stop) => stop,
+        };
+        let mut merged = base_entries
             .into_iter()
             .map(|(key, postings)| (key, postings.into_iter().collect()))
             .collect::<BTreeMap<_, _>>();
@@ -902,7 +982,10 @@ impl BTreeIndex {
         for (key, postings) in local {
             merged.insert(key, postings);
         }
-        Ok(merged)
+        if let Some(stop) = &stop {
+            merged.retain(|key, _| if descending { key >= stop } else { key <= stop });
+        }
+        Ok((merged, stop.is_none()))
     }
 
     pub(crate) fn take_delta(&self) -> Result<Vec<(Vec<u8>, Option<Vec<ObjRef>>)>, String> {
