@@ -476,36 +476,19 @@ async fn a_standby_takes_over_from_a_writer_that_has_gone_silent_and_the_writer_
 async fn a_writer_whose_lease_has_run_out_answers_nothing_until_it_is_renewed() {
     use std::time::Duration;
     let (bucket, here) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    let (writer, held, gate) =
-        with_lease(here.path(), bucket.path(), Role::Writer, "http://one:7878", Duration::from_millis(150));
+    // Long enough that a busy machine gets the first requests in.
+    let lease = Duration::from_secs(2);
+    let (writer, held, gate) = with_lease(here.path(), bucket.path(), Role::Writer, "http://one:7878", lease);
     writer.insert(0..10).await;
     assert_eq!(writer.count().await, 10);
 
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(lease + Duration::from_millis(100));
     let (status, body) = writer.post("/v1/query", json!({ "query": "notes.count()" })).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "lease_lapsed", "{body}");
     assert!(!gate.lost());
 
-    // A longer lease this time, so the test is not a race.
-    let longer = owl_server::WriterLease::new(
-        owl_server::open_writer(
-            &here.path().join("other.owl"),
-            64 << 20,
-            &ObjectOptions {
-                objects: Objects::Directory(bucket.path().to_path_buf()),
-                role: Role::Writer,
-                cache_bytes: 8 << 20,
-            },
-            false,
-        )
-        .unwrap()
-        .1,
-        "",
-        Duration::from_secs(30),
-        owl_server::LeaseGate::default(),
-    );
-    longer.renew().unwrap();
-    drop(longer);
-    drop(held);
+    // Nobody took the database over, so renewing gets it back.
+    held.renew().unwrap();
+    assert_eq!(writer.count().await, 10);
 }
