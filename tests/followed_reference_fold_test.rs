@@ -22,6 +22,10 @@ const QUERIES: &[&str] = &[
     r#"orders.group_by { code: upper(coalesce(.note, "none")) }.select { code, n: count() }"#,
     r#"orders.group_by { .state }.select { state, spent: sum(.total * .qty), units: avg(.qty + 1) }"#,
     r#"orders.group_by { band: round(.total / 30.0), .customer.country }.select { band, country, n: count() }"#,
+    r#"orders.group_by { .state }.select { state, small: where { .total < 30.0 }.count(), all: count() }"#,
+    r#"orders.group_by { .state }.select { state, noted: where { .note == "n3" || .note == null }.count() }"#,
+    r#"orders.group_by { .state }.select { state, late: where { .placed >= "2026-03-01" && .qty > 1 }.sum(.total) }"#,
+    r#"orders.group_by { .customer.country }.select { country, few: where { .qty <= 2 }.count(), top: where { .note > "n4" }.max(.total) }"#,
 ];
 
 fn script(store: &Arc<RustStore>, source: &str) {

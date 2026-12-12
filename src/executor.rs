@@ -4288,11 +4288,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// are all it needs of the row: stored values it computes from, and
     /// references it follows. `None` when it may need more.
     fn fields_evaluated(&self, plan: &FoldPlan, schema: &Schema) -> Option<Vec<String>> {
-        if !plan.residual.is_empty() || plan.aggregates.iter().any(|aggregate| !aggregate.filters.is_empty()) {
+        if !plan.residual.is_empty() {
             return None;
         }
-        let inputs = plan.keys.iter().chain(plan.aggregates.iter().map(|aggregate| &aggregate.input));
         let mut read = Vec::new();
+        for condition in plan.aggregates.iter().flat_map(|aggregate| &aggregate.filters) {
+            if !self.tests_fields(condition, schema, &mut read) {
+                return None;
+            }
+        }
+        let inputs = plan.keys.iter().chain(plan.aggregates.iter().map(|aggregate| &aggregate.input));
         for input in inputs {
             match input {
                 RowInput::Rows | RowInput::Slot(_) | RowInput::Itself => {}
@@ -4308,6 +4313,20 @@ impl<S: DocumentStore> QueryExecutor<S> {
         read.sort();
         read.dedup();
         Some(read)
+    }
+
+    /// Whether `condition` needs nothing of its row but the values of
+    /// fields, which are added to `read`.
+    fn tests_fields(&self, condition: &Condition, schema: &Schema, read: &mut Vec<String>) -> bool {
+        match condition {
+            Condition::Comparison { left, right, .. } => {
+                self.computes_from_fields(left, schema, read) && self.computes_from_fields(right, schema, read)
+            }
+            Condition::And(left, right) | Condition::Or(left, right) => {
+                self.tests_fields(left, schema, read) && self.tests_fields(right, schema, read)
+            }
+            Condition::Not(inner) => self.tests_fields(inner, schema, read),
+        }
     }
 
     /// Whether `expression` needs nothing of its row but the values of
