@@ -3615,11 +3615,15 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 return Ok(None);
             }
         }
-        // What only follows a reference needs no more of a row than the
-        // reference, which a column holds.
-        let by_reference = needs_row && unwound.is_none() && plan.follows_references_only();
+        // What only computes from stored values, or follows a reference,
+        // needs no more of a row than those fields, which columns hold.
+        let read_of_row = match needs_row && unwound.is_none() {
+            true => self.fields_evaluated(&plan, &schema),
+            false => None,
+        };
+        let from_fields = read_of_row.is_some();
         if needs_row && unwound.is_none() {
-            if !with_row_evaluation && !by_reference {
+            if !with_row_evaluation && !from_fields {
                 return Ok(None);
             }
             // The row the evaluator sees carries every field the query
@@ -3637,11 +3641,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // When nothing asks for the row itself, the fields come from whole
         // columns, and the filters storage would have run are run on the
         // columns first.
-        let columns = match (needs_row && !by_reference) || unwound.is_some() {
+        let columns = match (needs_row && !from_fields) || unwound.is_some() {
             false => self.fold_columns(&query.collection, &plan.fields, &filters)?,
             true => None,
         };
-        if columns.is_none() && by_reference && !with_row_evaluation {
+        if columns.is_none() && from_fields && !with_row_evaluation {
             return Ok(None);
         }
         let outer_values: std::cell::RefCell<Vec<Value>> = std::cell::RefCell::new(Vec::new());
@@ -3907,22 +3911,31 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         ColumnData::Vectors { .. } => return None,
                     })
                 };
-                // The references that are followed, which the evaluator reads
-                // from the row when it has not met one before.
-                let followed: Vec<usize> = match by_reference {
-                    true => plan.followed_slots(),
-                    false => Vec::new(),
-                };
+                // The fields the evaluator reads of a row, and where their
+                // columns are.
+                let evaluated: Vec<usize> = read_of_row
+                    .iter()
+                    .flatten()
+                    .filter_map(|name| plan.fields.iter().position(|field| field == name))
+                    .collect();
                 let mut one = |row: usize| -> OQLResult<bool> {
                     for (field, value) in current.iter_mut().enumerate() {
                         *value = cell(field, row);
                     }
-                    for &slot in &followed {
+                    for &slot in &evaluated {
                         let held = match current[slot] {
-                            Some(ProjectedValueRef::Reference(reference)) => Value::Reference(reference),
-                            None | Some(ProjectedValueRef::Null) => Value::Null,
-                            // Not a reference: the rows must be read.
-                            Some(_) => return Ok(false),
+                            None => {
+                                scratch.fields.remove(&plan.fields[slot]);
+                                continue;
+                            }
+                            Some(ProjectedValueRef::Null) => Value::Null,
+                            Some(ProjectedValueRef::Integer(value)) => Value::Integer(value),
+                            Some(ProjectedValueRef::Float(value)) => Value::Float(value),
+                            Some(ProjectedValueRef::Boolean(value)) => Value::Boolean(value),
+                            Some(ProjectedValueRef::DateTime(value)) => Value::DateTime(value),
+                            Some(ProjectedValueRef::Reference(value)) => Value::Reference(value),
+                            Some(ProjectedValueRef::String(value)) => Value::String(value.to_string()),
+                            Some(ProjectedValueRef::Value(value)) => value.clone(),
                         };
                         scratch.fields.insert(plan.fields[slot].clone(), held);
                     }
@@ -4268,6 +4281,63 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 memos[*memo].insert(reference, remembered.len() - 1);
                 Ok(Held::Remembered(remembered.len() - 1))
             }
+        }
+    }
+
+    /// The fields of a row that the evaluator reads for `plan`, when they
+    /// are all it needs of the row: stored values it computes from, and
+    /// references it follows. `None` when it may need more.
+    fn fields_evaluated(&self, plan: &FoldPlan, schema: &Schema) -> Option<Vec<String>> {
+        if !plan.residual.is_empty() || plan.aggregates.iter().any(|aggregate| !aggregate.filters.is_empty()) {
+            return None;
+        }
+        let inputs = plan.keys.iter().chain(plan.aggregates.iter().map(|aggregate| &aggregate.input));
+        let mut read = Vec::new();
+        for input in inputs {
+            match input {
+                RowInput::Rows | RowInput::Slot(_) | RowInput::Itself => {}
+                RowInput::Through { slot, .. } => read.push(plan.fields[*slot].clone()),
+                RowInput::Expression(expression) => {
+                    if !self.computes_from_fields(expression, schema, &mut read) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        read.sort();
+        read.dedup();
+        Some(read)
+    }
+
+    /// Whether `expression` needs nothing of its row but the values of
+    /// fields, which are added to `read`. Only forms and functions known to
+    /// work from values alone are allowed: others may ask for the row's id,
+    /// or look for what refers to it.
+    fn computes_from_fields(&self, expression: &Expression, schema: &Schema, read: &mut Vec<String>) -> bool {
+        const FROM_VALUES: &[&str] = &[
+            "abs", "add_days", "add_hours", "ceil", "coalesce", "day", "floor", "format_date",
+            "hour", "length", "lower", "minute", "month", "round", "second", "substring", "trim",
+            "upper", "weekday", "year",
+        ];
+        match expression {
+            Expression::Literal(_) => true,
+            Expression::FieldAccess(FieldAccess { path }) => match path.as_slice() {
+                [name] if schema.fields.contains_key(name) && DocumentSystemField::from_name(name).is_none() => {
+                    read.push(name.clone());
+                    true
+                }
+                _ => false,
+            },
+            Expression::FunctionCall { name, args } => {
+                FROM_VALUES.contains(&name.as_str())
+                    && self.functions.get_user_function(name).is_none()
+                    && args.iter().all(|argument| self.computes_from_fields(argument, schema, read))
+            }
+            Expression::BinaryOp { left, right, .. } => {
+                self.computes_from_fields(left, schema, read) && self.computes_from_fields(right, schema, read)
+            }
+            _ => false,
         }
     }
 
@@ -17768,37 +17838,6 @@ impl FoldPlan {
             .iter()
             .find(|(known, _)| known == name)
             .map(|(_, position)| *position)
-    }
-
-    /// Whether all that the evaluator is needed for is to follow references
-    /// held in fields: then those fields are all it needs of a row.
-    fn follows_references_only(&self) -> bool {
-        let answered = |input: &RowInput| {
-            matches!(
-                input,
-                RowInput::Rows | RowInput::Slot(_) | RowInput::Itself | RowInput::Through { .. }
-            )
-        };
-        self.residual.is_empty()
-            && self.keys.iter().all(answered)
-            && self
-                .aggregates
-                .iter()
-                .all(|aggregate| answered(&aggregate.input) && aggregate.filters.is_empty())
-    }
-
-    /// The fields whose references are followed.
-    fn followed_slots(&self) -> Vec<usize> {
-        let inputs = self.keys.iter().chain(self.aggregates.iter().map(|aggregate| &aggregate.input));
-        let mut slots: Vec<usize> = inputs
-            .filter_map(|input| match input {
-                RowInput::Through { slot, .. } => Some(*slot),
-                _ => None,
-            })
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
-        slots
     }
 
     /// Whether any part needs the evaluator, and so a row to give it.

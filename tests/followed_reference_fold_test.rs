@@ -1,5 +1,6 @@
-//! A grouped or counted query that follows a reference reads the reference
-//! from its column, and gives what reading the rows gives.
+//! A grouped or counted query that follows a reference, or computes from
+//! stored values, reads those fields from their columns, and gives what
+//! reading the rows gives.
 //!
 //! The rows hold a list, so they are kept whole and not as column segments.
 
@@ -16,6 +17,11 @@ const QUERIES: &[&str] = &[
     r#"orders.where { .state == "paid" }.select { c: .customer.country }.distinct().count()"#,
     r#"orders.select { c: .customer.country }.distinct().count()"#,
     r#"orders.where { .state == "lost" }.select { c: .customer.country }.distinct().count()"#,
+    r#"orders.where { .state == "paid" }.group_by { month: format_date(.placed, "%Y-%m") }.select { month, total: sum(.total) }"#,
+    r#"orders.group_by { day: day(.placed), .state }.select { day, state, n: count() }"#,
+    r#"orders.group_by { code: upper(coalesce(.note, "none")) }.select { code, n: count() }"#,
+    r#"orders.group_by { .state }.select { state, spent: sum(.total * .qty), units: avg(.qty + 1) }"#,
+    r#"orders.group_by { band: round(.total / 30.0), .customer.country }.select { band, country, n: count() }"#,
 ];
 
 fn script(store: &Arc<RustStore>, source: &str) {
@@ -49,10 +55,18 @@ fn following_a_reference_from_a_column_agrees_with_reading_rows() {
                 0 => String::new(),
                 n => format!(", customer: \"c{}\"", n % 5),
             };
+            let note = match row % 7 {
+                0 => String::new(),
+                1 => ", note: null".to_string(),
+                n => format!(", note: \"n{n}\""),
+            };
             format!(
-                "{{ id: \"o{row:03}\", state: \"{}\", total: {}.0, items: [{row}]{customer} }}",
+                "{{ id: \"o{row:03}\", state: \"{}\", total: {}.0, qty: {}, placed: \"2026-{:02}-{:02}T10:00:00Z\", items: [{row}]{customer}{note} }}",
                 ["paid", "open", "void"][row % 3],
                 row % 90,
+                row % 4,
+                1 + row % 5,
+                1 + row % 27,
             )
         })
         .collect::<Vec<_>>()
@@ -62,7 +76,7 @@ fn following_a_reference_from_a_column_agrees_with_reading_rows() {
         &format!(
             r#"
             schema customers {{ id: String, country: Optional(String) }}
-            schema orders {{ id: String, customer: Optional(Ref(customers)), state: String, total: Float, items: List(Integer) }}
+            schema orders {{ id: String, customer: Optional(Ref(customers)), state: String, total: Float, qty: Integer, placed: DateTime, note: Optional(String), items: List(Integer) }}
             customers.insert [
               {{ id: "c0", country: "NG" }}, {{ id: "c1", country: "GH" }}, {{ id: "c2", country: "NG" }},
               {{ id: "c3" }}, {{ id: "c4", country: "KE" }}, {{ id: "c5", country: "ZA" }}
