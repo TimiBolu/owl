@@ -5,7 +5,7 @@
 
 use owl_db::{
     change_streams::{ChangeFilter, ChangeType, ChangeTrackingStore, Trigger, TriggerAction},
-    config::{BackupManager, BackupConfig, DatabaseConfig, Environment, MigrationManager, ConfigFormat, CompressionType},
+    config::{DatabaseConfig, Environment, MigrationManager, ConfigFormat, CompressionType},
     document::{Document, Value},
     monitoring::{MonitoringSystem, MonitoringConfig, QueryMetrics, SystemMetrics, Alert, AlertSeverity},
     parser::{OQLQuery, Operation, WhereBlock, Condition, Expression, FieldAccess, ComparisonOperator, Literal},
@@ -502,221 +502,6 @@ mod monitoring_tests {
 
 /// Test backup and restore operations
 #[cfg(test)]
-mod backup_restore_tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn test_backup_creation() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create a test database directory
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("data.db"), "test database content").unwrap();
-        fs::write(db_dir.join("metadata.json"), r#"{"version": "1.0"}"#).unwrap();
-
-        // Create backup
-        let backup_path = backup_manager
-            .create_backup(&db_dir, Some("test_backup_001".to_string()))
-            .unwrap();
-
-        assert!(backup_path.exists());
-        assert!(backup_path.file_name().unwrap().to_str().unwrap().contains("test_backup_001"));
-
-        // Verify backup directory structure
-        assert!(backup_dir.exists());
-    }
-
-    #[test]
-    fn test_compressed_backup() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: true, // Enable compression
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create test database
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("large_file.db"), "x".repeat(1000)).unwrap();
-
-        // Create compressed backup
-        let backup_path = backup_manager
-            .create_backup(&db_dir, Some("compressed_backup".to_string()))
-            .unwrap();
-
-        assert!(backup_path.exists());
-        assert!(backup_path.extension().and_then(|s| s.to_str()) == Some("gz"));
-    }
-
-    #[test]
-    fn test_backup_listing() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create test database
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("test.db"), "test data").unwrap();
-
-        // Create multiple backups
-        backup_manager.create_backup(&db_dir, Some("backup_001".to_string())).unwrap();
-        backup_manager.create_backup(&db_dir, Some("backup_002".to_string())).unwrap();
-        backup_manager.create_backup(&db_dir, Some("backup_003".to_string())).unwrap();
-
-        // List backups
-        let backups = backup_manager.list_backups().unwrap();
-        assert_eq!(backups.len(), 3);
-
-        // Verify backup info
-        let backup_names: Vec<&str> = backups.iter().map(|b| b.name.as_str()).collect();
-        assert!(backup_names.contains(&"backup_001"));
-        assert!(backup_names.contains(&"backup_002"));
-        assert!(backup_names.contains(&"backup_003"));
-
-        // Check that backups are sorted by creation time (newest first)
-        for i in 1..backups.len() {
-            assert!(backups[i-1].created_at >= backups[i].created_at);
-        }
-    }
-
-    #[test]
-    fn test_backup_cleanup() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 2, // Only keep 2 backups
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create test database
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("test.db"), "test data").unwrap();
-
-        // Create more backups than the limit
-        backup_manager.create_backup(&db_dir, Some("backup_001".to_string())).unwrap();
-        std::thread::sleep(Duration::from_millis(10)); // Ensure different timestamps
-        backup_manager.create_backup(&db_dir, Some("backup_002".to_string())).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        backup_manager.create_backup(&db_dir, Some("backup_003".to_string())).unwrap();
-
-        // Should only have 2 backups (oldest should be removed)
-        let backups = backup_manager.list_backups().unwrap();
-        assert_eq!(backups.len(), 2);
-
-        // Should have the 2 most recent backups
-        let backup_names: Vec<&str> = backups.iter().map(|b| b.name.as_str()).collect();
-        assert!(backup_names.contains(&"backup_002"));
-        assert!(backup_names.contains(&"backup_003"));
-        assert!(!backup_names.contains(&"backup_001")); // Should be removed
-
-        // Newest first, by times that tell apart backups made within a second
-        assert_eq!(backup_names, ["backup_003", "backup_002"]);
-        assert!(backups[0].created_at > backups[1].created_at);
-    }
-
-    #[test]
-    fn test_backup_restore() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create test database with specific content
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        let test_content = "original database content";
-        fs::write(db_dir.join("data.db"), test_content).unwrap();
-
-        // Create backup
-        let backup_path = backup_manager
-            .create_backup(&db_dir, Some("restore_test".to_string()))
-            .unwrap();
-
-        // Create restore target directory
-        let restore_dir = temp_dir.path().join("restored");
-
-        // Restore backup
-        backup_manager.restore_backup(&backup_path, &restore_dir).unwrap();
-
-        // Verify restoration
-        assert!(restore_dir.exists());
-        // Note: In the simplified implementation, we just create a placeholder
-        // In a real implementation, we'd verify the actual restored content
-    }
-
-    #[test]
-    fn test_backup_disabled() {
-        let temp_dir = TempDir::new().unwrap();
-        
-        let backup_config = BackupConfig {
-            enabled: false, // Disabled
-            backup_dir: temp_dir.path().join("backups"),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Create test database
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("test.db"), "test data").unwrap();
-
-        // Attempt to create backup (should fail)
-        let result = backup_manager.create_backup(&db_dir, Some("test".to_string()));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("disabled"));
-    }
-}
-
-/// Test configuration and deployment features
-#[cfg(test)]
 mod config_deployment_tests {
     use super::*;
 
@@ -900,56 +685,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_backup_with_monitoring() {
-        let temp_dir = TempDir::new().unwrap();
-        let backup_dir = temp_dir.path().join("backups");
-        
-        // Set up backup configuration
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: backup_dir.clone(),
-            interval_hours: 24,
-            max_backups: 3,
-            compress: false,
-        };
-
-        let backup_manager = BackupManager::new(backup_config);
-
-        // Set up monitoring
-        let config = MonitoringConfig::default();
-        let monitoring = MonitoringSystem::new(config);
-
-        // Create test database
-        let db_dir = temp_dir.path().join("database");
-        fs::create_dir_all(&db_dir).unwrap();
-        fs::write(db_dir.join("data.db"), "test database").unwrap();
-
-        // Create backup and record metrics
-        let start_time = std::time::Instant::now();
-        let backup_path = backup_manager
-            .create_backup(&db_dir, Some("monitored_backup".to_string()))
-            .unwrap();
-        let backup_duration = start_time.elapsed().as_millis() as u64;
-
-        // Record backup operation as a "system" query
-        let backup_query = OQLQuery {
-            collection: "system".to_string(),
-            operations: vec![],
-        };
-        let backup_metrics = QueryMetrics::new(&backup_query, backup_duration, 0, 0)
-            .with_index("backup_operation".to_string());
-        monitoring.record_query_metrics(backup_metrics).unwrap();
-
-        // Verify backup was created
-        assert!(backup_path.exists());
-        
-        // Verify monitoring recorded the backup operation
-        let recent_queries = monitoring.get_query_metrics(None).unwrap();
-        assert!(!recent_queries.is_empty());
-        assert!(recent_queries.iter().any(|q| q.schema == "system"));
-    }
-
-    #[test]
     fn test_full_deployment_scenario() {
         let temp_dir = TempDir::new().unwrap();
         
@@ -974,44 +709,25 @@ mod integration_tests {
         let metrics = QueryMetrics::new(&query, 120, 2, 2);
         monitoring.record_query_metrics(metrics).unwrap();
 
-        // 4. Create backup before migration
-        let backup_config = BackupConfig {
-            enabled: true,
-            backup_dir: temp_dir.path().join("backups"),
-            interval_hours: 24,
-            max_backups: 5,
-            compress: true,
-        };
-        
-        let backup_manager = BackupManager::new(backup_config);
-        let backup_path = backup_manager
-            .create_backup(&dev_config.storage.data_dir, Some("pre_migration".to_string()))
-            .unwrap();
-
-        // 5. Prepare production configuration
+        // 4. Prepare production configuration
         let mut prod_config = DatabaseConfig::for_environment(Environment::Production);
         prod_config.storage.data_dir = temp_dir.path().join("prod_data");
 
-        // 6. Validate migration
+        // 5. Validate migration
         let migration_manager = MigrationManager::new(dev_config.clone(), prod_config.clone());
         let _issues = migration_manager.validate_migration().unwrap();
         
         // May have warnings about configuration differences (not required)
         // assert!(!issues.is_empty());
 
-        // 7. Execute migration
+        // 6. Execute migration
         let migration_result = migration_manager.migrate_data().unwrap();
         assert!(migration_result.success);
 
-        // 8. Verify monitoring data is preserved
+        // 7. Verify monitoring data is preserved
         let dashboard_data = monitoring.get_dashboard_data().unwrap();
         assert!(dashboard_data.query_stats.total_queries > 0);
         assert!(dashboard_data.system_metrics.uptime_seconds >= 0);
 
-        // 9. Verify backup exists and can be listed
-        let backups = backup_manager.list_backups().unwrap();
-        assert!(!backups.is_empty());
-        assert!(backups.iter().any(|b| b.name.contains("pre_migration")));
-        assert!(backup_path.exists());
     }
 }

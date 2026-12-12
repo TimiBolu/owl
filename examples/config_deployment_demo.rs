@@ -1,5 +1,5 @@
 // Configuration and Deployment Demo
-// Demonstrates environment-specific configurations, backup/restore, and data migration
+// Demonstrates environment-specific configurations and data migration
 
 use owl_db::*;
 use std::collections::HashMap;
@@ -18,10 +18,7 @@ fn main() -> OQLResult<()> {
     // Demo 3: Environment variable configuration
     demo_env_config()?;
 
-    // Demo 4: Backup and restore
-    demo_backup_restore()?;
-
-    // Demo 5: Data migration
+    // Demo 4: Data migration
     demo_data_migration()?;
 
     println!("\n=== Configuration and Deployment Demo Complete ===");
@@ -166,77 +163,8 @@ fn demo_env_config() -> OQLResult<()> {
     Ok(())
 }
 
-fn demo_backup_restore() -> OQLResult<()> {
-    println!("--- Demo 4: Backup and Restore ---");
-
-    let temp_dir = TempDir::new().unwrap();
-    
-    // Create backup configuration
-    let backup_config = config::BackupConfig {
-        enabled: true,
-        backup_dir: temp_dir.path().join("backups").to_path_buf(),
-        interval_hours: 6,
-        max_backups: 10,
-        compress: true,
-    };
-
-    let backup_manager = BackupManager::new(backup_config);
-
-    // Create a mock database directory
-    let db_dir = temp_dir.path().join("database");
-    fs::create_dir_all(&db_dir).unwrap();
-    fs::write(db_dir.join("data.db"), "mock database data").unwrap();
-    fs::write(db_dir.join("index.idx"), "mock index data").unwrap();
-    fs::write(db_dir.join("metadata.json"), r#"{"version": "1.0", "created": "2024-01-01"}"#).unwrap();
-
-    println!("📁 Created mock database with files:");
-    println!("  data.db (18 bytes)");
-    println!("  index.idx (15 bytes)");
-    println!("  metadata.json (44 bytes)");
-
-    // Create backups
-    let backup_names = vec!["daily_backup", "weekly_backup", "monthly_backup"];
-    
-    for backup_name in &backup_names {
-        let backup_path = backup_manager.create_backup(&db_dir, Some(backup_name.to_string()))?;
-        println!("✓ Created backup: {} -> {}", backup_name, backup_path.display());
-        
-        // Small delay to ensure different timestamps
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
-    // List backups
-    let backups = backup_manager.list_backups()?;
-    println!("\n📋 Available backups ({}):", backups.len());
-    for backup in &backups {
-        println!("  📦 {} ({} bytes, compressed: {}, created: {})",
-            backup.name,
-            backup.size_bytes,
-            backup.compressed,
-            backup.created_at.format("%Y-%m-%d %H:%M:%S")
-        );
-    }
-
-    // Restore a backup
-    if let Some(backup) = backups.first() {
-        let restore_dir = temp_dir.path().join("restored");
-        backup_manager.restore_backup(&backup.path, &restore_dir)?;
-        
-        println!("\n✓ Restored backup '{}' to: {}", backup.name, restore_dir.display());
-        
-        // Verify restored files
-        if restore_dir.join("restored_backup.txt").exists() {
-            let content = fs::read_to_string(restore_dir.join("restored_backup.txt")).unwrap();
-            println!("  📄 Restored content: {}", content.lines().next().unwrap_or(""));
-        }
-    }
-
-    println!("✓ Backup and restore demo complete\n");
-    Ok(())
-}
-
 fn demo_data_migration() -> OQLResult<()> {
-    println!("--- Demo 5: Data Migration ---");
+    println!("--- Demo 4: Data Migration ---");
 
     // Create source and target configurations
     let mut source_config = DatabaseConfig::for_environment(Environment::Development);

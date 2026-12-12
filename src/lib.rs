@@ -57,9 +57,8 @@ pub use change_streams::{
     DocumentChange, Trigger, TriggerAction,
 };
 pub use config::{
-    BackupInfo, BackupManager, ConfigFormat, DatabaseConfig, Environment, LoggingConfig,
-    MigrationManager, MigrationResult, NetworkConfig, PerformanceConfig, SecurityConfig,
-    StorageConfig,
+    ConfigFormat, DatabaseConfig, Environment, LoggingConfig, MigrationManager, MigrationResult,
+    NetworkConfig, PerformanceConfig, SecurityConfig, StorageConfig,
 };
 pub use document::{Document, DocumentId, Fields, Value};
 pub use error::{OQLError, OQLResult};
