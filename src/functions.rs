@@ -1,7 +1,7 @@
 // Built-in Function Framework for OQL
 // Provides string manipulation, math, and date/time functions
 
-use crate::document::Value;
+use crate::document::{timestamp_now, to_stored_precision, Value};
 use crate::error::{OQLError, OQLResult};
 use crate::parser::FunctionDefinition;
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
@@ -1360,11 +1360,11 @@ pub fn statement_time() -> DateTime<Utc> {
     STATEMENT_TIME.with(|time| match time.get() {
         Some(Some(fixed)) => fixed,
         Some(None) => {
-            let now = Utc::now();
+            let now = timestamp_now();
             time.set(Some(Some(now)));
             now
         }
-        None => Utc::now(),
+        None => timestamp_now(),
     })
 }
 
@@ -1517,7 +1517,7 @@ fn datetime_parse(args: &[Value]) -> OQLResult<Value> {
     if args.len() == 1 {
         // Try ISO 8601 format first
         if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
-            return Ok(Value::DateTime(dt.with_timezone(&Utc)));
+            return Ok(Value::DateTime(to_stored_precision(dt.with_timezone(&Utc))));
         }
 
         // Try other common formats
@@ -1525,7 +1525,9 @@ fn datetime_parse(args: &[Value]) -> OQLResult<Value> {
 
         for format in &formats {
             if let Ok(naive_dt) = NaiveDateTime::parse_from_str(date_str, format) {
-                return Ok(Value::DateTime(Utc.from_utc_datetime(&naive_dt)));
+                return Ok(Value::DateTime(to_stored_precision(
+                    Utc.from_utc_datetime(&naive_dt),
+                )));
             }
         }
 
@@ -1544,7 +1546,9 @@ fn datetime_parse(args: &[Value]) -> OQLResult<Value> {
         };
 
         match NaiveDateTime::parse_from_str(date_str, format) {
-            Ok(naive_dt) => Ok(Value::DateTime(Utc.from_utc_datetime(&naive_dt))),
+            Ok(naive_dt) => Ok(Value::DateTime(to_stored_precision(
+                Utc.from_utc_datetime(&naive_dt),
+            ))),
             Err(_) => Err(OQLError::Generic {
                 message: format!(
                     "Unable to parse date '{}' with format '{}'",

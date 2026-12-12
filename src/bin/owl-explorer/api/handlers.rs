@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use owl_db::distributed::GlobalObjRef;
+use owl_db::document::to_stored_precision;
 use owl_db::index_manager::{IndexBackendKind, IndexManager};
 use owl_db::parser::{
     parse_oql, parse_oql_file, resolve_query_with_bindings, resolve_query_with_value_bindings,
@@ -130,7 +131,7 @@ fn parse_datetime_from_json(value: &serde_json::Value) -> Result<chrono::DateTim
         .as_str()
         .ok_or_else(|| "DateTime must be a string".to_string())?;
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
+        return Ok(to_stored_precision(dt.with_timezone(&Utc)));
     }
     let datetime_formats = [
         "%Y-%m-%d %H:%M:%S",
@@ -139,7 +140,7 @@ fn parse_datetime_from_json(value: &serde_json::Value) -> Result<chrono::DateTim
     ];
     for fmt in datetime_formats {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Ok(Utc.from_utc_datetime(&naive));
+            return Ok(to_stored_precision(Utc.from_utc_datetime(&naive)));
         }
     }
     let date_formats = ["%Y-%m-%d", "%d-%m-%Y", "%m/%d/%Y", "%d/%m/%Y"];

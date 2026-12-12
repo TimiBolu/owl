@@ -927,7 +927,7 @@ mod tests {
     }
 
     fn document() -> Document {
-        let now = Utc::now();
+        let now = crate::document::timestamp_now();
         Document {
             id: "event-1".to_string(),
             schema: "events".to_string(),

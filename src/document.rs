@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,6 +9,19 @@ pub use crate::fields::{FieldNameHasher, Fields};
 
 /// Unique identifier for documents
 pub type DocumentId = String;
+
+/// Cut an instant to the microsecond, the precision a stored record keeps.
+/// Every timestamp the engine makes or reads goes through this, so a value is
+/// the same before it is stored and after it is read back. Some clocks and
+/// written timestamps are finer than that.
+pub fn to_stored_precision(instant: DateTime<Utc>) -> DateTime<Utc> {
+    instant.trunc_subsecs(6)
+}
+
+/// The clock, at the precision a stored record keeps.
+pub fn timestamp_now() -> DateTime<Utc> {
+    to_stored_precision(Utc::now())
+}
 
 /// Core document structure for the OQL database
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -24,7 +37,7 @@ pub struct Document {
 impl Document {
     /// Create a new document with the given schema and fields
     pub fn new(schema: String, fields: crate::document::Fields) -> Self {
-        let now = Utc::now();
+        let now = timestamp_now();
         let id = Uuid::new_v4().to_string();
 
         Self {
@@ -39,7 +52,7 @@ impl Document {
 
     /// Create a document with a specific ID
     pub fn with_id(id: DocumentId, schema: String, fields: crate::document::Fields) -> Self {
-        let now = Utc::now();
+        let now = timestamp_now();
 
         Self {
             id,
@@ -54,7 +67,7 @@ impl Document {
     /// Update the document's fields and timestamp
     pub fn update_fields(&mut self, new_fields: crate::document::Fields) {
         self.fields.extend(new_fields);
-        self.updated_at = Utc::now();
+        self.updated_at = timestamp_now();
         self.version += 1; // Increment version on update
     }
 
@@ -66,14 +79,14 @@ impl Document {
     /// Set a field value
     pub fn set_field(&mut self, field_name: String, value: Value) {
         self.fields.insert(field_name, value);
-        self.updated_at = Utc::now();
+        self.updated_at = timestamp_now();
         self.version += 1; // Increment version on update
     }
 
     /// Increment the document version
     pub fn increment_version(&mut self) {
         self.version += 1;
-        self.updated_at = Utc::now();
+        self.updated_at = timestamp_now();
     }
 
     /// Create a new version of this document with updated fields
@@ -86,7 +99,7 @@ impl Document {
             schema: self.schema.clone(),
             fields: updated_fields,
             created_at: self.created_at,
-            updated_at: Utc::now(),
+            updated_at: timestamp_now(),
             version: self.version + 1,
         }
     }

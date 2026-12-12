@@ -20,7 +20,7 @@
 //! - Sorting uses a separate total order so it is deterministic for any
 //!   input: nulls first, then values grouped by type.
 
-use crate::document::Value;
+use crate::document::{to_stored_precision, Value};
 use crate::parser::ComparisonOperator;
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
@@ -29,7 +29,7 @@ use std::cmp::Ordering;
 /// calendar date (`2026-01-05`), which means midnight UTC on that day.
 pub fn parse_timestamp(text: &str) -> Option<DateTime<Utc>> {
     if let Ok(instant) = DateTime::parse_from_rfc3339(text) {
-        return Some(instant.with_timezone(&Utc));
+        return Some(to_stored_precision(instant.with_timezone(&Utc)));
     }
     chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .ok()
