@@ -1033,6 +1033,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if let Some(documents) = self.aggregate_from_columns(query, false)? {
             return Ok(documents);
         }
+        // How many values a followed path takes is how many groups it
+        // makes, which the columns can answer. Only they are asked: by
+        // rows, the query as written is no worse.
+        if let Some(grouped) = Self::distinct_path_as_groups(query) {
+            if let Some(documents) = self.aggregate_from_columns(&grouped, false)? {
+                return Ok(documents);
+            }
+        }
         let mut documents = Vec::new();
         let mut is_insert_only = false;
         let mut filters_applied = 0;
@@ -1186,6 +1194,51 @@ impl<S: DocumentStore> QueryExecutor<S> {
             serde_json::Value::Array(items) => items.iter().any(Self::reads_by_name),
             _ => false,
         }
+    }
+
+    /// `.where { .. }.select { c: .a.b }.distinct().count()` as the count of
+    /// the groups `.a.b` makes. `None` for any other query.
+    fn distinct_path_as_groups(query: &OQLQuery) -> Option<OQLQuery> {
+        let leading = query
+            .operations
+            .iter()
+            .take_while(|operation| matches!(operation, Operation::Where(_)))
+            .count();
+        let [Operation::Select(select), Operation::Distinct, Operation::Count] =
+            &query.operations[leading..]
+        else {
+            return None;
+        };
+        let [crate::parser::SelectField {
+            expression: Expression::FieldAccess(path),
+            ..
+        }] = select.fields.as_slice()
+        else {
+            return None;
+        };
+        // One step is a field of the row itself, which may hold a list.
+        if path.path.len() < 2 {
+            return None;
+        }
+        let mut operations = query.operations[..leading].to_vec();
+        operations.push(Operation::GroupBy(GroupByBlock {
+            fields: vec![path.clone()],
+            computed: Vec::new(),
+        }));
+        operations.push(Operation::Select(crate::parser::SelectBlock {
+            fields: vec![crate::parser::SelectField {
+                alias: Some("n".to_string()),
+                expression: Expression::FunctionCall {
+                    name: "count".to_string(),
+                    args: Vec::new(),
+                },
+            }],
+        }));
+        operations.push(Operation::Count);
+        Some(OQLQuery {
+            collection: query.collection.clone(),
+            operations,
+        })
     }
 
     /// Whole rows of one collection combined as sets are the rows that pass
@@ -3562,8 +3615,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 return Ok(None);
             }
         }
+        // What only follows a reference needs no more of a row than the
+        // reference, which a column holds.
+        let by_reference = needs_row && unwound.is_none() && plan.follows_references_only();
         if needs_row && unwound.is_none() {
-            if !with_row_evaluation {
+            if !with_row_evaluation && !by_reference {
                 return Ok(None);
             }
             // The row the evaluator sees carries every field the query
@@ -3581,10 +3637,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // When nothing asks for the row itself, the fields come from whole
         // columns, and the filters storage would have run are run on the
         // columns first.
-        let columns = match needs_row || unwound.is_some() {
+        let columns = match (needs_row && !by_reference) || unwound.is_some() {
             false => self.fold_columns(&query.collection, &plan.fields, &filters)?,
             true => None,
         };
+        if columns.is_none() && by_reference && !with_row_evaluation {
+            return Ok(None);
+        }
         let outer_values: std::cell::RefCell<Vec<Value>> = std::cell::RefCell::new(Vec::new());
         let itself: std::cell::RefCell<Value> = std::cell::RefCell::new(Value::Null);
         let batches = match (&columns, &unwound) {
@@ -3848,9 +3907,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         ColumnData::Vectors { .. } => return None,
                     })
                 };
+                // The references that are followed, which the evaluator reads
+                // from the row when it has not met one before.
+                let followed: Vec<usize> = match by_reference {
+                    true => plan.followed_slots(),
+                    false => Vec::new(),
+                };
                 let mut one = |row: usize| -> OQLResult<bool> {
                     for (field, value) in current.iter_mut().enumerate() {
                         *value = cell(field, row);
+                    }
+                    for &slot in &followed {
+                        let held = match current[slot] {
+                            Some(ProjectedValueRef::Reference(reference)) => Value::Reference(reference),
+                            None | Some(ProjectedValueRef::Null) => Value::Null,
+                            // Not a reference: the rows must be read.
+                            Some(_) => return Ok(false),
+                        };
+                        scratch.fields.insert(plan.fields[slot].clone(), held);
                     }
                     each(&current, &scratch)
                 };
@@ -17694,6 +17768,37 @@ impl FoldPlan {
             .iter()
             .find(|(known, _)| known == name)
             .map(|(_, position)| *position)
+    }
+
+    /// Whether all that the evaluator is needed for is to follow references
+    /// held in fields: then those fields are all it needs of a row.
+    fn follows_references_only(&self) -> bool {
+        let answered = |input: &RowInput| {
+            matches!(
+                input,
+                RowInput::Rows | RowInput::Slot(_) | RowInput::Itself | RowInput::Through { .. }
+            )
+        };
+        self.residual.is_empty()
+            && self.keys.iter().all(answered)
+            && self
+                .aggregates
+                .iter()
+                .all(|aggregate| answered(&aggregate.input) && aggregate.filters.is_empty())
+    }
+
+    /// The fields whose references are followed.
+    fn followed_slots(&self) -> Vec<usize> {
+        let inputs = self.keys.iter().chain(self.aggregates.iter().map(|aggregate| &aggregate.input));
+        let mut slots: Vec<usize> = inputs
+            .filter_map(|input| match input {
+                RowInput::Through { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     }
 
     /// Whether any part needs the evaluator, and so a row to give it.
