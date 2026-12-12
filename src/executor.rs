@@ -1552,7 +1552,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         fields: &[String],
         filters: &[ScanPredicate],
     ) -> OQLResult<Option<(crate::storage::ColumnBatch, Option<Vec<u32>>)>> {
-        if fields.is_empty() || !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+        // A count reads no field, but its filters still name the columns
+        // that decide it.
+        if fields.is_empty() && filters.is_empty()
+            || !COLUMN_AGGREGATION.with(|enabled| enabled.get())
+        {
             return Ok(None);
         }
         // The filters as parts that must all hold.
