@@ -1078,6 +1078,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     // Whole columns answer a filter on plain fields without
                     // reaching into a single row.
                     return Ok(rows);
+                } else if let Some(rows) = self.count_by_tallies(query)? {
+                    return Ok(rows);
                 } else if let Some(rows) = self.count_of_held_rows(query)? {
                     // Rows the store holds decoded are judged where they
                     // are, which costs less than reading their columns.
@@ -1815,6 +1817,143 @@ impl<S: DocumentStore> QueryExecutor<S> {
             ColumnData::Vectors { .. } => return false,
         }
         true
+    }
+
+    /// `collection.where { .. }.count()` whose filter asks only whether, or
+    /// how many, related rows there are: `.orders.where { .. }.exists()`,
+    /// `!.tickets.exists()`, `.reviews.count() > 2`. Each such question is
+    /// answered for every row at once by a tally of the related rows, and
+    /// the rows are then counted by their references, none being read.
+    /// `None` for any other query.
+    fn count_by_tallies(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) || !StatementGuard::active() {
+            return Ok(None);
+        }
+        let Some((Operation::Count, filters)) = query.operations.split_last() else {
+            return Ok(None);
+        };
+        let mut questions = Vec::new();
+        let mut tests = Vec::with_capacity(filters.len());
+        for operation in filters {
+            let Operation::Where(block) = operation else {
+                return Ok(None);
+            };
+            let Some(test) = self.related_test(&block.condition, &mut questions) else {
+                return Ok(None);
+            };
+            tests.push(test);
+        }
+        if questions.is_empty() {
+            return Ok(None);
+        }
+        let collection = &query.collection;
+        let Some(total) = self.store.collection_len(collection)? else {
+            return Ok(None);
+        };
+        let mut tallies = Vec::with_capacity(questions.len());
+        for question in &questions {
+            let ReverseRelationship::Declared { source, .. } =
+                self.reverse_relationship(collection, question.relationship)?
+            else {
+                return Ok(None);
+            };
+            // The filters a tally of a count may have, as in `related_count`.
+            if !question.filters.iter().all(|operation| {
+                matches!(operation, Operation::Where(block)
+                    if Self::is_pipeline_safe_condition(&block.condition)
+                        || !Self::operation_names(operation, collection))
+            }) {
+                return Ok(None);
+            }
+            // And worth a pass over the referring rows only when as many
+            // rows ask as would make it so there.
+            let Some(referring) = self.store.collection_len(&source)? else {
+                return Ok(None);
+            };
+            if total <= (referring / 16).max(ROWS_BEFORE_TALLY) {
+                return Ok(None);
+            }
+            let Some(tally) =
+                self.tally_related(collection, question.relationship, question.filters, &Operation::Count)?
+            else {
+                return Ok(None);
+            };
+            tallies.push(tally);
+        }
+        let Some(rows) = self.store.collection_object_refs(collection)? else {
+            return Ok(None);
+        };
+        let mut count = 0i64;
+        let mut answers = Vec::with_capacity(questions.len());
+        for row in rows.iter() {
+            answers.clear();
+            for (question, tally) in questions.iter().zip(&tallies) {
+                let related = tally.get(row).cloned().unwrap_or(Value::Integer(0));
+                let answer = match question.exists {
+                    true => Value::Boolean(matches!(related, Value::Integer(count) if count > 0)),
+                    false => related,
+                };
+                answers.push(self.compare_values(&answer, question.operator, &question.wanted)?);
+            }
+            if tests.iter().all(|test| test.passes(&answers)) {
+                count += 1;
+            }
+        }
+        RELATED_COUNTS_RUN.with(|runs| runs.set(runs.get() + 1));
+        let mut result = self.apply_count_operation(Vec::new())?;
+        result[0].fields.insert("count".to_string(), Value::Integer(count));
+        Ok(Some(result))
+    }
+
+    /// `condition` as questions about related rows joined by `&&`, `||` and
+    /// `!`, the questions being added to `questions`. `None` when it asks
+    /// anything else.
+    fn related_test<'a>(
+        &self,
+        condition: &'a Condition,
+        questions: &mut Vec<RelatedQuestion<'a>>,
+    ) -> Option<RelatedTest> {
+        Some(match condition {
+            Condition::And(left, right) => RelatedTest::And(
+                Box::new(self.related_test(left, questions)?),
+                Box::new(self.related_test(right, questions)?),
+            ),
+            Condition::Or(left, right) => RelatedTest::Or(
+                Box::new(self.related_test(left, questions)?),
+                Box::new(self.related_test(right, questions)?),
+            ),
+            Condition::Not(inner) => RelatedTest::Not(Box::new(self.related_test(inner, questions)?)),
+            Condition::Comparison {
+                left: Expression::CollectionExpression { source, operations },
+                operator,
+                right: Expression::Literal(literal),
+            } => {
+                let Expression::FieldAccess(access) = source.as_ref() else {
+                    return None;
+                };
+                let [relationship] = access.path.as_slice() else {
+                    return None;
+                };
+                let (last, filters) = operations.split_last()?;
+                let exists = match last {
+                    Operation::Exists => true,
+                    Operation::Count => false,
+                    _ => return None,
+                };
+                if DocumentSystemField::from_name(relationship).is_some() {
+                    return None;
+                }
+                questions.push(RelatedQuestion {
+                    relationship,
+                    filters,
+                    exists,
+                    operator,
+                    wanted: self.literal_to_value(literal),
+                });
+                RelatedTest::Question(questions.len() - 1)
+            }
+            _ => return None,
+        })
     }
 
     /// `collection.where { .. }.count()` over rows the store holds decoded:
@@ -8387,9 +8526,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
         path: &[String],
         operations: &[Operation],
     ) -> OQLResult<Option<Value>> {
-        /// Rows answered through the index before a tally is worth a scan.
-        const ROWS_BEFORE_TALLY: usize = 64;
-
         let [name] = path else {
             return Ok(None);
         };
@@ -17705,6 +17841,17 @@ pub fn column_scans_run() -> u64 {
     COLUMN_SCANS_RUN.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// How many counts this thread has answered from tallies of related rows.
+    static RELATED_COUNTS_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many counts this thread has answered from tallies of related rows
+/// without reading a row of the collection counted. For tests.
+pub fn related_counts_run() -> u64 {
+    RELATED_COUNTS_RUN.with(std::cell::Cell::get)
+}
+
 pub fn column_folds_run() -> u64 {
     COLUMN_FOLDS_RUN.with(std::cell::Cell::get)
 }
@@ -18183,6 +18330,39 @@ struct StatementScope {
     /// The rows of one collection that refer to one named document,
     /// arranged by the document they refer to through another field.
     also_referring: HashMap<String, Arc<HashMap<String, Vec<Arc<Document>>>>>,
+}
+
+/// Rows answered through the index before a tally is worth a scan.
+const ROWS_BEFORE_TALLY: usize = 64;
+
+/// What a filter asks of each row's related rows.
+struct RelatedQuestion<'a> {
+    relationship: &'a str,
+    filters: &'a [Operation],
+    /// `exists()`, and otherwise `count()`.
+    exists: bool,
+    operator: &'a ComparisonOperator,
+    wanted: Value,
+}
+
+/// How a filter puts its questions together. Each question is named by its
+/// place among the answers.
+enum RelatedTest {
+    Question(usize),
+    And(Box<RelatedTest>, Box<RelatedTest>),
+    Or(Box<RelatedTest>, Box<RelatedTest>),
+    Not(Box<RelatedTest>),
+}
+
+impl RelatedTest {
+    fn passes(&self, answers: &[bool]) -> bool {
+        match self {
+            Self::Question(question) => answers[*question],
+            Self::And(left, right) => left.passes(answers) && right.passes(answers),
+            Self::Or(left, right) => left.passes(answers) || right.passes(answers),
+            Self::Not(inner) => !inner.passes(answers),
+        }
+    }
 }
 
 /// The state of one relationship tally within a statement.

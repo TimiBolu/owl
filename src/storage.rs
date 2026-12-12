@@ -958,6 +958,13 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The internal reference of every row of a collection, in no order a
+    /// caller may rely on, for asking something of each row by its
+    /// reference alone. `None` when this backend cannot list them.
+    fn collection_object_refs(&self, _schema: &str) -> OQLResult<Option<Arc<Vec<ObjRef>>>> {
+        Ok(None)
+    }
+
     /// Show `visitor` every entry of a native scalar index in `range`, as
     /// its encoded key and the object filed under it, in key order, without
     /// copying the keys. The range's limit and cursor are not applied. The
