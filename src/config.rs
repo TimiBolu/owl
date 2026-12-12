@@ -671,7 +671,7 @@ impl BackupManager {
                         .created()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0))
+                        .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()))
                         .flatten()
                         .unwrap_or_else(chrono::Utc::now),
                     compressed: path.extension().and_then(|s| s.to_str()) == Some("gz"),
@@ -679,8 +679,10 @@ impl BackupManager {
             }
         }
 
-        // Sort by creation time (newest first)
-        backups.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        // Sort by creation time (newest first). Two made within one tick of
+        // the file system's clock are told apart by name, which for an
+        // unnamed backup is when it was made.
+        backups.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.name.cmp(&a.name)));
 
         Ok(backups)
     }

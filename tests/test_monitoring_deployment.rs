@@ -645,6 +645,10 @@ mod backup_restore_tests {
         assert!(backup_names.contains(&"backup_002"));
         assert!(backup_names.contains(&"backup_003"));
         assert!(!backup_names.contains(&"backup_001")); // Should be removed
+
+        // Newest first, by times that tell apart backups made within a second
+        assert_eq!(backup_names, ["backup_003", "backup_002"]);
+        assert!(backups[0].created_at > backups[1].created_at);
     }
 
     #[test]
