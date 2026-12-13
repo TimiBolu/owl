@@ -472,9 +472,17 @@ impl IndexScanExec {
             state.range.after = Some(cursor);
         }
 
-        // Fetch enough entries to amortize tree traversal while keeping
-        // selective top-K queries from materializing a fixed 1,024-entry page.
-        state.range.limit = Some(row_goal.saturating_mul(4).clamp(64, 1024));
+        // Only as many entries as are wanted, until one is turned away: a
+        // scan that rejects nothing reads no entry it will not use. After
+        // that, enough more to amortize tree traversal, and never a fixed
+        // 1,024-entry page for a selective top-K query.
+        let rejected = self.metrics.rejected_by_prefilter
+            + self.metrics.rejected_by_key
+            + self.metrics.rejected_by_residual;
+        state.range.limit = Some(match rejected {
+            0 => row_goal.clamp(1, 1024),
+            _ => row_goal.saturating_mul(4).clamp(64, 1024),
+        });
         self.metrics.index_pages_requested += 1;
         let storage = self
             .storage
@@ -1930,6 +1938,8 @@ mod tests {
         let documents = scan.collect_all().unwrap();
         assert_eq!(documents.len(), 2);
         assert_eq!(scan.access_path().unwrap().rows_loaded, 2);
+        // With nothing turned away, no entry is read that is not used.
+        assert_eq!(scan.metrics.index_entries_fetched, 2);
         assert!(documents
             .iter()
             .all(|document| document.fields.len() == 1 && document.fields.contains_key("level")));
