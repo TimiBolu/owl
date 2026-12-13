@@ -5690,21 +5690,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// a result that returns rows unshaped, `*`, the row itself (`.`), a
     /// bare name, or a user function, whose body may read anything.
     fn fields_read_by(&self, query: &OQLQuery) -> Option<Vec<String>> {
-        let shapes_rows = |operation: &Operation| {
-            matches!(
-                operation,
-                Operation::Select(_)
-                    | Operation::GroupBy(_)
-                    | Operation::Count
-                    | Operation::Exists
-                    | Operation::Sum(_)
-                    | Operation::Avg(_)
-                    | Operation::Min(_)
-                    | Operation::Max(_)
-                    | Operation::AggregateExpr { .. }
-                    | Operation::Step(_)
-            )
-        };
         let mut shaped = false;
         for operation in &query.operations {
             match operation {
@@ -5725,96 +5710,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 // So does combining them with another query's, and a walk
                 // returns rows that nothing has shaped.
                 Operation::Combine { .. } | Operation::Walk { .. } => return None,
-                operation => shaped |= shapes_rows(operation),
+                operation => shaped |= Self::shapes_rows(operation),
             }
         }
         if !shaped {
             return None;
         }
 
-        fn collect(
-            node: &serde_json::Value,
-            user_function: &dyn Fn(&str) -> bool,
-            fields: &mut HashSet<String>,
-        ) -> bool {
-            match node {
-                serde_json::Value::Object(object) => {
-                    // Any `{ path: [..] }`: a field access, an aggregate's
-                    // path, a group key, a step.
-                    if let Some(path) = object.get("path").and_then(|path| path.as_array()) {
-                        match path.first().and_then(|name| name.as_str()) {
-                            None | Some("*") => return false,
-                            Some(first) => {
-                                fields.insert(first.to_string());
-                            }
-                        }
-                    }
-                    if let Some(name) = object.get("Identifier").and_then(|name| name.as_str()) {
-                        // A bare name may be a field of the row. The marker
-                        // for "the rows in hand" is not; it only matters
-                        // when what it returns is left unshaped.
-                        if name != crate::parser::CURRENT_ROWS
-                            && name != crate::parser::OMITTED_FIELD
-                            && !name.starts_with('$')
-                        {
-                            fields.insert(name.to_string());
-                        }
-                    }
-                    if let Some(call) = object.get("FunctionCall") {
-                        if call
-                            .get("name")
-                            .and_then(|name| name.as_str())
-                            .is_some_and(user_function)
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(access) = object.get("ChainedAccess") {
-                        // `collection.field` inside a nested query reads
-                        // that field of the enclosing row.
-                        if let Some(field) = access.get("field").and_then(|field| field.as_str()) {
-                            fields.insert(field.to_string());
-                        }
-                    }
-                    if let Some(nested) = object.get("CollectionExpression") {
-                        let over_rows_in_hand = nested
-                            .get("source")
-                            .and_then(|source| source.get("Identifier"))
-                            .and_then(|name| name.as_str())
-                            == Some(crate::parser::CURRENT_ROWS);
-                        let shaped = nested
-                            .get("operations")
-                            .and_then(|operations| operations.as_array())
-                            .is_some_and(|operations| {
-                                operations.iter().any(|operation| {
-                                    [
-                                        "Select", "Count", "Exists", "Sum", "Avg", "Min", "Max",
-                                        "AggregateExpr", "Step", "GroupBy",
-                                    ]
-                                    .iter()
-                                    .any(|kind| {
-                                        operation.get(kind).is_some()
-                                            || operation.as_str() == Some(kind)
-                                    })
-                                })
-                            });
-                        if over_rows_in_hand && !shaped {
-                            return false;
-                        }
-                    }
-                    object
-                        .values()
-                        .all(|value| collect(value, user_function, fields))
-                }
-                serde_json::Value::Array(items) => items
-                    .iter()
-                    .all(|item| collect(item, user_function, fields)),
-                _ => true,
-            }
-        }
-
-        let tree = serde_json::to_value(&query.operations).ok()?;
-        let mut fields = HashSet::new();
         // A function written by a user may be given a row and read anything
         // of it. A library function is given values, which are named.
         let user_function = |name: &str| {
@@ -5822,7 +5724,185 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .get_user_function(name)
                 .is_some_and(|function| !function.library)
         };
-        collect(&tree, &user_function, &mut fields).then(|| fields.into_iter().collect())
+        let mut fields = HashSet::new();
+        query
+            .operations
+            .iter()
+            .all(|operation| Self::names_read_by(operation, &user_function, &mut fields))
+            .then(|| fields.into_iter().collect())
+    }
+
+    /// Whether an operation gives something other than the rows it is given.
+    fn shapes_rows(operation: &Operation) -> bool {
+        matches!(
+            operation,
+            Operation::Select(_)
+                | Operation::GroupBy(_)
+                | Operation::Count
+                | Operation::Exists
+                | Operation::Sum(_)
+                | Operation::Avg(_)
+                | Operation::Min(_)
+                | Operation::Max(_)
+                | Operation::AggregateExpr { .. }
+                | Operation::Step(_)
+        )
+    }
+
+    /// The names an operation may read of a row, added to `fields`, those of
+    /// nested scopes included. `false` when it may read more than it names.
+    fn names_read_by(
+        operation: &Operation,
+        user_function: &dyn Fn(&str) -> bool,
+        fields: &mut HashSet<String>,
+    ) -> bool {
+        // Every part is looked at whatever an earlier one answered: once
+        // any answers `false` the names are not used.
+        let mut known = true;
+        let mut expression = |node: &Expression, fields: &mut HashSet<String>| {
+            known &= Self::names_read_in(node, user_function, fields);
+        };
+        let mut path_known = true;
+        match operation {
+            Operation::Where(WhereBlock { condition }) => Self::each_compared(condition, &mut |node| {
+                expression(node, fields)
+            }),
+            Operation::Having(block) => {
+                Self::each_compared(&block.condition, &mut |node| expression(node, fields))
+            }
+            Operation::Select(block) => {
+                block.fields.iter().for_each(|field| expression(&field.expression, fields))
+            }
+            Operation::Sort(block) => {
+                block.fields.iter().for_each(|field| expression(&field.expression, fields))
+            }
+            Operation::GroupBy(block) | Operation::PartitionBy(block) => {
+                for path in &block.fields {
+                    path_known &= Self::note_path(path, fields);
+                }
+                block.computed.iter().for_each(|key| expression(&key.expression, fields));
+            }
+            Operation::Insert(block) => {
+                block.fields.iter().for_each(|field| expression(&field.value, fields))
+            }
+            Operation::InsertMany(blocks) => blocks
+                .iter()
+                .flat_map(|block| &block.fields)
+                .for_each(|field| expression(&field.value, fields)),
+            Operation::Upsert(block) => {
+                block.fields.iter().for_each(|field| expression(&field.value, fields))
+            }
+            Operation::Update(block) => {
+                block.fields.iter().for_each(|field| expression(&field.value, fields))
+            }
+            Operation::Subtotals { keys, .. } => keys.iter().for_each(|key| expression(key, fields)),
+            Operation::Call(arguments) => {
+                arguments.iter().for_each(|argument| expression(argument, fields))
+            }
+            Operation::InsertFrom(node) => expression(node, fields),
+            Operation::LimitExpr(node)
+            | Operation::OffsetExpr(node)
+            | Operation::Last(node)
+            | Operation::AggregateExpr { input: node, .. }
+            | Operation::Combine { other: node, .. }
+            | Operation::Capture { source: node, .. } => expression(node, fields),
+            Operation::Step(path)
+            | Operation::Sum(path)
+            | Operation::Avg(path)
+            | Operation::Min(path)
+            | Operation::Max(path) => path_known &= Self::note_path(path, fields),
+            Operation::Walk { path, depth, .. } => {
+                path_known &= Self::note_path(path, fields);
+                depth.iter().for_each(|depth| expression(depth, fields));
+            }
+            Operation::Nearest(block) => {
+                path_known &= Self::note_path(&block.field, fields);
+                std::iter::once(&block.query)
+                    .chain(&block.k_expression)
+                    .chain(&block.within)
+                    .for_each(|node| expression(node, fields));
+            }
+            Operation::FunctionDef(definition) => definition
+                .parameters
+                .iter()
+                .filter_map(|parameter| parameter.default.as_ref())
+                .chain(std::iter::once(&definition.body))
+                .for_each(|node| expression(node, fields)),
+            Operation::Delete
+            | Operation::Limit(_)
+            | Operation::Offset(_)
+            | Operation::Distinct
+            | Operation::Explain
+            | Operation::First
+            | Operation::Exists
+            | Operation::Count => {}
+        }
+        known && path_known
+    }
+
+    /// A path's first name, added to `fields`. `false` for a path that names
+    /// no one field.
+    fn note_path(access: &FieldAccess, fields: &mut HashSet<String>) -> bool {
+        match access.path.first().map(String::as_str) {
+            None | Some("*") => false,
+            Some(first) => {
+                fields.insert(first.to_string());
+                true
+            }
+        }
+    }
+
+    /// [`Self::names_read_by`] for one expression.
+    fn names_read_in(
+        expression: &Expression,
+        user_function: &dyn Fn(&str) -> bool,
+        fields: &mut HashSet<String>,
+    ) -> bool {
+        match expression {
+            Expression::FieldAccess(access) => return Self::note_path(access, fields),
+            // A bare name may be a field of the row. The marker for "the
+            // rows in hand" is not; it only matters when what it returns is
+            // left unshaped.
+            Expression::Identifier(name) => {
+                if name != crate::parser::CURRENT_ROWS
+                    && name != crate::parser::OMITTED_FIELD
+                    && !name.starts_with('$')
+                {
+                    fields.insert(name.clone());
+                }
+            }
+            Expression::FunctionCall { name, .. } if user_function(name) => return false,
+            // `collection.field` inside a nested query reads that field of
+            // the enclosing row.
+            Expression::ChainedAccess { field, .. } => {
+                fields.insert(field.clone());
+            }
+            Expression::CollectionExpression { source, operations } => {
+                let over_rows_in_hand = matches!(
+                    source.as_ref(),
+                    Expression::Identifier(name) if name == crate::parser::CURRENT_ROWS
+                );
+                if over_rows_in_hand && !operations.iter().any(Self::shapes_rows) {
+                    return false;
+                }
+                return Self::names_read_in(source, user_function, fields)
+                    && operations
+                        .iter()
+                        .all(|operation| Self::names_read_by(operation, user_function, fields));
+            }
+            Expression::QueryExpression { query } => {
+                return query
+                    .operations
+                    .iter()
+                    .all(|operation| Self::names_read_by(operation, user_function, fields));
+            }
+            _ => {}
+        }
+        let mut known = true;
+        Self::each_operand(expression, &mut |operand| {
+            known &= Self::names_read_in(operand, user_function, fields)
+        });
+        known
     }
 
     /// Explain the native indexed read plan selected for this query. `None`
@@ -18850,43 +18930,10 @@ mod tests {
         (executor, temp_dir)
     }
 
-    /// The walk of a query's own names and bare `count()` calls, held to
-    /// what a walk of the query's serialised form finds: every kind of
-    /// expression, each holding the next.
-    #[test]
-    fn walking_a_query_agrees_with_walking_its_serialised_form() {
-        use crate::parser::{
-            BinaryOperator, ComparisonOperator, Literal, MatchArm, MatchPattern, ObjectField,
-        };
-
-        fn serialised_names(node: &serde_json::Value, names: &mut Vec<String>) {
-            match node {
-                serde_json::Value::Object(fields) => {
-                    if let Some(path) = fields
-                        .get("FieldAccess")
-                        .and_then(|access| access.get("path"))
-                        .and_then(|path| path.as_array())
-                    {
-                        names.extend(path.first().and_then(|name| name.as_str()).map(String::from));
-                    }
-                    for (key, value) in fields {
-                        match key.as_str() {
-                            "QueryExpression" => {}
-                            "CollectionExpression" => {
-                                if let Some(source) = value.get("source") {
-                                    serialised_names(source, names);
-                                }
-                            }
-                            _ => serialised_names(value, names),
-                        }
-                    }
-                }
-                serde_json::Value::Array(items) => {
-                    items.iter().for_each(|item| serialised_names(item, names))
-                }
-                _ => {}
-            }
-        }
+    /// Every kind of expression, each holding each of the others, with
+    /// fields, bare names and calls inside.
+    fn every_expression() -> Vec<Expression> {
+        use crate::parser::{BinaryOperator, Literal, MatchArm, MatchPattern, ObjectField};
 
         let mut next = 0;
         let mut field = || {
@@ -18894,11 +18941,6 @@ mod tests {
             Expression::FieldAccess(FieldAccess { path: vec![format!("f{next}"), "then".into()] })
         };
         let count = || Expression::FunctionCall { name: "count".into(), args: Vec::new() };
-        let same = |left: Expression, right: Expression| Condition::Comparison {
-            left,
-            operator: ComparisonOperator::Equal,
-            right,
-        };
         // Each form around two expressions, so that both places are walked.
         type Around = fn(Box<Expression>, Box<Expression>, Box<Condition>) -> Expression;
         let forms: Vec<Around> = vec![
@@ -18952,13 +18994,58 @@ mod tests {
         for outer in &forms {
             for inner in &forms {
                 for leaf in [field(), count()] {
-                    let condition = Box::new(same(leaf.clone(), field()));
+                    let condition = Box::new(equal(leaf.clone(), field()));
                     let nested = inner(Box::new(leaf), Box::new(field()), condition.clone());
                     expressions.push(outer(Box::new(nested), Box::new(field()), condition));
                 }
             }
         }
-        for expression in expressions {
+        expressions
+    }
+
+    fn equal(left: Expression, right: Expression) -> Condition {
+        Condition::Comparison {
+            left,
+            operator: crate::parser::ComparisonOperator::Equal,
+            right,
+        }
+    }
+
+    /// The walk of a query's own names and bare `count()` calls, held to
+    /// what a walk of the query's serialised form finds: every kind of
+    /// expression, each holding the next.
+    #[test]
+    fn walking_a_query_agrees_with_walking_its_serialised_form() {
+        fn serialised_names(node: &serde_json::Value, names: &mut Vec<String>) {
+            match node {
+                serde_json::Value::Object(fields) => {
+                    if let Some(path) = fields
+                        .get("FieldAccess")
+                        .and_then(|access| access.get("path"))
+                        .and_then(|path| path.as_array())
+                    {
+                        names.extend(path.first().and_then(|name| name.as_str()).map(String::from));
+                    }
+                    for (key, value) in fields {
+                        match key.as_str() {
+                            "QueryExpression" => {}
+                            "CollectionExpression" => {
+                                if let Some(source) = value.get("source") {
+                                    serialised_names(source, names);
+                                }
+                            }
+                            _ => serialised_names(value, names),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| serialised_names(item, names))
+                }
+                _ => {}
+            }
+        }
+
+        for expression in every_expression() {
             let tree = serde_json::to_value(&expression).unwrap();
             let mut expected = Vec::new();
             serialised_names(&tree, &mut expected);
@@ -18981,13 +19068,221 @@ mod tests {
                     _ => false,
                 }
             }
-            let condition = same(expression, Expression::Literal(Literal::Null));
+            let condition = equal(expression, Expression::Literal(crate::parser::Literal::Null));
             assert_eq!(
                 QueryExecutor::<RustStore>::counts_nothing(&condition),
                 serialised_count(&serde_json::to_value(&condition).unwrap()),
                 "{condition:?}"
             );
         }
+    }
+
+    fn serialised_read(
+        node: &serde_json::Value,
+        user_function: &dyn Fn(&str) -> bool,
+        fields: &mut HashSet<String>,
+    ) -> bool {
+        match node {
+            serde_json::Value::Object(object) => {
+                // Any `{ path: [..] }`: a field access, an aggregate's
+                // path, a group key, a step.
+                if let Some(path) = object.get("path").and_then(|path| path.as_array()) {
+                    match path.first().and_then(|name| name.as_str()) {
+                        None | Some("*") => return false,
+                        Some(first) => {
+                            fields.insert(first.to_string());
+                        }
+                    }
+                }
+                if let Some(name) = object.get("Identifier").and_then(|name| name.as_str()) {
+                    // A bare name may be a field of the row. The marker
+                    // for "the rows in hand" is not; it only matters
+                    // when what it returns is left unshaped.
+                    if name != crate::parser::CURRENT_ROWS
+                        && name != crate::parser::OMITTED_FIELD
+                        && !name.starts_with('$')
+                    {
+                        fields.insert(name.to_string());
+                    }
+                }
+                if let Some(call) = object.get("FunctionCall") {
+                    if call
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .is_some_and(user_function)
+                    {
+                        return false;
+                    }
+                }
+                if let Some(access) = object.get("ChainedAccess") {
+                    // `collection.field` inside a nested query reads
+                    // that field of the enclosing row.
+                    if let Some(field) = access.get("field").and_then(|field| field.as_str()) {
+                        fields.insert(field.to_string());
+                    }
+                }
+                if let Some(nested) = object.get("CollectionExpression") {
+                    let over_rows_in_hand = nested
+                        .get("source")
+                        .and_then(|source| source.get("Identifier"))
+                        .and_then(|name| name.as_str())
+                        == Some(crate::parser::CURRENT_ROWS);
+                    let shaped = nested
+                        .get("operations")
+                        .and_then(|operations| operations.as_array())
+                        .is_some_and(|operations| {
+                            operations.iter().any(|operation| {
+                                [
+                                    "Select", "Count", "Exists", "Sum", "Avg", "Min", "Max",
+                                    "AggregateExpr", "Step", "GroupBy",
+                                ]
+                                .iter()
+                                .any(|kind| {
+                                    operation.get(kind).is_some()
+                                        || operation.as_str() == Some(kind)
+                                })
+                            })
+                        });
+                    if over_rows_in_hand && !shaped {
+                        return false;
+                    }
+                }
+                object
+                    .values()
+                    .all(|value| serialised_read(value, user_function, fields))
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .all(|item| serialised_read(item, user_function, fields)),
+            _ => true,
+        }
+    }
+
+    /// The names a query reads of a row, held to what a walk of its
+    /// serialised form finds, for every kind of operation and expression.
+    #[test]
+    fn listing_names_read_agrees_with_reading_the_serialised_form() {
+        for operations in operations_holding(every_expression()) {
+            assert_names_read_agree(&operations);
+        }
+    }
+
+    fn assert_names_read_agree(operations: &[Operation]) {
+        let user_function = |name: &str| name == "count";
+        for operation in operations {
+            let mut expected = HashSet::new();
+            let tree = serde_json::to_value(operation).unwrap();
+            let known = serialised_read(&tree, &user_function, &mut expected);
+            let mut names = HashSet::new();
+            assert_eq!(
+                QueryExecutor::<RustStore>::names_read_by(operation, &user_function, &mut names),
+                known,
+                "{operation:?}"
+            );
+            // Names matter only when all of them are known.
+            if known {
+                assert_eq!(names, expected, "{operation:?}");
+            }
+        }
+    }
+
+    /// Operations of every kind, holding the expressions between them.
+    fn operations_holding(expressions: Vec<Expression>) -> Vec<Vec<Operation>> {
+        use crate::parser::*;
+        let path = |name: &str| FieldAccess { path: vec![name.to_string()] };
+        let paths = [path("p"), path("*"), FieldAccess { path: Vec::new() }];
+        let mut all: Vec<Vec<Operation>> = Vec::new();
+        for path in paths {
+            all.push(vec![
+                Operation::Step(path.clone()),
+                Operation::Sum(path.clone()),
+                Operation::Avg(path.clone()),
+                Operation::Min(path.clone()),
+                Operation::Max(path.clone()),
+                Operation::GroupBy(GroupByBlock { fields: vec![path.clone()], computed: Vec::new() }),
+                Operation::PartitionBy(GroupByBlock { fields: vec![path.clone()], computed: Vec::new() }),
+                Operation::Walk { path, depth: None, every: false, paths: false },
+            ]);
+        }
+        all.push(vec![
+            Operation::Delete,
+            Operation::Limit(1),
+            Operation::Offset(1),
+            Operation::Distinct,
+            Operation::Explain,
+            Operation::First,
+            Operation::Exists,
+            Operation::Count,
+        ]);
+        // Names no operation: an update, an object and a bare name.
+        for name in ["name", "$bound", CURRENT_ROWS, OMITTED_FIELD] {
+            all.push(vec![Operation::LimitExpr(Expression::Identifier(name.into()))]);
+        }
+        // A collection asked of the rows in hand, shaped or not.
+        for operations in [Vec::new(), vec![Operation::Count], vec![Operation::First]] {
+            all.push(vec![Operation::Last(Expression::CollectionExpression {
+                source: Box::new(Expression::Identifier(CURRENT_ROWS.into())),
+                operations,
+            })]);
+        }
+        for expression in expressions {
+            let e = || expression.clone();
+            let block = || WhereBlock { condition: equal(e(), e()) };
+            let insert = || InsertBlock { fields: vec![InsertField { name: "n".into(), value: e() }] };
+            let grouping = || GroupByBlock {
+                fields: Vec::new(),
+                computed: vec![ComputedGroupKey { name: "k".into(), expression: e() }],
+            };
+            all.push(vec![
+                Operation::Where(block()),
+                Operation::Having(HavingBlock { condition: equal(e(), e()) }),
+                Operation::Select(SelectBlock {
+                    fields: vec![SelectField { alias: None, expression: e() }],
+                }),
+                Operation::Sort(SortBlock {
+                    fields: vec![SortField { expression: e(), direction: SortDirection::Desc }],
+                }),
+                Operation::GroupBy(grouping()),
+                Operation::PartitionBy(grouping()),
+                Operation::Insert(insert()),
+                Operation::InsertMany(vec![insert(), insert()]),
+                Operation::InsertFrom(Box::new(e())),
+                Operation::Subtotals { keys: vec![e()], cube: false },
+                Operation::Upsert(UpsertBlock { key: "n".into(), fields: insert().fields }),
+                Operation::Update(UpdateBlock {
+                    fields: vec![UpdateField { name: "n".into(), value: e() }],
+                }),
+                Operation::LimitExpr(e()),
+                Operation::OffsetExpr(e()),
+                Operation::Last(e()),
+                Operation::AggregateExpr { function: "sum".into(), input: e() },
+                Operation::Combine { how: "union".into(), other: e() },
+                Operation::Capture { name: "n".into(), source: e(), optional: false },
+                Operation::Walk { path: path("p"), depth: Some(e()), every: false, paths: false },
+                Operation::Call(vec![e()]),
+                Operation::Nearest(NearestBlock {
+                    field: path("v"),
+                    query: e(),
+                    metric: VectorMetric::Cosine,
+                    k: 1,
+                    num_candidates: None,
+                    exact: None,
+                    k_expression: Some(e()),
+                    within: Some(e()),
+                }),
+                Operation::FunctionDef(FunctionDefinition {
+                    name: "f".into(),
+                    parameters: vec![FunctionParameter {
+                        name: "a".into(),
+                        param_type: "Any".into(),
+                        default: Some(e()),
+                    }],
+                    return_type: None,
+                    body: e(),
+                }),
+            ]);
+        }
+        all
     }
 
     fn create_test_documents() -> Vec<Document> {
