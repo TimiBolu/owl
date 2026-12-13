@@ -1819,12 +1819,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
         true
     }
 
-    /// `collection.where { .. }.count()` whose filter asks only whether, or
-    /// how many, related rows there are: `.orders.where { .. }.exists()`,
-    /// `!.tickets.exists()`, `.reviews.count() > 2`. Each such question is
-    /// answered for every row at once by a tally of the related rows, and
-    /// the rows are then counted by their references, none being read.
-    /// `None` for any other query.
+    /// `collection.where { .. }.count()` whose filter asks whether, or how
+    /// many, related rows there are: `.orders.where { .. }.exists()`,
+    /// `!.tickets.exists()`, `.reviews.count() > 2`, alone or with tests of
+    /// the row's own fields against constants, joined by `&&`, `||` and `!`.
+    /// Each related question is answered for every row at once by a tally
+    /// of the related rows, each field test from the field's column, and the
+    /// rows are counted by their references, none being read. `None` for any
+    /// other query.
     fn count_by_tallies(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
         if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) || !StatementGuard::active() {
             return Ok(None);
@@ -1832,26 +1834,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some((Operation::Count, filters)) = query.operations.split_last() else {
             return Ok(None);
         };
-        let mut questions = Vec::new();
+        let collection = &query.collection;
+        let declared = self.schema_of(collection)?;
+        let mut parts = RelatedParts::default();
         let mut tests = Vec::with_capacity(filters.len());
         for operation in filters {
             let Operation::Where(block) = operation else {
                 return Ok(None);
             };
-            let Some(test) = self.related_test(&block.condition, &mut questions) else {
+            let Some(test) = self.related_test(&block.condition, declared.as_deref(), &mut parts) else {
                 return Ok(None);
             };
             tests.push(test);
         }
-        if questions.is_empty() {
+        if parts.questions.is_empty() {
             return Ok(None);
         }
-        let collection = &query.collection;
-        let Some(total) = self.store.collection_len(collection)? else {
-            return Ok(None);
-        };
-        let mut tallies = Vec::with_capacity(questions.len());
-        for question in &questions {
+        let mut sources = Vec::with_capacity(parts.questions.len());
+        for question in &parts.questions {
             let ReverseRelationship::Declared { source, .. } =
                 self.reverse_relationship(collection, question.relationship)?
             else {
@@ -1865,12 +1865,67 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }) {
                 return Ok(None);
             }
-            // And worth a pass over the referring rows only when as many
-            // rows ask as would make it so there.
-            let Some(referring) = self.store.collection_len(&source)? else {
+            sources.push(source);
+        }
+        // The columns come before the tallies, which would be wasted if the
+        // columns turned out not to be had.
+        let mut columns = None;
+        if !parts.fields.is_empty() {
+            let Some(mut batches) = self.store.scan_columns(collection, &parts.fields)? else {
                 return Ok(None);
             };
-            if total <= (referring / 16).max(ROWS_BEFORE_TALLY) {
+            match (batches.pop(), batches.is_empty()) {
+                (Some(batch), true) => columns = Some(batch),
+                _ => return Ok(None),
+            }
+        }
+        let Some((stamp, rows)) = self.store.collection_object_refs(collection)? else {
+            return Ok(None);
+        };
+        // Row `n` of the columns has to be row `n` of the references.
+        if columns.as_ref().is_some_and(|batch| batch.stamp() != stamp || batch.rows() != rows.len()) {
+            return Ok(None);
+        }
+        // Each field test's answer for every row, a bit for each.
+        let words = rows.len().div_ceil(64);
+        let mut holds = Vec::with_capacity(parts.comparisons.len());
+        if let Some(batch) = &columns {
+            let mut chosen = Vec::new();
+            for (field, operator, wanted) in &parts.comparisons {
+                if !Self::narrow_by_column(batch.column(*field), operator, wanted, rows.len(), true, &mut chosen) {
+                    return Ok(None);
+                }
+                let mut held = vec![0u64; words];
+                for row in &chosen {
+                    held[*row as usize / 64] |= 1 << (row % 64);
+                }
+                holds.push(held);
+            }
+        }
+        // The rows the fields alone decide: those that pass whatever is
+        // related to them, and those that cannot.
+        let (mut passing, mut failing) = (vec![u64::MAX; words], vec![0u64; words]);
+        for test in &tests {
+            let (yes, no) = test.decided(&parts.leaves, &holds, words);
+            passing.iter_mut().zip(yes).for_each(|(all, one)| *all &= one);
+            failing.iter_mut().zip(no).for_each(|(any, one)| *any |= one);
+        }
+        // The last word's bits past the last row stand for no row.
+        let real = |word: usize| match rows.len() - word * 64 {
+            left if left < 64 => (1u64 << left) - 1,
+            _ => u64::MAX,
+        };
+        let asking: usize = (0..words)
+            .map(|word| (!(passing[word] | failing[word]) & real(word)).count_ones() as usize)
+            .sum();
+        // A tally is a pass over the referring rows, worth it only when as
+        // many rows need it as would make it so in `related_count`.
+        let mut tallies = Vec::with_capacity(parts.questions.len());
+        for (question, source) in parts.questions.iter().zip(&sources) {
+            let Some(referring) = self.store.collection_len(source)? else {
+                return Ok(None);
+            };
+            if asking <= (referring / 16).max(ROWS_BEFORE_TALLY) {
                 return Ok(None);
             }
             let Some(tally) =
@@ -1880,20 +1935,29 @@ impl<S: DocumentStore> QueryExecutor<S> {
             };
             tallies.push(tally);
         }
-        let Some(rows) = self.store.collection_object_refs(collection)? else {
-            return Ok(None);
-        };
-        let mut count = 0i64;
-        let mut answers = Vec::with_capacity(questions.len());
-        for row in rows.iter() {
+        let mut count: i64 = (0..words)
+            .map(|word| i64::from((passing[word] & real(word)).count_ones()))
+            .sum();
+        let mut answers = Vec::with_capacity(parts.leaves.len());
+        for (row, object_ref) in rows.iter().enumerate() {
+            let (word, bit) = (row / 64, 1u64 << (row % 64));
+            if (passing[word] | failing[word]) & bit != 0 {
+                continue;
+            }
             answers.clear();
-            for (question, tally) in questions.iter().zip(&tallies) {
-                let related = tally.get(row).cloned().unwrap_or(Value::Integer(0));
-                let answer = match question.exists {
-                    true => Value::Boolean(matches!(related, Value::Integer(count) if count > 0)),
-                    false => related,
-                };
-                answers.push(self.compare_values(&answer, question.operator, &question.wanted)?);
+            for leaf in &parts.leaves {
+                answers.push(match leaf {
+                    RelatedLeaf::Comparison(comparison) => holds[*comparison][word] & bit != 0,
+                    RelatedLeaf::Question(question) => {
+                        let asked = &parts.questions[*question];
+                        let related = tallies[*question].get(object_ref).cloned().unwrap_or(Value::Integer(0));
+                        let related = match asked.exists {
+                            true => Value::Boolean(matches!(related, Value::Integer(count) if count > 0)),
+                            false => related,
+                        };
+                        self.compare_values(&related, asked.operator, &asked.wanted)?
+                    }
+                });
             }
             if tests.iter().all(|test| test.passes(&answers)) {
                 count += 1;
@@ -1905,24 +1969,28 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some(result))
     }
 
-    /// `condition` as questions about related rows joined by `&&`, `||` and
-    /// `!`, the questions being added to `questions`. `None` when it asks
-    /// anything else.
+    /// `condition` as tests joined by `&&`, `||` and `!`, each a question
+    /// about related rows or a comparison of a declared field with a
+    /// constant, which are added to `parts`. `None` when it asks anything
+    /// else.
     fn related_test<'a>(
         &self,
         condition: &'a Condition,
-        questions: &mut Vec<RelatedQuestion<'a>>,
+        declared: Option<&Schema>,
+        parts: &mut RelatedParts<'a>,
     ) -> Option<RelatedTest> {
         Some(match condition {
             Condition::And(left, right) => RelatedTest::And(
-                Box::new(self.related_test(left, questions)?),
-                Box::new(self.related_test(right, questions)?),
+                Box::new(self.related_test(left, declared, parts)?),
+                Box::new(self.related_test(right, declared, parts)?),
             ),
             Condition::Or(left, right) => RelatedTest::Or(
-                Box::new(self.related_test(left, questions)?),
-                Box::new(self.related_test(right, questions)?),
+                Box::new(self.related_test(left, declared, parts)?),
+                Box::new(self.related_test(right, declared, parts)?),
             ),
-            Condition::Not(inner) => RelatedTest::Not(Box::new(self.related_test(inner, questions)?)),
+            Condition::Not(inner) => {
+                RelatedTest::Not(Box::new(self.related_test(inner, declared, parts)?))
+            }
             Condition::Comparison {
                 left: Expression::CollectionExpression { source, operations },
                 operator,
@@ -1943,14 +2011,37 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 if DocumentSystemField::from_name(relationship).is_some() {
                     return None;
                 }
-                questions.push(RelatedQuestion {
+                parts.leaves.push(RelatedLeaf::Question(parts.questions.len()));
+                parts.questions.push(RelatedQuestion {
                     relationship,
                     filters,
                     exists,
                     operator,
                     wanted: self.literal_to_value(literal),
                 });
-                RelatedTest::Question(questions.len() - 1)
+                RelatedTest::Leaf(parts.leaves.len() - 1)
+            }
+            Condition::Comparison {
+                left: Expression::FieldAccess(access),
+                operator,
+                right: Expression::Literal(literal),
+            } => {
+                let [name] = access.path.as_slice() else {
+                    return None;
+                };
+                if !declared?.fields.contains_key(name) || DocumentSystemField::from_name(name).is_some() {
+                    return None;
+                }
+                let field = match parts.fields.iter().position(|known| known == name) {
+                    Some(field) => field,
+                    None => {
+                        parts.fields.push(name.clone());
+                        parts.fields.len() - 1
+                    }
+                };
+                parts.leaves.push(RelatedLeaf::Comparison(parts.comparisons.len()));
+                parts.comparisons.push((field, operator, self.literal_to_value(literal)));
+                RelatedTest::Leaf(parts.leaves.len() - 1)
             }
             _ => return None,
         })
@@ -18345,10 +18436,27 @@ struct RelatedQuestion<'a> {
     wanted: Value,
 }
 
-/// How a filter puts its questions together. Each question is named by its
-/// place among the answers.
-enum RelatedTest {
+/// What a filter tests, in the order its answers are held.
+#[derive(Default)]
+struct RelatedParts<'a> {
+    leaves: Vec<RelatedLeaf>,
+    questions: Vec<RelatedQuestion<'a>>,
+    /// The fields compared, each once.
+    fields: Vec<String>,
+    /// Each comparison: its field's place in `fields`, how, and with what.
+    comparisons: Vec<(usize, &'a ComparisonOperator, Value)>,
+}
+
+/// One test of a filter, named by its place among its kind.
+enum RelatedLeaf {
     Question(usize),
+    Comparison(usize),
+}
+
+/// How a filter puts its tests together. Each is named by its place among
+/// the answers.
+enum RelatedTest {
+    Leaf(usize),
     And(Box<RelatedTest>, Box<RelatedTest>),
     Or(Box<RelatedTest>, Box<RelatedTest>),
     Not(Box<RelatedTest>),
@@ -18357,10 +18465,46 @@ enum RelatedTest {
 impl RelatedTest {
     fn passes(&self, answers: &[bool]) -> bool {
         match self {
-            Self::Question(question) => answers[*question],
+            Self::Leaf(leaf) => answers[*leaf],
             Self::And(left, right) => left.passes(answers) && right.passes(answers),
             Self::Or(left, right) => left.passes(answers) || right.passes(answers),
             Self::Not(inner) => !inner.passes(answers),
+        }
+    }
+
+    /// The rows for which this is true, and those for which it is false,
+    /// knowing only the comparisons' answers in `holds`: a bit for each
+    /// row, in `words` words. A row in neither turns on a question.
+    fn decided(&self, leaves: &[RelatedLeaf], holds: &[Vec<u64>], words: usize) -> (Vec<u64>, Vec<u64>) {
+        let join = |left: &Self, right: &Self, and: bool| {
+            let (mut yes, mut no) = left.decided(leaves, holds, words);
+            let (other_yes, other_no) = right.decided(leaves, holds, words);
+            for word in 0..words {
+                if and {
+                    yes[word] &= other_yes[word];
+                    no[word] |= other_no[word];
+                } else {
+                    yes[word] |= other_yes[word];
+                    no[word] &= other_no[word];
+                }
+            }
+            (yes, no)
+        };
+        match self {
+            Self::Leaf(leaf) => match leaves[*leaf] {
+                RelatedLeaf::Comparison(comparison) => {
+                    let held = holds[comparison].clone();
+                    let not_held = held.iter().map(|word| !word).collect();
+                    (held, not_held)
+                }
+                RelatedLeaf::Question(_) => (vec![0; words], vec![0; words]),
+            },
+            Self::And(left, right) => join(left, right, true),
+            Self::Or(left, right) => join(left, right, false),
+            Self::Not(inner) => {
+                let (yes, no) = inner.decided(leaves, holds, words);
+                (no, yes)
+            }
         }
     }
 }

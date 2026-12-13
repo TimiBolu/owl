@@ -958,10 +958,12 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// The internal reference of every row of a collection, in no order a
-    /// caller may rely on, for asking something of each row by its
-    /// reference alone. `None` when this backend cannot list them.
-    fn collection_object_refs(&self, _schema: &str) -> OQLResult<Option<Arc<Vec<ObjRef>>>> {
+    /// The internal reference of every row of a collection, for asking
+    /// something of each row by its reference alone, with the stamp a
+    /// [`ColumnBatch`] of the same rows would have. Of a batch with that
+    /// stamp and as many rows, row `n` is the row referred to by the `n`th.
+    /// `None` when this backend cannot list them.
+    fn collection_object_refs(&self, _schema: &str) -> OQLResult<Option<(u64, Arc<Vec<ObjRef>>)>> {
         Ok(None)
     }
 

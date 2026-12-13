@@ -14155,7 +14155,7 @@ impl DocumentStore for RustStore {
         Ok(Some(rows))
     }
 
-    fn collection_object_refs(&self, schema: &str) -> OQLResult<Option<Arc<Vec<ObjRef>>>> {
+    fn collection_object_refs(&self, schema: &str) -> OQLResult<Option<(u64, Arc<Vec<ObjRef>>)>> {
         let state = self
             .state
             .read()
@@ -14164,8 +14164,10 @@ impl DocumentStore for RustStore {
             .built_columns
             .lock()
             .map_err(|_| OQLError::generic("column cache lock poisoned"))?;
-        if let Some(refs) = &built.of(&state, schema).refs {
-            return Ok(Some(refs.clone()));
+        let kept = built.of(&state, schema);
+        let stamp = kept.stamp;
+        if let Some(refs) = &kept.refs {
+            return Ok(Some((stamp, refs.clone())));
         }
         // Kept with the columns, and dropped with them by the next write.
         let refs = Arc::new(logical_collection_object_refs(&state, schema)?);
@@ -14175,7 +14177,7 @@ impl DocumentStore for RustStore {
             kept.refs = Some(refs.clone());
             kept.bytes += bytes;
         }
-        Ok(Some(refs))
+        Ok(Some((stamp, refs)))
     }
 
     fn kept_with_columns(&self, key: &str, stamp: u64) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
