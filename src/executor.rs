@@ -2931,43 +2931,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
         }
 
-        // Paths inside a nested collection or query belong to its rows, so
-        // only a nested expression's source is in this scope.
-        fn first_names(node: &serde_json::Value, names: &mut Vec<String>) {
-            match node {
-                serde_json::Value::Object(fields) => {
-                    if let Some(path) = fields
-                        .get("FieldAccess")
-                        .and_then(|access| access.get("path"))
-                        .and_then(|path| path.as_array())
-                    {
-                        if let Some(first) = path.first().and_then(|name| name.as_str()) {
-                            names.push(first.to_string());
-                        }
-                    }
-                    for (key, value) in fields {
-                        match key.as_str() {
-                            "QueryExpression" => {}
-                            "CollectionExpression" => {
-                                if let Some(source) = value.get("source") {
-                                    first_names(source, names);
-                                }
-                            }
-                            _ => first_names(value, names),
-                        }
-                    }
-                }
-                serde_json::Value::Array(items) => {
-                    items.iter().for_each(|item| first_names(item, names))
-                }
-                _ => {}
-            }
-        }
         let mut names = direct;
         for operation in checked {
-            if let Ok(tree) = serde_json::to_value(operation) {
-                first_names(&tree, &mut names);
-            }
+            Self::each_expression_of(operation, &mut |expression| {
+                Self::first_names(expression, &mut names)
+            });
         }
 
         for name in names {
@@ -3138,28 +3106,109 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(place)
     }
 
+    /// The first name of each path `expression` reads in the query's own
+    /// scope, added to `names` in the order written. Paths inside a nested
+    /// collection or query belong to its rows, so only a nested
+    /// collection's source is in this scope.
+    fn first_names(expression: &Expression, names: &mut Vec<String>) {
+        match expression {
+            Expression::FieldAccess(access) => names.extend(access.path.first().cloned()),
+            Expression::CollectionExpression { source, .. } => Self::first_names(source, names),
+            other => Self::each_operand(other, &mut |operand| Self::first_names(operand, names)),
+        }
+    }
+
+    /// The expressions written in one of the operations whose paths
+    /// `validate_declared_paths` collects. A grouping's plain keys are paths
+    /// and not expressions.
+    fn each_expression_of<'a>(operation: &'a Operation, visit: &mut dyn FnMut(&'a Expression)) {
+        match operation {
+            Operation::Where(block) => Self::each_compared(&block.condition, visit),
+            Operation::Sort(block) => block.fields.iter().for_each(|field| visit(&field.expression)),
+            Operation::Select(block) => block.fields.iter().for_each(|field| visit(&field.expression)),
+            Operation::GroupBy(block) => block.computed.iter().for_each(|key| visit(&key.expression)),
+            Operation::AggregateExpr { input, .. } => visit(input),
+            _ => {}
+        }
+    }
+
+    /// The expressions a condition compares, in the order written.
+    fn each_compared<'a>(condition: &'a Condition, visit: &mut dyn FnMut(&'a Expression)) {
+        match condition {
+            Condition::Comparison { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Condition::And(left, right) | Condition::Or(left, right) => {
+                Self::each_compared(left, visit);
+                Self::each_compared(right, visit);
+            }
+            Condition::Not(inner) => Self::each_compared(inner, visit),
+        }
+    }
+
+    /// The expressions `expression` is directly made of, in the order
+    /// written. A nested collection or query gives none: whether and how to
+    /// look inside one is the caller's to say.
+    fn each_operand<'a>(expression: &'a Expression, visit: &mut dyn FnMut(&'a Expression)) {
+        match expression {
+            Expression::Identifier(_)
+            | Expression::FieldAccess(_)
+            | Expression::Literal(_)
+            | Expression::CollectionExpression { .. }
+            | Expression::QueryExpression { .. } => {}
+            Expression::FunctionCall { args, .. } => args.iter().for_each(visit),
+            Expression::IfThenElse { condition, then_expr, else_expr } => {
+                Self::each_compared(condition, visit);
+                visit(then_expr);
+                visit(else_expr);
+            }
+            Expression::Match { expr, arms } => {
+                visit(expr);
+                for arm in arms {
+                    if let crate::parser::MatchPattern::Guard(condition) = &arm.pattern {
+                        Self::each_compared(condition, visit);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        Self::each_compared(guard, visit);
+                    }
+                    visit(&arm.body);
+                }
+            }
+            Expression::LogicalAnd(left, right)
+            | Expression::LogicalOr(left, right)
+            | Expression::BinaryOp { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Expression::LogicalNot(inner) => visit(inner),
+            Expression::ArrayAccess { array, index } => {
+                visit(array);
+                visit(index);
+            }
+            Expression::ChainedAccess { base, .. } => visit(base),
+            Expression::Block(items) | Expression::ArrayLiteral(items) => items.iter().for_each(visit),
+            Expression::ObjectLiteral(fields) => fields.iter().for_each(|field| visit(&field.value)),
+            Expression::ConditionExpr(condition) => Self::each_compared(condition, visit),
+        }
+    }
+
     /// Whether a condition calls `count()` with nothing to count: written
     /// in the condition itself, not in a collection or a query nested in it.
     fn counts_nothing(condition: &Condition) -> bool {
-        fn found(node: &serde_json::Value) -> bool {
-            match node {
-                serde_json::Value::Object(fields) => {
-                    if let Some(call) = fields.get("FunctionCall") {
-                        let bare = call.get("name").and_then(|name| name.as_str()) == Some("count")
-                            && call.get("args").and_then(|args| args.as_array()).is_some_and(Vec::is_empty);
-                        if bare {
-                            return true;
-                        }
-                    }
-                    fields.iter().any(|(key, value)| {
-                        !matches!(key.as_str(), "CollectionExpression" | "QueryExpression") && found(value)
-                    })
-                }
-                serde_json::Value::Array(items) => items.iter().any(found),
-                _ => false,
-            }
+        let mut any = false;
+        Self::each_compared(condition, &mut |expression| any |= Self::calls_bare_count(expression));
+        any
+    }
+
+    fn calls_bare_count(expression: &Expression) -> bool {
+        if matches!(expression, Expression::FunctionCall { name, args } if name == "count" && args.is_empty())
+        {
+            return true;
         }
-        serde_json::to_value(condition).is_ok_and(|tree| found(&tree))
+        let mut any = false;
+        Self::each_operand(expression, &mut |operand| any |= Self::calls_bare_count(operand));
+        any
     }
 
     /// The error for `count()` asked of one row.
@@ -5105,7 +5154,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// is the same ten rows as sorting and limiting first, and then only
     /// ten rows are shaped instead of all of them. `None` when nothing moves.
     fn limit_before_select(query: &OQLQuery) -> Option<OQLQuery> {
-        if CallFrame::any_active() {
+        // Every move below is of a select or a sort past a limit or an
+        // offset, so without either there is nothing to copy the query for.
+        if CallFrame::any_active()
+            || !query
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, Operation::Limit(_) | Operation::Offset(_)))
+        {
             return None;
         }
         let mut operations = query.operations.clone();
@@ -18792,6 +18848,146 @@ mod tests {
         let store = Arc::new(RustStore::new(path.to_str().unwrap(), 10 * 1024 * 1024).unwrap());
         let executor = QueryExecutor::new_with_real_clock(store);
         (executor, temp_dir)
+    }
+
+    /// The walk of a query's own names and bare `count()` calls, held to
+    /// what a walk of the query's serialised form finds: every kind of
+    /// expression, each holding the next.
+    #[test]
+    fn walking_a_query_agrees_with_walking_its_serialised_form() {
+        use crate::parser::{
+            BinaryOperator, ComparisonOperator, Literal, MatchArm, MatchPattern, ObjectField,
+        };
+
+        fn serialised_names(node: &serde_json::Value, names: &mut Vec<String>) {
+            match node {
+                serde_json::Value::Object(fields) => {
+                    if let Some(path) = fields
+                        .get("FieldAccess")
+                        .and_then(|access| access.get("path"))
+                        .and_then(|path| path.as_array())
+                    {
+                        names.extend(path.first().and_then(|name| name.as_str()).map(String::from));
+                    }
+                    for (key, value) in fields {
+                        match key.as_str() {
+                            "QueryExpression" => {}
+                            "CollectionExpression" => {
+                                if let Some(source) = value.get("source") {
+                                    serialised_names(source, names);
+                                }
+                            }
+                            _ => serialised_names(value, names),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| serialised_names(item, names))
+                }
+                _ => {}
+            }
+        }
+
+        let mut next = 0;
+        let mut field = || {
+            next += 1;
+            Expression::FieldAccess(FieldAccess { path: vec![format!("f{next}"), "then".into()] })
+        };
+        let count = || Expression::FunctionCall { name: "count".into(), args: Vec::new() };
+        let same = |left: Expression, right: Expression| Condition::Comparison {
+            left,
+            operator: ComparisonOperator::Equal,
+            right,
+        };
+        // Each form around two expressions, so that both places are walked.
+        type Around = fn(Box<Expression>, Box<Expression>, Box<Condition>) -> Expression;
+        let forms: Vec<Around> = vec![
+            |a, b, _| Expression::FunctionCall { name: "count".into(), args: vec![*a, *b] },
+            |a, b, c| Expression::IfThenElse { condition: c, then_expr: a, else_expr: b },
+            |a, b, c| Expression::Match {
+                expr: a,
+                arms: vec![MatchArm {
+                    pattern: MatchPattern::Guard(c.clone()),
+                    guard: Some(*c),
+                    body: *b,
+                }],
+            },
+            |a, b, _| Expression::LogicalAnd(a, b),
+            |a, b, _| Expression::LogicalOr(a, b),
+            |a, _, _| Expression::LogicalNot(a),
+            |a, b, _| Expression::BinaryOp { left: a, operator: BinaryOperator::Add, right: b },
+            |a, b, _| Expression::ArrayAccess { array: a, index: b },
+            |a, _, _| Expression::ChainedAccess { base: a, field: "g".into() },
+            |a, b, _| Expression::Block(vec![*a, *b]),
+            |a, b, _| Expression::ArrayLiteral(vec![*a, *b]),
+            |a, b, _| {
+                Expression::ObjectLiteral(vec![
+                    ObjectField { name: "x".into(), value: *a },
+                    ObjectField { name: "y".into(), value: *b },
+                ])
+            },
+            |_, _, c| Expression::ConditionExpr(c),
+            |a, b, _| Expression::CollectionExpression {
+                source: a,
+                operations: vec![Operation::Sort(SortBlock {
+                    fields: vec![crate::parser::SortField {
+                        expression: *b,
+                        direction: crate::parser::SortDirection::Asc,
+                    }],
+                })],
+            },
+            |_, _, c| Expression::QueryExpression {
+                query: OQLQuery {
+                    collection: "other".into(),
+                    operations: vec![Operation::Where(crate::parser::WhereBlock { condition: *c })],
+                },
+            },
+        ];
+        let mut expressions = vec![
+            field(),
+            count(),
+            Expression::Identifier("name".into()),
+            Expression::Literal(Literal::Null),
+        ];
+        for outer in &forms {
+            for inner in &forms {
+                for leaf in [field(), count()] {
+                    let condition = Box::new(same(leaf.clone(), field()));
+                    let nested = inner(Box::new(leaf), Box::new(field()), condition.clone());
+                    expressions.push(outer(Box::new(nested), Box::new(field()), condition));
+                }
+            }
+        }
+        for expression in expressions {
+            let tree = serde_json::to_value(&expression).unwrap();
+            let mut expected = Vec::new();
+            serialised_names(&tree, &mut expected);
+            let mut names = Vec::new();
+            QueryExecutor::<RustStore>::first_names(&expression, &mut names);
+            assert_eq!(names, expected, "{expression:?}");
+
+            fn serialised_count(node: &serde_json::Value) -> bool {
+                match node {
+                    serde_json::Value::Object(fields) => {
+                        let bare = fields.get("FunctionCall").is_some_and(|call| {
+                            call["name"] == "count" && call["args"].as_array().is_some_and(Vec::is_empty)
+                        });
+                        bare || fields.iter().any(|(key, value)| {
+                            !matches!(key.as_str(), "CollectionExpression" | "QueryExpression")
+                                && serialised_count(value)
+                        })
+                    }
+                    serde_json::Value::Array(items) => items.iter().any(serialised_count),
+                    _ => false,
+                }
+            }
+            let condition = same(expression, Expression::Literal(Literal::Null));
+            assert_eq!(
+                QueryExecutor::<RustStore>::counts_nothing(&condition),
+                serialised_count(&serde_json::to_value(&condition).unwrap()),
+                "{condition:?}"
+            );
+        }
     }
 
     fn create_test_documents() -> Vec<Document> {
