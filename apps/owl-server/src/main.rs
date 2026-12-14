@@ -21,6 +21,9 @@ struct Arguments {
     /// The address to listen on.
     #[arg(long, env = "OWL_LISTEN", default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
+    /// Optional binary wire-protocol TCP address (e.g. 127.0.0.1:7879).
+    #[arg(long, env = "OWL_BINARY_LISTEN")]
+    binary_listen: Option<SocketAddr>,
     /// Require this bearer token on every request but the health check.
     #[arg(long, env = "OWL_TOKEN", hide_env_values = true)]
     token: Option<String>,
@@ -364,6 +367,12 @@ async fn main() -> Result<()> {
         None => app,
     };
     let slot = janitor.store();
+    if let Some(bin_addr) = arguments.binary_listen {
+        let bound = janitor
+            .spawn_binary_listener(bin_addr)
+            .with_context(|| format!("binary listen on {bin_addr}"))?;
+        println!("owl-server binary wire protocol ready at tcp://{bound}");
+    }
     tokio::spawn(janitor.run());
     if let Some(seconds) = arguments.checkpoint_seconds.filter(|_| reader.is_none()) {
         checkpoint_on_a_timer(slot.clone(), seconds);

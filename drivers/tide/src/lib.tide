@@ -7,6 +7,8 @@ import "std/crypto";
 import "std/time";
 import "std/json_dyn";
 import "std/result";
+import "std/net";
+import "std/bytes";
 
 pub struct OwlClient {
     base_url: string;
@@ -533,5 +535,283 @@ impl OwlQuery {
 
     pub fn first_raw(self, client: &mut OwlClient): string {
         return client.first_row(self.limit(1).build());
+    }
+}
+
+// ============================================================================
+// OwlDB Binary Wire Protocol v1 (OWLB)
+// ============================================================================
+// Persistent TCP connection with prepared statements and single-RTT batching.
+
+const OWLB_OP_AUTH: u8 = 0x01;
+const OWLB_OP_PREPARE: u8 = 0x02;
+const OWLB_OP_EXEC_READ: u8 = 0x03;
+const OWLB_OP_EXEC_BATCH_READ: u8 = 0x04;
+const OWLB_OP_EXEC_WRITE: u8 = 0x05;
+const OWLB_OP_EXEC_BATCH_WRITE: u8 = 0x06;
+
+const OWLB_RESP_OK: u8 = 0x80;
+const OWLB_RESP_ERR: u8 = 0x81;
+const OWLB_RESP_PREPARED: u8 = 0x82;
+const OWLB_RESP_ROWS: u8 = 0x83;
+const OWLB_RESP_BATCH_ROWS: u8 = 0x84;
+
+const OWLB_PARAM_I64: u8 = 0x01;
+
+pub struct OwlBinClient {
+    sock: i32;
+}
+
+fn owl_bin_err(code: string, msg: string): OwlError {
+    return OwlError {
+        status: 0,
+        code: code,
+        message: msg,
+    };
+}
+
+pub fn owl_bin_connect(host: string, port: i32, token: string): Result<OwlBinClient, OwlError> {
+    let sock = net_connect(host, port);
+    if sock < 0 {
+        return Result<OwlBinClient, OwlError>.Err(owl_bin_err("owl_unreachable", "binary connect failed"));
+    }
+    _ = net_set_timeout(sock, 15000);
+
+    arena hs_mem {
+        let total = 5 + token.len;
+        var buf = hs_mem.alloc(u8, total + 16);
+        bytes_write_u32_le(buf, 0, (1 + token.len) as u32);
+        buf[4] = OWLB_OP_AUTH;
+        if token.len > 0 {
+            _ = bytes_write_str(buf, 5, token);
+        }
+        if net_send_bytes(sock, buf, total) != total {
+            net_close(sock);
+            return Result<OwlBinClient, OwlError>.Err(owl_bin_err("owl_io", "handshake write failed"));
+        }
+
+        var hdr = hs_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            net_close(sock);
+            return Result<OwlBinClient, OwlError>.Err(owl_bin_err("owl_io", "handshake read failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let body_len = frame_len - 1;
+        if op == OWLB_RESP_OK {
+            if body_len > 0 {
+                _ = net_recv_exact(sock, body_len);
+            }
+            return Result<OwlBinClient, OwlError>.Ok(OwlBinClient { sock: sock });
+        }
+        let msg = net_recv_exact(sock, body_len);
+        net_close(sock);
+        return Result<OwlBinClient, OwlError>.Err(owl_bin_err("owl_auth", msg));
+    }
+}
+
+pub fn owl_bin_close(sock: i32): void {
+    if sock >= 0 {
+        net_close(sock);
+    }
+}
+
+pub fn owl_bin_prepare(sock: i32, oql: string): Result<i32, OwlError> {
+    arena prep_mem {
+        let total = 5 + oql.len;
+        var buf = prep_mem.alloc(u8, total + 16);
+        bytes_write_u32_le(buf, 0, (1 + oql.len) as u32);
+        buf[4] = OWLB_OP_PREPARE;
+        _ = bytes_write_str(buf, 5, oql);
+        if net_send_bytes(sock, buf, total) != total {
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "prepare write failed"));
+        }
+
+        var hdr = prep_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "prepare read failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let body_len = frame_len - 1;
+        if op == OWLB_RESP_PREPARED && body_len == 4 {
+            var id_buf = prep_mem.alloc(u8, 4);
+            if net_recv_exact_into(sock, id_buf, 4) != 4 {
+                return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "prepare id read failed"));
+            }
+            let stmt_id = bytes_read_u32_le(id_buf, 0) as i32;
+            return Result<i32, OwlError>.Ok(stmt_id);
+        }
+        let msg = net_recv_exact(sock, body_len);
+        return Result<i32, OwlError>.Err(owl_bin_err("owl_prepare", msg));
+    }
+}
+
+pub fn owl_bin_exec_read_0(sock: i32, stmt_id: i32): Result<string, OwlError> {
+    arena req_mem {
+        var buf = req_mem.alloc(u8, 16);
+        bytes_write_u32_le(buf, 0, 7 as u32);
+        buf[4] = OWLB_OP_EXEC_READ;
+        bytes_write_u32_le(buf, 5, stmt_id as u32);
+        bytes_write_u16_le(buf, 9, 0 as u16);
+        if net_send_bytes(sock, buf, 11) != 11 {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_0 write failed"));
+        }
+
+        var hdr = req_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_0 read failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let body_len = frame_len - 1;
+        let body = net_recv_exact(sock, body_len);
+        if !net_last_ok() {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_0 body read failed"));
+        }
+        if op == OWLB_RESP_ROWS {
+            return Result<string, OwlError>.Ok(body);
+        }
+        return Result<string, OwlError>.Err(owl_bin_err("owl_query", body));
+    }
+}
+
+pub fn owl_bin_exec_read_i64(sock: i32, stmt_id: i32, p1: i64): Result<string, OwlError> {
+    arena req_mem {
+        var buf = req_mem.alloc(u8, 24);
+        bytes_write_u32_le(buf, 0, 16 as u32);
+        buf[4] = OWLB_OP_EXEC_READ;
+        bytes_write_u32_le(buf, 5, stmt_id as u32);
+        bytes_write_u16_le(buf, 9, 1 as u16);
+        buf[11] = OWLB_PARAM_I64;
+        bytes_write_i64_le(buf, 12, p1);
+        if net_send_bytes(sock, buf, 20) != 20 {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_i64 write failed"));
+        }
+
+        var hdr = req_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_i64 read failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let body_len = frame_len - 1;
+        let body = net_recv_exact(sock, body_len);
+        if !net_last_ok() {
+            return Result<string, OwlError>.Err(owl_bin_err("owl_io", "exec_read_i64 body read failed"));
+        }
+        if op == OWLB_RESP_ROWS {
+            return Result<string, OwlError>.Ok(body);
+        }
+        return Result<string, OwlError>.Err(owl_bin_err("owl_query", body));
+    }
+}
+
+pub fn owl_bin_batch_read_i64(
+    sock: i32,
+    stmt_id: i32,
+    ids: i32[],
+    count: i32,
+    out_rows: &mut string[]
+): Result<i32, OwlError> {
+    arena batch_mem {
+        let body_len = 2 + count * 15;
+        let total = 5 + body_len;
+        var buf = batch_mem.alloc(u8, total + 16);
+        bytes_write_u32_le(buf, 0, (1 + body_len) as u32);
+        buf[4] = OWLB_OP_EXEC_BATCH_READ;
+        bytes_write_u16_le(buf, 5, count as u16);
+        var i = 0;
+        while i < count {
+            let off = 7 + i * 15;
+            bytes_write_u32_le(buf, off, stmt_id as u32);
+            bytes_write_u16_le(buf, off + 4, 1 as u16);
+            buf[off + 6] = OWLB_PARAM_I64;
+            bytes_write_i64_le(buf, off + 7, ids[i] as i64);
+            i += 1;
+        }
+        if net_send_bytes(sock, buf, total) != total {
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "batch_read write failed"));
+        }
+
+        var hdr = batch_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "batch_read hdr failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let resp_len = frame_len - 1;
+        if op != OWLB_RESP_BATCH_ROWS {
+            let err_msg = net_recv_exact(sock, resp_len);
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_query", err_msg));
+        }
+
+        if net_recv_exact_into(sock, hdr, 2) != 2 {
+            return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "batch_read count failed"));
+        }
+        let resp_count = bytes_read_u16_le(hdr, 0) as i32;
+        var r = 0;
+        while r < resp_count {
+            if net_recv_exact_into(sock, hdr, 4) != 4 {
+                return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "batch_read item len failed"));
+            }
+            let item_len = bytes_read_u32_le(hdr, 0) as i32;
+            let item_json = net_recv_exact(sock, item_len);
+            if !net_last_ok() {
+                return Result<i32, OwlError>.Err(owl_bin_err("owl_io", "batch_read item body failed"));
+            }
+            if r < out_rows.len {
+                out_rows[r] = item_json;
+            }
+            r += 1;
+        }
+        return Result<i32, OwlError>.Ok(resp_count);
+    }
+}
+
+pub fn owl_bin_batch_write_2i64(
+    sock: i32,
+    stmt_id: i32,
+    p1s: i32[],
+    p2s: i32[],
+    count: i32
+): Result<bool, OwlError> {
+    arena batch_mem {
+        let body_len = 2 + count * 24;
+        let total = 5 + body_len;
+        var buf = batch_mem.alloc(u8, total + 16);
+        bytes_write_u32_le(buf, 0, (1 + body_len) as u32);
+        buf[4] = OWLB_OP_EXEC_BATCH_WRITE;
+        bytes_write_u16_le(buf, 5, count as u16);
+        var i = 0;
+        while i < count {
+            let off = 7 + i * 24;
+            bytes_write_u32_le(buf, off, stmt_id as u32);
+            bytes_write_u16_le(buf, off + 4, 2 as u16);
+            buf[off + 6] = OWLB_PARAM_I64;
+            bytes_write_i64_le(buf, off + 7, p1s[i] as i64);
+            buf[off + 15] = OWLB_PARAM_I64;
+            bytes_write_i64_le(buf, off + 16, p2s[i] as i64);
+            i += 1;
+        }
+        if net_send_bytes(sock, buf, total) != total {
+            return Result<bool, OwlError>.Err(owl_bin_err("owl_io", "batch_write write failed"));
+        }
+
+        var hdr = batch_mem.alloc(u8, 8);
+        if net_recv_exact_into(sock, hdr, 5) != 5 {
+            return Result<bool, OwlError>.Err(owl_bin_err("owl_io", "batch_write hdr failed"));
+        }
+        let frame_len = bytes_read_u32_le(hdr, 0) as i32;
+        let op = hdr[4];
+        let resp_len = frame_len - 1;
+        if op == OWLB_RESP_OK {
+            if resp_len > 0 {
+                _ = net_recv_exact(sock, resp_len);
+            }
+            return Result<bool, OwlError>.Ok(true);
+        }
+        let err_msg = net_recv_exact(sock, resp_len);
+        return Result<bool, OwlError>.Err(owl_bin_err("owl_write", err_msg));
     }
 }

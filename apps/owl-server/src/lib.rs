@@ -761,6 +761,14 @@ impl Janitor {
         self.server.store.clone()
     }
 
+    /// Spawn the binary wire-protocol TCP listener on `addr`.
+    pub fn spawn_binary_listener(
+        &self,
+        addr: std::net::SocketAddr,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        binary::spawn_listener(addr, self.server.clone())
+    }
+
     /// Check for idle transactions until the process ends.
     pub async fn run(self) {
         let every = (self.server.options.transaction_idle / 4).max(Duration::from_millis(50));
@@ -1736,6 +1744,7 @@ fn rows_to_json(
 /// Nothing sent here can change the database: a statement that would
 /// write is refused, and every statement is run in a transaction that is
 /// rolled back. Every statement is held to [`Options::assistant_budget`].
+pub mod binary;
 pub mod databases;
 
 pub mod mcp {
