@@ -143,3 +143,6 @@ promo/*.png
 
 
 __private__
+
+# Pitch decks and videos, kept out of the repository
+deck/
