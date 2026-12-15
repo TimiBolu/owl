@@ -319,14 +319,21 @@ impl Tokenizer {
     /// Tokenize, also returning the byte offset in `input` at which each
     /// token starts, so an error can point at the user's own text.
     pub fn tokenize_with_offsets(input: &str) -> Result<(Vec<Token>, Vec<usize>), TokenizeError> {
-        let mut tokens = Vec::new();
-        let mut offsets = Vec::new();
+        // About one token for every three characters of a query.
+        let mut tokens = Vec::with_capacity(input.len() / 3 + 1);
+        let mut offsets = Vec::with_capacity(input.len() / 3 + 1);
         let mut remaining = input;
 
         while !remaining.is_empty() {
             // A number written with an exponent that is too large to hold
             // is said to be that, not read as a smaller number and a name.
-            if let Ok((_, text)) = Self::float_text(remaining) {
+            if let Some((_, text)) = remaining
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+                .then(|| Self::float_text(remaining).ok())
+                .flatten()
+            {
                 if text.parse::<f64>().map_or(true, |value| !value.is_finite()) {
                     let line = input[..input.len() - remaining.len()].matches('\n').count() + 1;
                     return Err(TokenizeError::ParseError(format!(
@@ -429,66 +436,15 @@ impl Tokenizer {
     }
 
     fn parse_keyword(input: &str) -> IResult<&str, Token> {
-        // Parse keywords as whole words only (followed by non-alphanumeric)
-        let (input, keyword) = alt((
-            alt((
-                tag("group_by"),
-                tag("having"),
-                tag("nearest"),
-                tag("distinct"),
-                tag("where"),
-                tag("select"),
-                tag("insert"),
-                tag("upsert"),
-                tag("update"),
-                tag("delete"),
-                tag("sort"),
-                tag("limit"),
-                tag("offset"),
-                tag("first"),
-                tag("exists"),
-            )),
-            alt((
-                tag("count"),
-                tag("sum"),
-                tag("avg"),
-                tag("min"),
-                tag("max"),
-                tag("and"),
-                tag("or"),
-                tag("not"),
-            )),
-            alt((
-                tag("explain"),
-                tag("fn"),
-                tag("let"),
-                tag("on"),
-                tag("if"),
-                tag("then"),
-                tag("else"),
-                tag("match"),
-            )),
-            alt((
-                tag("starts_with"),
-                tag("ends_with"),
-                tag("contains"),
-                tag("in"),
-            )),
-        ))(input)?;
-
-        // Check that the keyword is followed by a non-identifier character (or end of input).
-        // Underscore is part of identifiers, so keywords must not split `avg_amount`, etc.
-        if let Some(next) = input.chars().next() {
-            if next.is_ascii_alphanumeric() || next == '_' {
-                // This is part of a larger identifier, not a standalone keyword.
-                return Err(nom::Err::Error(nom::error::Error::new(
-                    input,
-                    nom::error::ErrorKind::Tag,
-                )));
-            }
-        }
-
-        let token = match keyword {
+        // A keyword is a whole word: the longest run of letters, digits and
+        // underscores must be exactly one of them, so that `avg_amount` and
+        // `counts` are not `avg` or `count` followed by more.
+        let end = input
+            .bytes()
+            .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+            .unwrap_or(input.len());
+        let (word, rest) = input.split_at(end);
+        let token = match word {
             "group_by" => Token::GroupBy,
             "having" => Token::Having,
             "nearest" => Token::Nearest,
@@ -524,10 +480,14 @@ impl Tokenizer {
             "starts_with" => Token::StartsWith,
             "ends_with" => Token::EndsWith,
             "in" => Token::In,
-            _ => unreachable!(),
+            _ => {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Tag,
+                )))
+            }
         };
-
-        Ok((input, token))
+        Ok((rest, token))
     }
 
     fn parse_operator(input: &str) -> IResult<&str, Token> {
@@ -725,15 +685,16 @@ impl Tokenizer {
     /// for `insert`, `on` for `upsert`, or a bare count for `limit`/`offset`.
     /// One of [`STAGE_WORDS`] followed by its `(` or `{`.
     fn parse_stage_word(input: &str) -> IResult<&str, Token> {
-        let (rest, name) = Self::parse_identifier_name(input)?;
-        if STAGE_WORDS.contains(&name.as_str()) && rest.trim_start().starts_with(['(', '{']) {
-            Ok((rest, Token::Stage(name)))
-        } else {
-            Err(nom::Err::Error(nom::error::Error::new(
-                input,
-                nom::error::ErrorKind::Tag,
-            )))
+        if let Some(length) = Self::identifier_length(input) {
+            let (name, rest) = input.split_at(length);
+            if STAGE_WORDS.contains(&name) && rest.trim_start().starts_with(['(', '{']) {
+                return Ok((rest, Token::Stage(name.to_string())));
+            }
         }
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )))
     }
 
     fn is_operation_applied(input: &str) -> bool {
@@ -771,12 +732,30 @@ impl Tokenizer {
         map(Self::parse_identifier_name, Token::Identifier)(input)
     }
 
+    /// The length of the name at the start of `input`: a letter or an
+    /// underscore, then letters, digits and underscores.
+    fn identifier_length(input: &str) -> Option<usize> {
+        let bytes = input.as_bytes();
+        match bytes.first() {
+            Some(first) if first.is_ascii_alphabetic() || *first == b'_' => Some(
+                1 + bytes[1..]
+                    .iter()
+                    .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+                    .unwrap_or(bytes.len() - 1),
+            ),
+            _ => None,
+        }
+    }
+
     fn parse_identifier_name(input: &str) -> IResult<&str, String> {
-        let (input, name) = recognize(pair(
-            alt((alpha1, tag("_"))),
-            many0(alt((alphanumeric1, tag("_")))),
-        ))(input)?;
-        Ok((input, name.to_string()))
+        let Some(length) = Self::identifier_length(input) else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )));
+        };
+        let (name, rest) = input.split_at(length);
+        Ok((rest, name.to_string()))
     }
 
     fn parse_punctuation(input: &str) -> IResult<&str, Token> {
@@ -9841,6 +9820,242 @@ transaction {
                 panic!("expected field access");
             };
             assert_eq!(field.path, ["timestamp"]);
+        }
+    }
+}
+
+/// The tokenizer's word readers as they were written with combinators, to
+/// hold the faster ones to.
+#[cfg(test)]
+mod tokenizer_reference {
+    use super::*;
+    use nom::branch::alt;
+    use nom::bytes::complete::tag;
+    use nom::character::complete::{alpha1, alphanumeric1};
+    use nom::combinator::{map, recognize};
+    use nom::sequence::pair;
+    use nom::multi::many0;
+    use nom::IResult;
+
+    impl Tokenizer {
+    fn reference_keyword(input: &str) -> IResult<&str, Token> {
+        // Parse keywords as whole words only (followed by non-alphanumeric)
+        let (input, keyword) = alt((
+            alt((
+                tag("group_by"),
+                tag("having"),
+                tag("nearest"),
+                tag("distinct"),
+                tag("where"),
+                tag("select"),
+                tag("insert"),
+                tag("upsert"),
+                tag("update"),
+                tag("delete"),
+                tag("sort"),
+                tag("limit"),
+                tag("offset"),
+                tag("first"),
+                tag("exists"),
+            )),
+            alt((
+                tag("count"),
+                tag("sum"),
+                tag("avg"),
+                tag("min"),
+                tag("max"),
+                tag("and"),
+                tag("or"),
+                tag("not"),
+            )),
+            alt((
+                tag("explain"),
+                tag("fn"),
+                tag("let"),
+                tag("on"),
+                tag("if"),
+                tag("then"),
+                tag("else"),
+                tag("match"),
+            )),
+            alt((
+                tag("starts_with"),
+                tag("ends_with"),
+                tag("contains"),
+                tag("in"),
+            )),
+        ))(input)?;
+
+        // Check that the keyword is followed by a non-identifier character (or end of input).
+        // Underscore is part of identifiers, so keywords must not split `avg_amount`, etc.
+        if let Some(next) = input.chars().next() {
+            if next.is_ascii_alphanumeric() || next == '_' {
+                // This is part of a larger identifier, not a standalone keyword.
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Tag,
+                )));
+            }
+        }
+
+        let token = match keyword {
+            "group_by" => Token::GroupBy,
+            "having" => Token::Having,
+            "nearest" => Token::Nearest,
+            "distinct" => Token::Distinct,
+            "explain" => Token::Explain,
+            "where" => Token::Where,
+            "select" => Token::Select,
+            "insert" => Token::Insert,
+            "upsert" => Token::Upsert,
+            "update" => Token::Update,
+            "delete" => Token::Delete,
+            "sort" => Token::Sort,
+            "limit" => Token::Limit,
+            "offset" => Token::Offset,
+            "first" => Token::First,
+            "exists" => Token::Exists,
+            "count" => Token::Count,
+            "sum" => Token::Sum,
+            "avg" => Token::Avg,
+            "min" => Token::Min,
+            "max" => Token::Max,
+            "and" => Token::And,
+            "or" => Token::Or,
+            "not" => Token::Not,
+            "fn" => Token::Fn,
+            "let" => Token::Let,
+            "on" => Token::On,
+            "if" => Token::If,
+            "then" => Token::Then,
+            "else" => Token::Else,
+            "match" => Token::Match,
+            "contains" => Token::Contains,
+            "starts_with" => Token::StartsWith,
+            "ends_with" => Token::EndsWith,
+            "in" => Token::In,
+            _ => unreachable!(),
+        };
+
+        Ok((input, token))
+    }
+
+    fn reference_identifier_name(input: &str) -> IResult<&str, String> {
+        let (input, name) = recognize(pair(
+            alt((alpha1, tag("_"))),
+            many0(alt((alphanumeric1, tag("_")))),
+        ))(input)?;
+        Ok((input, name.to_string()))
+    }
+
+    fn reference_stage_word(input: &str) -> IResult<&str, Token> {
+        let (rest, name) = Self::reference_identifier_name(input)?;
+        if STAGE_WORDS.contains(&name.as_str()) && rest.trim_start().starts_with(['(', '{']) {
+            Ok((rest, Token::Stage(name)))
+        } else {
+            Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )))
+        }
+    }
+
+    }
+
+    /// Every place in `text` a token may start.
+    fn starts(text: &str) -> impl Iterator<Item = &str> {
+        text.char_indices().map(move |(at, _)| &text[at..]).chain(std::iter::once(""))
+    }
+
+    /// What a reader read, or `None` when it did not. Where a failing
+    /// alternative gave up is recorded in its error, and no caller reads it.
+    fn read<T>(result: IResult<&str, T>) -> Option<(&str, T)> {
+        result.ok()
+    }
+
+    fn agree(input: &str) {
+        assert_eq!(
+            read(Tokenizer::parse_keyword(input)),
+            read(Tokenizer::reference_keyword(input)),
+            "keyword at {input:?}"
+        );
+        assert_eq!(
+            read(Tokenizer::parse_identifier_name(input)),
+            read(Tokenizer::reference_identifier_name(input)),
+            "identifier at {input:?}"
+        );
+        assert_eq!(
+            read(Tokenizer::parse_stage_word(input)),
+            read(Tokenizer::reference_stage_word(input)),
+            "stage word at {input:?}"
+        );
+    }
+
+    /// Every query written in the repository, at every position.
+    #[test]
+    fn word_readers_agree_with_the_combinators_at_every_position_of_every_query() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if !path.ends_with("target") && !path.ends_with(".git") {
+                        files(&path, out);
+                    }
+                } else if path.extension().is_some_and(|extension| extension == "oql" || extension == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(std::path::Path::new("."), &mut all);
+        let mut positions = 0usize;
+        for path in all {
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Whole `.oql` files; of the others, the queries in raw strings.
+            let mut sources = Vec::new();
+            if path.extension().is_some_and(|extension| extension == "oql") {
+                sources.push(text.as_str());
+            } else {
+                for part in text.split("r#\"").skip(1) {
+                    if let Some(end) = part.find("\"#") {
+                        sources.push(&part[..end]);
+                    }
+                }
+            }
+            for source in sources {
+                for input in starts(source) {
+                    agree(input.get(..input.len().min(64)).unwrap_or(input));
+                    positions += 1;
+                }
+            }
+        }
+        assert!(positions > 50_000, "{positions} positions");
+    }
+
+    /// Words made of the keywords, stage words and fragments of them, with
+    /// what may follow a word, joined at random.
+    #[test]
+    fn word_readers_agree_with_the_combinators_on_made_up_words() {
+        let mut pieces: Vec<&str> = vec![
+            "group_by", "having", "nearest", "distinct", "explain", "where", "select", "insert", "upsert",
+            "update", "delete", "sort", "limit", "offset", "first", "exists", "count", "sum", "avg", "min",
+            "max", "and", "or", "not", "fn", "let", "on", "if", "then", "else", "match", "contains",
+            "starts_with", "ends_with", "in", "true", "false", "null", "_", "x", "A", "z9", "7", "ß", "é",
+            " ", "(", "{", "[", ".", "$", "-", "/", "\n", "\t", "(", "{", " (", " {", "\u{a0}",
+        ];
+        pieces.extend(STAGE_WORDS);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for _ in 0..30_000 {
+            let input: String = (0..1 + next(4)).map(|_| pieces[next(pieces.len())]).collect();
+            for at in input.char_indices().map(|(at, _)| at).chain(std::iter::once(input.len())) {
+                agree(&input[at..]);
+            }
         }
     }
 }
