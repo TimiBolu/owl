@@ -27,7 +27,7 @@ use crate::streaming::{
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use web_time::{Duration, Instant};
 
 /// Query execution engine for OQL with dependency injection
@@ -38,7 +38,27 @@ pub struct QueryExecutor<S: DocumentStore> {
     functions: FunctionRegistry,
     // optimizer: QueryOptimizer, // TODO: Re-enable after optimizer module
     streaming_executor: StreamingExecutor<S>,
+    /// Plans made lately for reading rows in index order, each good for as
+    /// long as nothing it was made from has changed.
+    plans: Mutex<Vec<RememberedPlan>>,
 }
+
+/// A plan with everything the planner read to make it: the query, the
+/// schema, and the indexes there were. It answers the same query when none
+/// of them has changed.
+struct RememberedPlan {
+    query: OQLQuery,
+    schema: Arc<Schema>,
+    indexes: Vec<crate::storage::ScalarIndexDefinition>,
+    /// `None` when the planner had no plan for the query.
+    plan: Option<Arc<PhysicalPlan>>,
+    /// Whether the plan sorts the rows itself rather than reading them in
+    /// order from an index.
+    sorts_itself: bool,
+}
+
+/// Plans remembered for reading in index order.
+const PLANS_REMEMBERED: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReverseReferenceClause {
@@ -146,6 +166,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             functions: FunctionRegistry::new(),
             // optimizer: QueryOptimizer::new(), // TODO: Re-enable after optimizer module
             streaming_executor,
+            plans: Mutex::new(Vec::new()),
         };
         executor.load_stored_functions();
         executor
@@ -5473,6 +5494,57 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     /// Plan a read made only of pipeline-safe operations.
+    /// [`Self::plan_read`] for a query read in index order, with whether the
+    /// plan sorts for itself. A plan is a function of the query, the schema
+    /// and the indexes there are, so one made lately for the same three is
+    /// used again.
+    fn plan_for_index_order(
+        &self,
+        query: &OQLQuery,
+        schema: &Arc<Schema>,
+    ) -> OQLResult<Option<(Arc<PhysicalPlan>, bool)>> {
+        let indexes = self.store.list_scalar_indexes(None)?;
+        let answer = |remembered: &RememberedPlan| {
+            remembered.plan.clone().map(|plan| (plan, remembered.sorts_itself))
+        };
+        if let Ok(plans) = self.plans.lock() {
+            if let Some(remembered) = plans.iter().find(|remembered| {
+                remembered.query == *query
+                    && remembered.indexes == indexes
+                    && (Arc::ptr_eq(&remembered.schema, schema) || *remembered.schema == **schema)
+            }) {
+                return Ok(answer(remembered));
+            }
+        }
+        PLANS_MADE.with(|made| made.set(made.get() + 1));
+        let plan = self.plan_read(query, schema)?.map(Arc::new);
+        let sorts_itself = plan.as_ref().is_some_and(|plan| {
+            plan.root
+                .explain()
+                .lines()
+                .any(|line| line.trim_start().starts_with("Sort"))
+        });
+        let remembered = RememberedPlan {
+            query: query.clone(),
+            schema: schema.clone(),
+            indexes,
+            plan,
+            sorts_itself,
+        };
+        let result = answer(&remembered);
+        // Kept only when the indexes are still the ones it was made for:
+        // one made while they changed would be good for neither.
+        if self.store.list_scalar_indexes(None)? == remembered.indexes {
+            if let Ok(mut plans) = self.plans.lock() {
+                if plans.len() >= PLANS_REMEMBERED {
+                    plans.remove(0);
+                }
+                plans.push(remembered);
+            }
+        }
+        Ok(result)
+    }
+
     fn plan_read(&self, query: &OQLQuery, schema: &Schema) -> OQLResult<Option<PhysicalPlan>> {
         self.plan_read_with(query, schema, true)
     }
@@ -5558,7 +5630,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // One row more than asked for shows whether the last place is
         // contested.
         first_rows.push(Operation::Limit(*limit + 1));
-        let Some(plan) = self.plan_read(
+        let Some((plan, sorts_itself)) = self.plan_for_index_order(
             &OQLQuery {
                 collection: query.collection.clone(),
                 operations: first_rows,
@@ -5568,11 +5640,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
         else {
             return Ok(None);
         };
-        let sorts_itself = plan
-            .root
-            .explain()
-            .lines()
-            .any(|line| line.trim_start().starts_with("Sort"));
         if sorts_itself || !Self::contains_native_index_scan(&plan.root) {
             return Ok(None);
         }
@@ -18077,6 +18144,18 @@ thread_local! {
 /// without reading a row of the collection counted. For tests.
 pub fn related_counts_run() -> u64 {
     RELATED_COUNTS_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// How many plans this thread has made for reading rows in index order,
+    /// rather than taking one made lately.
+    static PLANS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many plans this thread has made for reading rows in index order. For
+/// tests.
+pub fn index_order_plans_made() -> u64 {
+    PLANS_MADE.with(std::cell::Cell::get)
 }
 
 pub fn column_folds_run() -> u64 {
