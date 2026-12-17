@@ -416,6 +416,8 @@ fn split_items(children: &[Node]) -> Vec<Item> {
     if !nodes.is_empty() {
         items.push(Item { nodes, separator: Separator::End, comment: None });
     }
+    // A stray comma leaves an entry with nothing in it. It means nothing, so it is dropped.
+    items.retain(|item| !item.nodes.is_empty() || item.comment.is_some());
     items
 }
 
@@ -454,13 +456,18 @@ fn plain(nodes: &[Node]) -> Doc {
 }
 
 fn group(open: &Tok, close: &Tok, children: &[Node]) -> Doc {
+    group_with(open, close, children, false)
+}
+
+/// A group, optionally one that is always broken, one entry to a line.
+fn group_with(open: &Tok, close: &Tok, children: &[Node], always_broken: bool) -> Doc {
     let items = split_items(children);
     if items.is_empty() {
         return text(format!("{}{}", open.text, close.text));
     }
     let braces = open.text == "{";
     let edge = if braces { Doc::Line } else { Doc::Soft };
-    let mut inner: Vec<Doc> = vec![edge.clone()];
+    let mut inner: Vec<Doc> = vec![if always_broken { Doc::Hard } else { edge.clone() }];
     let count = items.len();
     for (index, item) in items.iter().enumerate() {
         inner.push(item_doc(&item.nodes));
@@ -583,7 +590,21 @@ fn layout(statement: &str) -> Option<String> {
 fn chain_or_plain(nodes: &[Node]) -> Doc {
     // Statement level: a header such as `schema x {` or `fn f(..) {` is not a chain.
     let header = nodes.first().is_some_and(|n| n.is_word("schema") || n.is_word("fn") || n.is_word("drop"));
-    if header {
+    if nodes.first().is_some_and(|n| n.is_word("schema")) {
+        // A schema reads best with a field to a line, however short.
+        let mut parts = Vec::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if index > 0 && gap(&nodes[index - 1], node) {
+                parts.push(text(" "));
+            }
+            match node {
+                Node::Tok(token) => parts.push(text(token.text.clone())),
+                Node::Group { open, close, children } if open.text == "{" => parts.push(group_with(open, close, children, true)),
+                Node::Group { open, close, children } => parts.push(group(open, close, children)),
+            }
+        }
+        concat(parts)
+    } else if header {
         plain(nodes)
     } else {
         item_doc(nodes)
@@ -712,6 +733,13 @@ mod tests {
     fn a_stage_on_its_own_line_is_joined_to_what_it_follows() {
         let formatted = format_file("orders.where { .total > 1 }\n  .select { id }");
         assert_eq!(formatted, "orders.where { .total > 1 }.select { id }");
+    }
+
+    #[test]
+    fn stray_commas_are_dropped_and_then_stay_dropped() {
+        let once = format_file("schema t {\n  id: String,\n  ,\n  name: String,\n  ,\n}");
+        assert_eq!(once, "schema t {\n  id: String,\n  name: String\n}");
+        assert_eq!(format_file(&once), once);
     }
 
     #[test]
