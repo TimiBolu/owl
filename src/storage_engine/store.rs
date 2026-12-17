@@ -837,7 +837,7 @@ struct State {
     /// and it is not named here.
     deleted_since_checkpoint: HashSet<ObjRef>,
     object_records: CowRecordDirectory,
-    schemas: HashMap<String, Schema>,
+    schemas: HashMap<String, Arc<Schema>>,
     compiled_schemas: HashMap<(u16, u32), CompiledSchema>,
     current_schema_versions: HashMap<String, u32>,
     scalar_indexes: HashMap<String, Vec<ScalarIndexDefinition>>,
@@ -6347,7 +6347,7 @@ impl RustStore {
                         current_schema_versions.insert(schema.name.clone(), compiled.version);
                         mutations.push(Mutation::PutCompiledSchema(compiled));
                     }
-                    logical_schemas.insert(schema.name.clone(), schema.clone());
+                    logical_schemas.insert(schema.name.clone(), Arc::new(schema.clone()));
                     mutations.push(Mutation::PutSchema(schema));
                 }
                 WriteOperation::DeleteSchema { name } => {
@@ -7284,7 +7284,7 @@ impl RustStore {
                 }
                 Mutation::PutSchema(schema) => {
                     state.catalog_stamp = batch_lsn;
-                    state.schemas.insert(schema.name.clone(), schema);
+                    state.schemas.insert(schema.name.clone(), Arc::new(schema));
                 }
                 Mutation::DeleteSchema(name) => {
                     state.catalog_stamp = batch_lsn;
@@ -7519,7 +7519,7 @@ fn apply_compaction_batch(
                 object_ref,
             } => overlay.delete(schema, id, object_ref)?,
             Mutation::PutSchema(schema) => {
-                state.schemas.insert(schema.name.clone(), schema);
+                state.schemas.insert(schema.name.clone(), Arc::new(schema));
             }
             Mutation::DeleteSchema(name) => {
                 state.schemas.remove(&name);
@@ -7975,7 +7975,7 @@ fn checkpoint_image_with_records(
         .map(|(collection, next)| (*collection, *next))
         .collect::<Vec<_>>();
     next_object_ids.sort_by_key(|(collection, _)| *collection);
-    let mut schemas = state.schemas.values().cloned().collect::<Vec<_>>();
+    let mut schemas = state.schemas.values().map(|schema| (**schema).clone()).collect::<Vec<_>>();
     schemas.sort_by(|left, right| left.name.cmp(&right.name));
     let mut compiled_schemas = state.compiled_schemas.values().cloned().collect::<Vec<_>>();
     compiled_schemas.sort_by_key(|schema| (schema.collection_id, schema.version));
@@ -9286,7 +9286,7 @@ fn checkpoint_metadata_from_state(state: &State) -> CheckpointMetadata {
         .map(|(collection, next)| (*collection, *next))
         .collect::<Vec<_>>();
     next_object_ids.sort_by_key(|(collection, _)| *collection);
-    let mut schemas = state.schemas.values().cloned().collect::<Vec<_>>();
+    let mut schemas = state.schemas.values().map(|schema| (**schema).clone()).collect::<Vec<_>>();
     schemas.sort_by(|left, right| left.name.cmp(&right.name));
     let mut compiled_schemas = state.compiled_schemas.values().cloned().collect::<Vec<_>>();
     compiled_schemas.sort_by_key(|schema| (schema.collection_id, schema.version));
@@ -10568,7 +10568,7 @@ fn restore_checkpoint(
     let vector_indexes = unique_map(metadata.vector_indexes, "vector index catalog")?;
     let mut schemas = HashMap::new();
     for schema in metadata.schemas {
-        if schemas.insert(schema.name.clone(), schema).is_some() {
+        if schemas.insert(schema.name.clone(), Arc::new(schema)).is_some() {
             return Err(OQLError::storage_error(
                 "checkpoint contains duplicate logical schemas",
                 None,
@@ -14558,6 +14558,16 @@ impl DocumentStore for RustStore {
     }
 
     fn get_schema(&self, name: &str) -> OQLResult<Option<Schema>> {
+        Ok(self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+            .schemas
+            .get(name)
+            .map(|schema| (**schema).clone()))
+    }
+
+    fn get_schema_shared(&self, name: &str) -> OQLResult<Option<Arc<Schema>>> {
         Ok(self
             .state
             .read()

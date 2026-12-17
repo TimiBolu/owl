@@ -3,10 +3,10 @@
 use nom::{
     branch::alt,
     bytes::complete::{tag, take_while},
-    character::complete::{alpha1, alphanumeric1, char, digit1, multispace1},
+    character::complete::{char, digit1, multispace1},
     combinator::{map, recognize},
     multi::many0,
-    sequence::{pair, preceded, tuple},
+    sequence::{preceded, tuple},
     IResult,
 };
 use serde::{Deserialize, Serialize};
@@ -9832,7 +9832,7 @@ mod tokenizer_reference {
     use nom::branch::alt;
     use nom::bytes::complete::tag;
     use nom::character::complete::{alpha1, alphanumeric1};
-    use nom::combinator::{map, recognize};
+    use nom::combinator::recognize;
     use nom::sequence::pair;
     use nom::multi::many0;
     use nom::IResult;

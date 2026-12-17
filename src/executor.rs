@@ -2606,12 +2606,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// A collection's schema, read once per statement.
     fn schema_of(&self, name: &str) -> OQLResult<Option<Arc<Schema>>> {
         if !StatementGuard::active() {
-            return Ok(self.store.get_schema(name)?.map(Arc::new));
+            return Ok(self.store.get_schema_shared(name)?);
         }
         if let Some(known) = STATEMENT.with(|scope| scope.borrow().schemas.get(name).cloned()) {
             return Ok(known);
         }
-        let schema = self.store.get_schema(name)?.map(Arc::new);
+        let schema = self.store.get_schema_shared(name)?;
         STATEMENT.with(|scope| {
             scope
                 .borrow_mut()

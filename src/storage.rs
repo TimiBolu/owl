@@ -923,6 +923,10 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
     fn get_schema(&self, name: &str) -> OQLResult<Option<Schema>>;
+    /// The schema without copying it, for a reader that only looks.
+    fn get_schema_shared(&self, name: &str) -> OQLResult<Option<std::sync::Arc<Schema>>> {
+        Ok(self.get_schema(name)?.map(std::sync::Arc::new))
+    }
     fn put_schema(&self, schema: &Schema) -> OQLResult<()>;
 
     fn delete_schema(&self, _name: &str) -> OQLResult<bool> {
