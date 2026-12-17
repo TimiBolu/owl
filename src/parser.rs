@@ -2737,6 +2737,18 @@ impl Parser {
         operation: &Operation,
         locals: &std::collections::HashMap<String, Expression>,
     ) -> Operation {
+        Self::substitute_locals_in_operation(operation, locals, true)
+    }
+
+    /// `shorthand_reads_locals` says whether `select { name }` may mean a local called `name`.
+    /// It may for the locals of a block, which are written next to the select. It may not for the
+    /// script's own bindings: those are named values for other statements, and `name` in a select
+    /// is the row's field.
+    fn substitute_locals_in_operation(
+        operation: &Operation,
+        locals: &std::collections::HashMap<String, Expression>,
+        shorthand_reads_locals: bool,
+    ) -> Operation {
         match operation {
             Operation::Where(block) => Operation::Where(WhereBlock {
                 condition: Self::substitute_scoped_locals_condition(&block.condition, locals),
@@ -2750,6 +2762,7 @@ impl Parser {
                         // with: `select { spent }` is keyed `spent` whether
                         // `spent` is a stored field or a local.
                         alias: field.alias.clone().or_else(|| match &field.expression {
+                            _ if !shorthand_reads_locals => None,
                             Expression::Identifier(name) if locals.contains_key(name) => {
                                 Some(name.clone())
                             }
@@ -2768,7 +2781,8 @@ impl Parser {
                         // binding of the same name must not stand in for it.
                         expression: match &field.expression {
                             Expression::FieldAccess(access)
-                                if access.path.len() == 1
+                                if shorthand_reads_locals
+                                    && access.path.len() == 1
                                     && locals.contains_key(&access.path[0]) =>
                             {
                                 locals[&access.path[0]].clone()
@@ -8051,7 +8065,7 @@ pub fn resolve_query_with_value_bindings(
         operations: query
             .operations
             .iter()
-            .map(|operation| Parser::substitute_scoped_locals_operation(operation, bindings))
+            .map(|operation| Parser::substitute_locals_in_operation(operation, bindings, false))
             .collect(),
     }
 }
