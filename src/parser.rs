@@ -2761,10 +2761,20 @@ impl Parser {
                             }
                             _ => None,
                         }),
-                        expression: Self::substitute_scoped_locals_expression(
-                            &field.expression,
-                            locals,
-                        ),
+                        // A select field written as a bare name is a
+                        // shorthand and can mean a local. This is the one
+                        // place a one-segment field access is replaced:
+                        // everywhere else `.name` is the row's field, and a
+                        // binding of the same name must not stand in for it.
+                        expression: match &field.expression {
+                            Expression::FieldAccess(access)
+                                if access.path.len() == 1
+                                    && locals.contains_key(&access.path[0]) =>
+                            {
+                                locals[&access.path[0]].clone()
+                            }
+                            other => Self::substitute_scoped_locals_expression(other, locals),
+                        },
                     })
                     .collect(),
             }),
@@ -3100,11 +3110,6 @@ impl Parser {
     ) -> Expression {
         match expression {
             Expression::Identifier(name) if locals.contains_key(name) => locals[name].clone(),
-            Expression::FieldAccess(field)
-                if field.path.len() == 1 && locals.contains_key(&field.path[0]) =>
-            {
-                locals[&field.path[0]].clone()
-            }
             Expression::QueryExpression { query } => {
                 let outer = locals;
                 let nested = Self::scoped_locals_when_nested(locals);
