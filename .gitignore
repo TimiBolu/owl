@@ -140,3 +140,6 @@ docs/reference_queries/sql/join-order-benchmark/
 owl_explorer/*.tsbuildinfo
 film/out/
 promo/*.png
+
+
+__private__
