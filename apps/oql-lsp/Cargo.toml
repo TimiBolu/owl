@@ -1,0 +1,17 @@
+[package]
+name = "oql-lsp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A language server for OQL: diagnostics, highlighting, hover, completion and the shape of each query's rows"
+
+[[bin]]
+name = "oql-lsp"
+path = "src/main.rs"
+
+[dependencies]
+owl_db = { path = "../.." }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,17 @@
+[package]
+name = "zed-oql"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Built by Zed itself (to WebAssembly) when installed as a dev extension.
+# Not part of the Owl workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

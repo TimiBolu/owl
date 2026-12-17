@@ -1,0 +1,11 @@
+id = "oql"
+name = "OQL"
+version = "0.1.0"
+schema_version = 1
+description = "OQL, the query language of Owl: diagnostics, highlighting, hover, completion and the shape of each query's rows."
+authors = ["Owl"]
+repository = "https://github.com/TimiBolu/owl"
+
+[language_servers.oql-lsp]
+name = "OQL Language Server"
+languages = ["OQL"]

@@ -7794,7 +7794,7 @@ fn split_statements(content: &str) -> Vec<String> {
 }
 
 /// [`split_statements`], with the line each statement starts on.
-fn split_statements_with_lines(content: &str) -> Vec<(usize, String)> {
+pub fn split_statements_with_lines(content: &str) -> Vec<(usize, String)> {
     let line_of = |offset: usize| content[..offset].matches('\n').count() + 1;
     let mut statements = Vec::new();
     let mut start: Option<usize> = None;
