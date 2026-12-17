@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { LessonEngine } from "../lib/lessonEngine";
-import { LESSONS, missed } from "../lib/lessons";
+import { LESSONS, missed, schemasIn } from "../lib/lessons";
 import type { Lesson as LessonData } from "../lib/lessons";
 import type { Answer, Loading, Stopped } from "../lib/owl";
 import { AnswerCard, PlayHud } from "./Playground";
@@ -95,16 +95,24 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
   const [done, setDone] = useState<boolean[]>(() => lesson.steps.map(() => false));
   const [hint, setHint] = useState(false);
   const [solution, setSolution] = useState(false);
+  const [tables, setTables] = useState<Record<string, Answer>>({});
 
   const step = lesson.steps[at];
   const code = codes[at];
+  // The collections of the step's database and of what is in the editor, the later one winning.
+  const shapes = [...new Map(schemasIn(lesson.setup + "\n" + (step.setup ?? "") + "\n" + code).map((shape) => [shape.name, shape])).values()];
 
   // Every step begins from the lesson's own database, so what an earlier step wrote is not there.
   const begin = useCallback(
     async (index: number) => {
       if (!engine.current) return;
       setBusy(true);
-      const made = await engine.current.reset(lesson.setup + "\n" + (lesson.steps[index].setup ?? ""));
+      const setup = lesson.setup + "\n" + (lesson.steps[index].setup ?? "");
+      const made = await engine.current.reset(setup);
+      // What the step starts from, to show beside it.
+      const shown: Record<string, Answer> = {};
+      for (const { name } of schemasIn(setup)) shown[name] = await engine.current.run(name);
+      setTables(shown);
       setBusy(false);
       if (made.errors.length) setFailed(`The lesson's own data did not load: ${made.errors[0]}`);
     },
@@ -142,6 +150,13 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
     // Each try starts over, so a step that inserts rows gives the same answer however often it runs.
     await engine.current.reset(lesson.setup + "\n" + (step.setup ?? ""));
     const gave = await engine.current.run(code);
+    // The data as the code left it, so what the reader wrote shows up in the panel.
+    const after: Record<string, Answer> = {};
+    for (const { name } of shapes) {
+      const rows = await engine.current.run(name);
+      if (!rows.errors.length) after[name] = rows;
+    }
+    setTables(after);
     setBusy(false);
     setAnswer(gave);
     setRun((n) => n + 1);
@@ -197,6 +212,47 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
                 </button>
               ))}
             </div>
+
+            {shapes.length > 0 && (
+            <div className="learn-data" aria-label="The data this step works on">
+              <p className="learn-data-title">The data</p>
+              <div className="learn-data-cards">
+                {shapes.map((shape) => {
+                  const got = tables[shape.name];
+                  const columns = got ? [...shape.fields.filter((f) => got.columns.includes(f)), ...got.columns.filter((c) => !shape.fields.includes(c))] : [];
+                  return (
+                    <div className="learn-data-card" key={shape.name}>
+                      <pre className="learn-schema">{shape.text}</pre>
+                      {!got ? (
+                        <p className="learn-norows">No rows yet. Run it to add them.</p>
+                      ) : (
+                        <div className="learn-rows">
+                          <table>
+                            <thead>
+                              <tr>
+                                {columns.map((c) => (
+                                  <th key={c}>{c}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {got.rows.map((row, i) => (
+                                <tr key={i}>
+                                  {columns.map((c) => (
+                                    <td key={c}>{row[c] === null || row[c] === undefined ? "null" : String(row[c])}</td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            )}
 
             <div className="learn-grid">
               <div className="learn-say">

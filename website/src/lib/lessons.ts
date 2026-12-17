@@ -50,14 +50,11 @@ export type Lesson = {
   next?: string;
 };
 
-const PEOPLE = `
-schema people { id: String, name: String, city: String }
-schema orders {
+const PEOPLE_ONLY = `
+schema people {
   id: String,
-  buyer: Ref(people) as orders,
-  total: Integer,
-  status: String,
-  placed: DateTime
+  name: String,
+  city: String
 }
 
 people.insert [
@@ -66,6 +63,16 @@ people.insert [
   { id: "p3", name: "Chi", city: "Lagos" },
   { id: "p4", name: "Dayo", city: "Abuja" }
 ]
+`;
+
+const PEOPLE = PEOPLE_ONLY + `
+schema orders {
+  id: String,
+  buyer: Ref(people) as orders,
+  total: Integer,
+  status: String,
+  placed: DateTime
+}
 
 orders.insert [
   { id: "o1", buyer: "p1", total: 120, status: "paid", placed: "2026-01-05T00:00:00Z" },
@@ -80,30 +87,87 @@ export const LESSONS: Lesson[] = [
   {
     slug: "follow-a-link-both-ways",
     title: "Follow a link both ways",
-    blurb: "A reference is a link between rows. Follow it forward with a dot, and backward by giving the other side a name.",
+    blurb: "Describe your data, link two collections with a reference, then follow the link forward with a dot and backward by naming it.",
     idea: "`Ref` points one way. `as` names the way back.",
-    minutes: 6,
-    setup: PEOPLE,
+    minutes: 9,
+    setup: "",
     steps: [
       {
-        title: "A reference is a field you can follow",
-        say: `Each order has a \`buyer\`, declared as \`Ref(people)\`. That field holds a link to a row of \`people\`, and a dot follows it.
+        title: "Describe a collection",
+        say: `Everything starts with a **schema**. It names a collection and says which fields each row has, and their types. Rows are then added with \`insert\`, and a query reads them back.
 
-So \`.buyer.name\` is "the name of this order's buyer". There is no join to write: the link is already there.`,
-        task: "Run it, then change `name` to `city`.",
-        code: `orders.select { id, total, who: .buyer.name }`,
-        solution: `orders.select { id, total, who: .buyer.city }`,
+This database is empty. Run the editor and it creates \`people\`, adds Ada, and shows her.`,
+        task: "Add Ben, from Accra, as a second person, then run it.",
+        code: `schema people {
+  id: String,
+  name: String,
+  city: String
+}
+
+people.insert [
+  { id: "p1", name: "Ada", city: "Lagos" }
+]
+
+people.select { id, name, city }`,
+        goal: { cells: [["p1", "Ada", "Lagos"], ["p2", "Ben", "Accra"]] },
+        hint: "Add another `{ ... }` inside `insert [ ]`, with a comma after the one before it.",
+        solution: `schema people {
+  id: String,
+  name: String,
+  city: String
+}
+
+people.insert [
+  { id: "p1", name: "Ada", city: "Lagos" },
+  { id: "p2", name: "Ben", city: "Accra" }
+]
+
+people.select { id, name, city }`,
+      },
+      {
+        title: "Point at another collection",
+        say: `A second collection can point at the first. An order's \`buyer\` is not text: it is declared \`Ref(people)\`, a link to a row of \`people\`. When you insert an order, you give the id of the person it points at, \`"p1"\`.
+
+Then a dot follows the link: \`.buyer.name\` is "the name of this order's buyer". There is no join to write.`,
+        task: "Add a second order, o2, for Ada (p1) of 40, then run it.",
+        setup: PEOPLE_ONLY,
+        code: `schema orders {
+  id: String,
+  buyer: Ref(people),
+  total: Integer
+}
+
+orders.insert [
+  { id: "o1", buyer: "p1", total: 120 }
+]
+
+orders.select { id, total, who: .buyer.name }`,
+        goal: { cells: [["o1", 120, "Ada"], ["o2", 40, "Ada"]] },
+        hint: 'A second line in the list: `{ id: "o2", buyer: "p1", total: 40 }`.',
+        solution: `schema orders {
+  id: String,
+  buyer: Ref(people),
+  total: Integer
+}
+
+orders.insert [
+  { id: "o1", buyer: "p1", total: 120 },
+  { id: "o2", buyer: "p1", total: 40 }
+]
+
+orders.select { id, total, who: .buyer.name }`,
       },
       {
         title: "Now the other way",
         say: `Following a link forward is the easy half. The harder question is the other way: **which orders point at this person?**
 
-The database already knows. \`orders.buyer\` is stored on every order. What a person row needs is a *name* for "the orders that point at me". The schema gave one:
+The database already knows, because \`buyer\` is stored on every order. What a person row needs is a *name* for "the orders that point at me". Look at the \`orders\` schema above, which now has one:
 
 \`buyer: Ref(people) as orders\`
 
 Read it as "an order's buyer is a person, and from that person the orders are called \`orders\`". So on a person, \`.orders\` is their orders.`,
         task: "Show each person's name and how many orders they have. Dayo has none.",
+        setup: PEOPLE,
         code: `people.select { name }`,
         goal: { cells: [["Ada", 3], ["Ben", 1], ["Chi", 1], ["Dayo", 0]] },
         hint: "`.orders` is a collection of the person's orders. `.count()` counts it.",
@@ -115,6 +179,7 @@ Read it as "an order's buyer is a person, and from that person the orders are ca
 
 This is what a \`LEFT JOIN ... GROUP BY\` does in SQL. Here a person with no orders simply has an empty collection, so Dayo is not lost.`,
         task: "Show each person's name and the total of their **paid** orders only.",
+        setup: PEOPLE,
         code: `people.select { name, spent: .orders.total.sum() }`,
         goal: { cells: [["Ada", 160], ["Ben", 0], ["Chi", 200], ["Dayo", 0]] },
         hint: 'Filter the orders first: `.orders.where { .status == "paid" }`.',
@@ -131,7 +196,7 @@ It matters when **two references go from one collection to the same target**. A 
 
 Both would want to be called \`tickets\` on a person. \`as\` gives each its own name.`,
         task: "For Ben, show how many tickets he opened and how many are assigned to him.",
-        setup: `
+        setup: PEOPLE + `
 schema tickets {
   id: String,
   title: String,
@@ -397,6 +462,27 @@ ORDER BY p.id, o.placed DESC;`,
     },
   },
 ];
+
+export type Shape = { name: string; text: string; fields: string[] };
+
+/** The `schema` statements in some OQL, as written, with the names of their fields in order. */
+export function schemasIn(source: string): Shape[] {
+  const found: Shape[] = [];
+  const start = /(^|\n)\s*schema\s+(\w+)\s*\{/g;
+  for (let m = start.exec(source); m; m = start.exec(source)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let end = open;
+    for (; end < source.length; end++) {
+      if (source[end] === "{") depth++;
+      else if (source[end] === "}" && --depth === 0) break;
+    }
+    const body = source.slice(open + 1, end);
+    const fields = [...body.matchAll(/(?:^|,|\n)\s*(\w+)\s*:/g)].map((one) => one[1]);
+    found.push({ name: m[2], text: source.slice(m.index, end + 1).trim(), fields });
+  }
+  return found;
+}
 
 export const lessonBySlug = (slug: string) => LESSONS.find((lesson) => lesson.slug === slug);
 
