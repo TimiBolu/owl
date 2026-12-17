@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { LESSONS } from "../lib/lessons";
 import { OG_IMAGE, SITE_URL } from "../lib/seo";
 
 declare const __BUILD_DATE__: string;
@@ -23,6 +24,20 @@ export const Route = createFileRoute("/sitemap.xml")({
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
+  <url>
+    <loc>${SITE_URL}/learn</loc>
+    <lastmod>${__BUILD_DATE__}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.8</priority>
+  </url>
+${LESSONS.map(
+  (lesson) => `  <url>
+    <loc>${SITE_URL}/learn/${lesson.slug}</loc>
+    <lastmod>${__BUILD_DATE__}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.6</priority>
+  </url>`,
+).join("\n")}
   <url>
     <loc>${SITE_URL}/matrix</loc>
     <lastmod>${__BUILD_DATE__}</lastmod>

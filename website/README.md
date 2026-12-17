@@ -12,6 +12,8 @@ Dockerfile             node:22-alpine, runs `node .output/server/index.mjs` on :
 middleware/            www → apex 308, noindex on every non-canonical host
 src/routes/            index, try (and play, which sends on to it), health-check, robots.txt, sitemap.xml (and the 404 in __root)
 src/components/        Hero (owl, draggable graph), Language (tabs), Sections (the rest), Playground with PlayData and PlayLoad (/try)
+src/lib/lessons.ts      the "Learn a concept" lessons: prose, starter code, goals and solutions (/learn)
+src/lib/lessonEngine.ts an in-memory engine for lessons, so a lesson never touches /try's database
 src/lib/usePlay.ts     everything that moves after load; the page is complete without it
 src/lib/owl.ts         /try's side of the engine: sends OQL to the worker, gets rows and a description of the database back
 src/lib/playShop.ts    the shop /try starts with, and the tour's questions
@@ -50,6 +52,18 @@ npm run wasm        # needs a Rust toolchain with wasm32-unknown-unknown, and wa
 
 `public/owl/build.json` says which commit it was built from. The file is 6.7 MB and is served
 compressed at 1.2 MB; only `/try` loads it.
+
+## Lessons
+
+`/learn` has short lessons on one idea each. A lesson is data in `src/lib/lessons.ts`: a small database
+(`setup`), then steps with prose, starter code, a goal (the values the answer must give) and a solution.
+Each step starts from a fresh in-memory database in its own worker, `public/owl/lesson-worker.js`.
+
+```bash
+npm run lessons     # runs every starter and solution on the real engine and checks the goals
+```
+
+Run it after editing a lesson, and after rebuilding the engine: it fails if a lesson stops being true.
 
 ## pubp
 

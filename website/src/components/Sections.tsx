@@ -359,6 +359,7 @@ export function Footer({ home = "" }: { home?: string }) {
           </a>
         ))}
         <a href="/try">Try online</a>
+        <a href="/learn">Learn OQL</a>
         <a href="/matrix">Against SQL and MongoDB</a>
         <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
           GitHub

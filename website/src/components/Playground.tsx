@@ -43,7 +43,7 @@ function remembered(): Asked[] {
   }
 }
 
-function PlayHud() {
+export function PlayHud() {
   return (
     <header className="hud">
       <a className="key" href="/">
@@ -63,7 +63,7 @@ function PlayHud() {
 }
 
 /** What the engine gave back: rows, nothing, or what it refused. */
-function AnswerCard({ answer, run, alive }: { answer: Answer | null; run: number; alive: boolean }) {
+export function AnswerCard({ answer, run, alive }: { answer: Answer | null; run: number; alive: boolean }) {
   if (!answer) {
     return (
       <div className="verdict waiting play-verdict">

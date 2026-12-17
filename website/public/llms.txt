@@ -98,6 +98,7 @@ Owl is open source under the MIT license.
 ## Links
 
 - [Home](https://owldb.tech/)
+- [Learn OQL, one idea at a time: interactive lessons](https://owldb.tech/learn)
 - [Owl against SQL and MongoDB, feature by feature](https://owldb.tech/matrix)
 - [Source code](https://github.com/TimiBolu/owl)
 - [How to contribute](https://github.com/TimiBolu/owl#help-owl-grow)
