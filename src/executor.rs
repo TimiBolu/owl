@@ -12189,12 +12189,31 @@ impl<S: DocumentStore> QueryExecutor<S> {
         })
     }
 
+    /// `created_at` and `updated_at` are kept by Owl on every row, so a value written to them
+    /// would be read back as something else. Say so, and point at a field of the writer's own.
+    fn refuse_written_system_time(name: &str) -> OQLResult<()> {
+        let when = match name.split('.').next().unwrap_or(name) {
+            "created_at" => "when the row is inserted",
+            "updated_at" => "each time the row changes",
+            _ => return Ok(()),
+        };
+        Err(OQLError::SchemaValidation {
+            message: format!(
+                "'{}' is set by Owl {when} and cannot be written. Declare a field of your own, such as 'at', for a time of yours.",
+                name.split('.').next().unwrap_or(name)
+            ),
+        })
+    }
+
     /// Apply INSERT operation
     fn apply_insert_operation(
         &self,
         collection: &str,
         insert_block: &InsertBlock,
     ) -> OQLResult<Vec<Document>> {
+        for insert_field in &insert_block.fields {
+            Self::refuse_written_system_time(&insert_field.name)?;
+        }
         // Convert insert fields to document fields
         let mut fields = crate::document::Fields::default();
 
@@ -12697,6 +12716,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
             for field in row {
                 let (name, mut value) = field?;
+                Self::refuse_written_system_time(&name)?;
 
                 // Convert value to match schema type if needed
                 if let Some(ref schema) = schema {
@@ -12783,6 +12803,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let temp_doc = Document::new(collection.to_string(), crate::document::Fields::default());
         let mut values = HashMap::with_capacity(upsert.fields.len());
         for field in &upsert.fields {
+            Self::refuse_written_system_time(&field.name)?;
             let mut value = self.evaluate_expression(&temp_doc, &field.value)?;
             if let Some(field_type) = schema
                 .as_ref()
@@ -13037,6 +13058,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let schema = self.schema_of(&document.schema).ok().flatten();
 
         for update_field in &update_block.fields {
+            Self::refuse_written_system_time(&update_field.name)?;
             let path: Vec<&str> = update_field.name.split('.').collect();
             // `-email`: the field is taken off the row.
             if matches!(&update_field.value, Expression::Identifier(marker) if marker == crate::parser::REMOVED_FIELD)
@@ -17466,7 +17488,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 && !takes_value
                 && !document.fields.contains_key(SCALAR_ROW_FIELD)
             {
-                frame.rows.insert(parameter.name.clone(), document.clone());
+                frame.rows.insert(parameter.name.clone(), Self::row_for_function(document));
                 continue;
             }
             MANY_VALUED.with(|flag| flag.set(false));
@@ -17514,12 +17536,35 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(frame)
     }
 
+    /// The row a function is given for `.` or `*`. In a grouped select the current row is the
+    /// group, which is not a row of any collection, so a function could not follow a relation
+    /// from it. It is given the group's first row instead, with the group's own fields (its keys
+    /// and what was counted or summed) laid over that row's.
+    fn row_for_function(document: &Document) -> Document {
+        if document.schema != "group" {
+            return document.clone();
+        }
+        let Some(first) = Self::group_rows(document)
+            .ok()
+            .and_then(|rows| rows.first().cloned())
+        else {
+            return document.clone();
+        };
+        let mut row = first;
+        for (name, value) in document.fields.iter() {
+            if !matches!(name.as_str(), "group_count" | "_group_schema" | "_group_rows") {
+                row.fields.insert(name.clone(), value.clone());
+            }
+        }
+        row
+    }
+
     /// A whole-row argument: `*` for the current row, or the name of a row
     /// parameter being passed along to another function.
     fn row_argument(&self, document: &Document, arg: &Expression) -> Option<Document> {
         match arg {
             Expression::FieldAccess(FieldAccess { path }) if path.len() == 1 && path[0] == "*" => {
-                Some(document.clone())
+                Some(Self::row_for_function(document))
             }
             Expression::Identifier(name) => CallFrame::row(name),
             _ => None,

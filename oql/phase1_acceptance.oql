@@ -15,7 +15,7 @@ schema users {
   status: String,
   tags: List(String),
   nickname: Optional(String),
-  created_at: String
+  posted_at: String
 }
 
 fn is_active_user(u: users) -> Bool {
@@ -38,14 +38,14 @@ users.insert [
     status: "active",
     tags: ["beta", "staff"],
     nickname: "ace",
-    created_at: "2026-02-20T10:00:00Z"
+    posted_at: "2026-02-20T10:00:00Z"
   },
   {
     id: "u2",
     org: "org_1",
     status: "inactive",
     tags: ["staff"],
-    created_at: "2026-02-20T10:05:00Z"
+    posted_at: "2026-02-20T10:05:00Z"
   },
   {
     id: "u3",
@@ -53,7 +53,7 @@ users.insert [
     status: "active",
     tags: ["beta"],
     nickname: null,
-    created_at: "2026-02-20T10:10:00Z"
+    posted_at: "2026-02-20T10:10:00Z"
   }
 ]
 

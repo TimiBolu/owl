@@ -3159,14 +3159,23 @@ impl Parser {
             }
             Expression::CollectionExpression { source, operations } => {
                 let nested = Self::scoped_locals_when_nested(locals);
-                Expression::CollectionExpression {
-                    source: Box::new(Self::substitute_scoped_locals_expression(source, locals)),
-                    operations: operations
-                        .iter()
-                        .map(|operation| {
-                            Self::substitute_scoped_locals_operation(operation, nested.as_ref())
-                        })
-                        .collect(),
+                let source = Self::substitute_scoped_locals_expression(source, locals);
+                let operations = operations
+                    .iter()
+                    .map(|operation| {
+                        Self::substitute_scoped_locals_operation(operation, nested.as_ref())
+                    })
+                    .collect::<Vec<_>>();
+                match source {
+                    // A name bound to a query, with more done to it: the query written out.
+                    Expression::QueryExpression { mut query } => {
+                        query.operations.extend(operations);
+                        Expression::QueryExpression { query }
+                    }
+                    source => Expression::CollectionExpression {
+                        source: Box::new(source),
+                        operations,
+                    },
                 }
             }
             Expression::FunctionCall { name, args } => Expression::FunctionCall {
@@ -3274,6 +3283,31 @@ impl Parser {
                             _ => operations.push(Operation::Step(FieldAccess { path: vec![field.clone()] })),
                         }
                         Expression::CollectionExpression { source, operations }
+                    }
+                    // The same for a name bound to a query, `base.nicknames` where
+                    // `base = pets.where { ... }.first()`: it reads as the query written
+                    // out with a step on, which keeps the rows as rows of their collection.
+                    Expression::QueryExpression { mut query }
+                        if !matches!(
+                            query.operations.last(),
+                            None | Some(
+                                Operation::Count
+                                    | Operation::Exists
+                                    | Operation::Sum(_)
+                                    | Operation::Avg(_)
+                                    | Operation::Min(_)
+                                    | Operation::Max(_)
+                                    | Operation::AggregateExpr { .. }
+                                    | Operation::Select(_)
+                                    | Operation::GroupBy(_)
+                            )
+                        ) =>
+                    {
+                        match query.operations.last_mut() {
+                            Some(Operation::Step(path)) => path.path.push(field.clone()),
+                            _ => query.operations.push(Operation::Step(FieldAccess { path: vec![field.clone()] })),
+                        }
+                        Expression::QueryExpression { query }
                     }
                     base => Expression::ChainedAccess {
                         base: Box::new(base),
