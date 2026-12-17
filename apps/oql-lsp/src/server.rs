@@ -102,6 +102,7 @@ impl Server {
             "textDocument/completion" => out.push(response(&id.unwrap_or(Value::Null), self.completion(params))),
             "textDocument/documentSymbol" => out.push(response(&id.unwrap_or(Value::Null), self.symbols(params))),
             "textDocument/semanticTokens/full" => out.push(response(&id.unwrap_or(Value::Null), self.tokens(params))),
+            "textDocument/formatting" => out.push(response(&id.unwrap_or(Value::Null), self.formatting(params))),
             "textDocument/inlayHint" => out.push(response(&id.unwrap_or(Value::Null), self.hints(params))),
             _ => {
                 if let Some(id) = id {
@@ -121,6 +122,7 @@ impl Server {
                 "completionProvider": { "triggerCharacters": ["."] },
                 "documentSymbolProvider": true,
                 "inlayHintProvider": true,
+                "documentFormattingProvider": true,
                 "semanticTokensProvider": {
                     "legend": { "tokenTypes": lex::LEGEND, "tokenModifiers": [] },
                     "full": true
@@ -406,6 +408,19 @@ impl Server {
         json!(symbols)
     }
 
+    /// One edit that replaces the whole file, or none if it is already formatted.
+    fn formatting(&self, params: &Value) -> Value {
+        let Some(text) = params["textDocument"]["uri"].as_str().and_then(|uri| self.documents.get(uri)) else {
+            return Value::Null;
+        };
+        let formatted = crate::format::format_file(text);
+        if &formatted == text {
+            return json!([]);
+        }
+        let lines = Lines::new(text);
+        json!([{ "range": range(&lines, 0, text.len()), "newText": formatted }])
+    }
+
     fn tokens(&self, params: &Value) -> Value {
         let Some((text, scratch)) = self.view(params) else { return json!({ "data": [] }) };
         let lines = Lines::new(text);
@@ -620,6 +635,22 @@ mod tests {
         assert_eq!(&data[5..10], &[0, 7, 6, 10, 0]);
         let tail = &data[data.len() - 10..];
         assert_eq!(tail, &[1, 0, 4, 0, 0, 1, 0, 4, 0, 0]);
+    }
+
+    #[test]
+    fn formatting_replaces_the_file_once_and_then_has_nothing_to_say() {
+        let mut server = Server::default();
+        let uri = "file:///nowhere/f.oql";
+        open(&mut server, uri, "orders.where{.total>5}.count()\n");
+        let ask = |server: &mut Server| {
+            server.handle(&json!({ "jsonrpc": "2.0", "id": 5, "method": "textDocument/formatting",
+                "params": { "textDocument": { "uri": uri }, "options": { "tabSize": 2, "insertSpaces": true } } })).0
+        };
+        let out = ask(&mut server);
+        assert_eq!(out[0]["result"][0]["newText"], "orders.where { .total > 5 }.count()\n");
+        server.handle(&json!({ "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": uri }, "contentChanges": [{ "text": "orders.where { .total > 5 }.count()\n" }] } }));
+        assert_eq!(ask(&mut server)[0]["result"], json!([]));
     }
 
     #[test]

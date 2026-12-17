@@ -41,3 +41,23 @@ each query's rows, for `.oql` files.
   `.buyer.` offers the fields of `people`.
 - **Outline** lists schemas, functions, bindings and queries (a
   `-- name: x` comment names one).
+
+## Formatting
+
+`editor: format` (or format on save) lays the file out: what fits in 100
+columns stays on one line, the rest is broken at its brackets, at `&&` and
+`||`, at `->`, and between the stages of a chain. Comments stay where they
+were. A statement is only rewritten if the engine reads the new text as
+exactly the same statement; one that does not parse is left alone.
+
+```json
+{ "languages": { "OQL": { "format_on_save": "on" } } }
+```
+
+The same formatter runs outside the editor:
+
+```bash
+oql-lsp format file.oql        # rewrite in place
+oql-lsp format --check *.oql   # list files that would change, exit 1 if any
+oql-lsp format -               # standard input to standard output
+```

@@ -67,9 +67,6 @@ pub fn keywords() -> &'static [&'static str] {
     &KEYWORDS
 }
 
-pub fn types() -> &'static [&'static str] {
-    &TYPES
-}
 
 /// Cut `text` into coloured spans. `collections` are the names the
 /// database knows, which are coloured as classes where they stand.
