@@ -83,6 +83,113 @@ orders.insert [
 ]
 `;
 
+const AUDITS = `
+schema audits {
+  id: String,
+  vendor: String,
+  final: {
+    decision: String,
+    controls: List({ id: String, title: String, status: String, weight: Integer? })
+  }?
+}
+
+audits.insert [
+  {
+    id: "a1",
+    vendor: "Acme",
+    final: {
+      decision: "approved",
+      controls: [
+        { id: "c1", title: "Encryption at rest", status: "pass", weight: 5 },
+        { id: "c2", title: "Access reviews", status: "fail", weight: 3 },
+        { id: "c3", title: "Backups", status: "fail" }
+      ]
+    }
+  },
+  {
+    id: "a2",
+    vendor: "Bolt",
+    final: {
+      decision: "rejected",
+      controls: [{ id: "c4", title: "Encryption at rest", status: "fail", weight: 5 }]
+    }
+  },
+  { id: "a3", vendor: "Cobalt" }
+]
+`;
+
+const POSTS = `
+schema people {
+  id: String,
+  name: String,
+  city: String
+}
+schema posts {
+  id: String,
+  title: String,
+  tags: List(String) = [],
+  likes: List({ who: Ref(people), at: DateTime }) = []
+}
+
+people.insert [
+  { id: "p1", name: "Ada", city: "Lagos" },
+  { id: "p2", name: "Ben", city: "Accra" },
+  { id: "p3", name: "Chi", city: "Lagos" }
+]
+
+posts.insert [
+  {
+    id: "s1",
+    title: "Hello",
+    tags: ["intro", "news"],
+    likes: [
+      { who: "p1", at: "2026-01-01T00:00:00Z" },
+      { who: "p2", at: "2026-01-02T00:00:00Z" }
+    ]
+  },
+  {
+    id: "s2",
+    title: "Rust tips",
+    tags: ["rust"],
+    likes: [{ who: "p3", at: "2026-01-03T00:00:00Z" }]
+  },
+  { id: "s3", title: "Quiet one" }
+]
+`;
+
+const SHOPS = `
+schema shops {
+  id: String,
+  name: String
+}
+schema stalls {
+  id: String,
+  shop: Ref(shops) as stalls,
+  name: String
+}
+schema items {
+  id: String,
+  label: String,
+  shop: Ref(shops)? as items,
+  stall: Ref(stalls)? as items
+}
+
+shops.insert [{ id: "h1", name: "Market" }, { id: "h2", name: "Corner" }]
+
+stalls.insert [
+  { id: "t1", shop: "h1", name: "Fruit" },
+  { id: "t2", shop: "h1", name: "Fish" }
+]
+
+items.insert [
+  { id: "i1", label: "Scale", shop: "h1" },
+  { id: "i2", label: "Apples", stall: "t1" },
+  { id: "i3", label: "Mango", stall: "t1" },
+  { id: "i4", label: "Tilapia", stall: "t2" },
+  { id: "i5", label: "Till", shop: "h2" }
+]
+`;
+
 export const LESSONS: Lesson[] = [
   {
     slug: "follow-a-link-both-ways",
@@ -459,6 +566,290 @@ Here it is two small words you already know. Sort a person's orders newest first
 FROM people p
 LEFT JOIN orders o ON o.buyer = p.id
 ORDER BY p.id, o.placed DESC;`,
+    },
+    next: "keep-a-snapshot-in-the-row",
+  },
+
+  {
+    slug: "keep-a-snapshot-in-the-row",
+    title: "Keep a snapshot inside the row",
+    blurb: "Store a whole record as a typed object inside a row, then read it with a dot or turn its list into rows.",
+    idea: "A nested object is not a blob. Its fields are typed, and `c in .list` turns a list into rows.",
+    minutes: 8,
+    setup: "",
+    steps: [
+      {
+        title: "A field that holds an object",
+        say: `Some data is a record that is finished once and never changes: the result of an audit, an invoice as sent, a form as submitted. You could spread it over several collections, or keep it **inside the row** as an object.
+
+\`final: { ... }?\` declares an object with typed fields, and the \`?\` means a row may not have one yet. \`controls\` inside it is a list of small typed objects.
+
+This is not a JSON blob you decode on every read. Every field has a type, and queries can reach into it.`,
+        task: "Add a third audit, Cobalt, that has no `final` yet, then run it.",
+        code: `schema audits {
+  id: String,
+  vendor: String,
+  final: {
+    decision: String,
+    controls: List({ id: String, title: String, status: String, weight: Integer? })
+  }?
+}
+
+audits.insert [
+  {
+    id: "a1",
+    vendor: "Acme",
+    final: {
+      decision: "approved",
+      controls: [{ id: "c1", title: "Backups", status: "pass", weight: 5 }]
+    }
+  },
+  {
+    id: "a2",
+    vendor: "Bolt",
+    final: { decision: "rejected", controls: [] }
+  }
+]
+
+audits.select { vendor, decision: .final.decision }`,
+        goal: { cells: [["Acme", "approved"], ["Bolt", "rejected"], ["Cobalt", null]] },
+        hint: 'A row without the optional field: `{ id: "a3", vendor: "Cobalt" }`. Its decision reads as `null`.',
+        solution: `schema audits {
+  id: String,
+  vendor: String,
+  final: {
+    decision: String,
+    controls: List({ id: String, title: String, status: String, weight: Integer? })
+  }?
+}
+
+audits.insert [
+  {
+    id: "a1",
+    vendor: "Acme",
+    final: {
+      decision: "approved",
+      controls: [{ id: "c1", title: "Backups", status: "pass", weight: 5 }]
+    }
+  },
+  {
+    id: "a2",
+    vendor: "Bolt",
+    final: { decision: "rejected", controls: [] }
+  },
+  { id: "a3", vendor: "Cobalt" }
+]
+
+audits.select { vendor, decision: .final.decision }`,
+      },
+      {
+        title: "Is there one yet, and what is in it",
+        say: `A dot reaches into the object: \`.final.decision\`. A row with no snapshot gives \`null\` instead of failing, and \`.final != null\` asks whether it has one.
+
+A list inside the object is a collection like any other, so \`.final.controls.count()\` counts it.`,
+        task: "For audits that have a `final`, show the vendor and how many controls it holds.",
+        setup: AUDITS,
+        code: `audits.select { vendor }`,
+        goal: { cells: [["Acme", 3], ["Bolt", 1]] },
+        hint: "Filter with `where { .final != null }`, then `.final.controls.count()`.",
+        solution: `audits.where { .final != null }.select { vendor, controls: .final.controls.count() }`,
+      },
+      {
+        title: "Turn the list into rows",
+        say: `Sometimes you want one row per control, not one row per audit. In block form, \`c in .final.controls\` does that: for each audit, \`c\` takes each control in turn, and the lines after it run once per control.
+
+The audit's own fields (\`vendor\`) and the control's fields (\`c.title\`) are both there, in the same line.`,
+        task: "Show only the failing controls: the vendor and the control's title.",
+        setup: AUDITS,
+        code: `audits {
+  where { .final != null }
+  c in .final.controls
+  select { vendor, title: c.title, status: c.status }
+}`,
+        goal: {
+          cells: [["Acme", "Access reviews"], ["Acme", "Backups"], ["Bolt", "Encryption at rest"]],
+        },
+        hint: 'Add `where { c.status == "fail" }` after the `c in` line, and select `vendor, title: c.title`.',
+        solution: `audits {
+  where { .final != null }
+  c in .final.controls
+  where { c.status == "fail" }
+  select { vendor, title: c.title }
+}`,
+      },
+      {
+        title: "Count without unnesting",
+        say: `You do not always need rows. To count failing controls for each audit, filter the list in place, the way you filtered \`.orders\` earlier.
+
+Use unnesting when you want a row per control, and a filtered list when you want one answer per audit.`,
+        task: "Show each finished audit's vendor and how many of its controls failed.",
+        setup: AUDITS,
+        code: `audits.where { .final != null }.select { vendor }`,
+        goal: { cells: [["Acme", 2], ["Bolt", 1]] },
+        hint: '`.final.controls.where { .status == "fail" }.count()`',
+        solution: `audits.where { .final != null }.select { vendor, failing: .final.controls.where { .status == "fail" }.count() }`,
+      },
+    ],
+    sql: {
+      says: "In SQL the same snapshot is usually jsonb, decoded on every read:",
+      code: `SELECT a.vendor, c->>'title' AS title
+FROM audits a,
+     jsonb_array_elements(a.final->'controls') AS c
+WHERE c->>'status' = 'fail';`,
+    },
+    next: "lists-not-join-tables",
+  },
+
+  {
+    slug: "lists-not-join-tables",
+    title: "Lists instead of join tables",
+    blurb: "Tags, likes, and other many-to-many facts live on the row as lists, with no join table to maintain.",
+    idea: "A list on the row replaces a join table, and a list of small objects replaces one with columns.",
+    minutes: 8,
+    setup: "",
+    steps: [
+      {
+        title: "A list of values",
+        say: `A post has tags. In SQL that is a \`tags\` table and a join table, or an array column you cannot join on. In OQL it is a field: \`tags: List(String)\`.
+
+\`= []\` gives it a default, so a post can be inserted without tags. A list field with no default must be given in every insert.`,
+        task: 'Give "Rust tips" the tags "rust" and "tips", then run it.',
+        code: `schema posts {
+  id: String,
+  title: String,
+  tags: List(String) = []
+}
+
+posts.insert [
+  { id: "s1", title: "Hello", tags: ["intro", "news"] },
+  { id: "s2", title: "Rust tips", tags: ["rust"] }
+]
+
+posts.select { title, n: .tags.count() }`,
+        goal: { cells: [["Hello", 2], ["Rust tips", 2]] },
+        hint: 'Put two strings in the list: `tags: ["rust", "tips"]`.',
+        solution: `schema posts {
+  id: String,
+  title: String,
+  tags: List(String) = []
+}
+
+posts.insert [
+  { id: "s1", title: "Hello", tags: ["intro", "news"] },
+  { id: "s2", title: "Rust tips", tags: ["rust", "tips"] }
+]
+
+posts.select { title, n: .tags.count() }`,
+      },
+      {
+        title: "Ask a list a question",
+        say: `A list answers the questions a collection does. \`.tags.contains("rust")\` is true when the list holds that value, so it works in \`where\`.`,
+        task: 'List the titles of posts tagged "rust".',
+        setup: POSTS,
+        code: `posts.select { title }`,
+        goal: { cells: [["Rust tips"]] },
+        hint: 'Use `where { .tags.contains("rust") }` before the `select`.',
+        solution: `posts.where { .tags.contains("rust") }.select { title }`,
+      },
+      {
+        title: "A list of objects, with references",
+        say: `A join table often has columns of its own: who liked the post, and when. Here that is a list of small objects, \`likes: List({ who: Ref(people), at: DateTime })\`.
+
+A reference inside the list is still a reference, so a dot follows it. \`.likes.who.name\` is the names of everyone who liked the post.`,
+        task: "Show each post's title and the names of the people who liked it.",
+        setup: POSTS,
+        code: `posts.select { title, likes: .likes.count() }`,
+        goal: { cells: [["Hello", ["Ada", "Ben"]], ["Rust tips", ["Chi"]], ["Quiet one", []]] },
+        hint: "Follow the reference: `.likes.who.name`.",
+        solution: `posts.select { title, fans: .likes.who.name }`,
+      },
+      {
+        title: "Filter inside the list",
+        say: `Because the list holds rows with references, you can ask about the people they point at. \`.likes.where { .who.city == "Lagos" }\` keeps the likes from Lagos, and \`.exists()\` asks whether there is one.`,
+        task: "List the titles of posts liked by anyone in Lagos.",
+        setup: POSTS,
+        code: `posts.select { title }`,
+        goal: { cells: [["Hello"], ["Rust tips"]] },
+        hint: 'In `where`, `.likes.where { .who.city == "Lagos" }.exists()`.',
+        solution: `posts.where { .likes.where { .who.city == "Lagos" }.exists() }.select { title }`,
+      },
+      {
+        title: "The latest like",
+        say: `The columns on a join table are fields of the list's objects, so the latest-of-each idea from the other lesson applies here too: sort the list newest first and take the first.`,
+        task: "Show each post's title and the name of the person who liked it most recently. A post nobody liked shows `null`.",
+        setup: POSTS,
+        code: `posts.select { title }`,
+        goal: { cells: [["Hello", "Ben"], ["Rust tips", "Chi"], ["Quiet one", null]] },
+        hint: "`.likes.sort { .at.desc }.first().who.name`",
+        solution: `posts.select { title, latest: .likes.sort { .at.desc }.first().who.name }`,
+      },
+    ],
+    sql: {
+      says: "In SQL each of these is its own table and a join:",
+      code: `CREATE TABLE post_likes (
+  post_id text REFERENCES posts(id),
+  person_id text REFERENCES people(id),
+  at timestamptz
+);
+SELECT p.title, array_agg(pe.name)
+FROM posts p
+LEFT JOIN post_likes l ON l.post_id = p.id
+LEFT JOIN people pe ON pe.id = l.person_id
+GROUP BY p.id, p.title;`,
+    },
+    next: "add-collections-with-plus",
+  },
+
+  {
+    slug: "add-collections-with-plus",
+    title: "Add collections together",
+    blurb: "Put two collections of the same kind end to end with +, where SQL would use a UNION ALL view.",
+    idea: "`a + b` is every row of both. Name it once and use it as one collection.",
+    minutes: 5,
+    setup: SHOPS,
+    steps: [
+      {
+        title: "The same rows, two routes",
+        say: `Look at the schemas above. An item can belong to a shop directly, or to one of the shop's stalls. Both routes lead to the same kind of row, an \`items\` row, but a shop reaches them by two different paths: \`.items\` and \`.stalls.items\`.`,
+        task: "Show each shop's name, the items directly on it (`direct`), and the items on its stalls (`via_stalls`).",
+        code: `shops.select { name }`,
+        goal: { cells: [["Market", 1, 3], ["Corner", 1, 0]] },
+        hint: "Count both: `.items.count()` and `.stalls.items.count()`.",
+        solution: `shops.select { name, direct: .items.count(), via_stalls: .stalls.items.count() }`,
+      },
+      {
+        title: "Add them",
+        say: `\`+\` puts two collections end to end: \`.items + .stalls.items\` is every item a shop has, by either route. Put it in brackets to go on and count it, sort it or read a field from it.
+
+Most queries need that whole set, so \`+\` replaces a view that was a \`UNION ALL\` of the two.`,
+        task: "Show each shop's name and the total number of items it has by either route.",
+        code: `shops.select { name, direct: .items.count() }`,
+        goal: { cells: [["Market", 4], ["Corner", 1]] },
+        hint: "`(.items + .stalls.items).count()`",
+        solution: `shops.select { name, total: (.items + .stalls.items).count() }`,
+      },
+      {
+        title: "Name it once",
+        say: `When the combined set is needed in several places, name it in a block and use the name, as you did with other pieces before. The name is a collection you can filter, count and read from.`,
+        task: "Show shops that have more than one item in total: the name and the count.",
+        code: `shops {
+  all = .items + .stalls.items
+  select { name, n: all.count() }
+}`,
+        goal: { cells: [["Market", 4]] },
+        hint: "Add `where { all.count() > 1 }` before the `select`.",
+        solution: `shops {
+  all = .items + .stalls.items
+  where { all.count() > 1 }
+  select { name, n: all.count() }
+}`,
+      },
+    ],
+    sql: {
+      says: "In SQL the combined set is a UNION ALL, usually hidden in a view:",
+      code: `SELECT s.id AS shop_id, i.id FROM shops s JOIN items i ON i.shop = s.id
+UNION ALL
+SELECT st.shop, i.id FROM stalls st JOIN items i ON i.stall = st.id;`,
     },
   },
 ];

@@ -75,6 +75,10 @@ export function LearnIndex() {
   );
 }
 
+/** A value in a table of rows: a nested object or a list is shown as it is written. */
+const show = (value: unknown) =>
+  value === null || value === undefined ? "null" : typeof value === "object" ? JSON.stringify(value) : String(value);
+
 const fetched = ({ got, of }: Loading) =>
   of > got ? `${(got / 1048576).toFixed(1)} of ${(of / 1048576).toFixed(1)} MB` : `${(got / 1048576).toFixed(1)} MB`;
 
@@ -239,7 +243,7 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
                               {got.rows.map((row, i) => (
                                 <tr key={i}>
                                   {columns.map((c) => (
-                                    <td key={c}>{row[c] === null || row[c] === undefined ? "null" : String(row[c])}</td>
+                                    <td key={c}>{show(row[c])}</td>
                                   ))}
                                 </tr>
                               ))}
