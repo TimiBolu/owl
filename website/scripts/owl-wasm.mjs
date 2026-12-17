@@ -17,8 +17,9 @@ const served = join(site, "public", "owl");
 execFileSync("wasm-pack", ["build", crate, "--target", "web", "--profile", "browser", "--out-dir", built], { stdio: "inherit" });
 
 // Only what the page loads: the module, the engine, and the few lines of
-// JavaScript the engine calls for the browser's files.
-for (const name of readdirSync(served)) if (name !== "worker.js") rmSync(join(served, name), { recursive: true });
+// JavaScript the engine calls for the browser's files. The two workers are ours, not built.
+const ours = ["worker.js", "lesson-worker.js"];
+for (const name of readdirSync(served)) if (!ours.includes(name)) rmSync(join(served, name), { recursive: true });
 mkdirSync(served, { recursive: true });
 cpSync(join(built, "owl_wasm.js"), join(served, "owl_wasm.js"));
 cpSync(join(built, "owl_wasm_bg.wasm"), join(served, "owl_wasm_bg.wasm"));
