@@ -32,6 +32,9 @@ export function Hud() {
         <a className="key" href="/try">
           <kbd>T</kbd> try online
         </a>
+        <a className="key" href="/learn">
+          <kbd>E</kbd> learn
+        </a>
       </span>
       <a className="brand" href="#top" aria-label="Owl, back to top">
         <span className="o-eye look" data-reach="4">

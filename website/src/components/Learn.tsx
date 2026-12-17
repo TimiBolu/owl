@@ -258,6 +258,10 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
                         <i style={{ width: `${loading.of ? Math.min(100, (loading.got / loading.of) * 100) : 0}%` }} />
                       </div>
                     </div>
+                  ) : awake && !answer ? (
+                    <div className="verdict waiting play-verdict" role="status">
+                      <p>The engine is ready. Press Run to see what this gives.</p>
+                    </div>
                   ) : (
                     <AnswerCard answer={answer} run={run} alive={alive} />
                   )}

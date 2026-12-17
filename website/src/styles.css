@@ -1213,3 +1213,5 @@ h3 { margin: 0 0 10px; font: 800 21px/1.2 var(--body); }
 .learn-sql summary { cursor: pointer; font: 600 13px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 .learn-sql pre { padding: 14px 16px; overflow-x: auto; font-size: 14px; }
 #lesson-top { scroll-margin-top: 84px; }
+.learn-nudge { margin: 38px 0 0; font-size: 19px; }
+.learn-nudge a { font-weight: 600; text-decoration-thickness: 2px; text-underline-offset: 4px; }

@@ -118,6 +118,7 @@ export function usePlay() {
       if (k === "l") document.getElementById("language")?.scrollIntoView();
       if (k === "g") window.open(GITHUB_URL, "_blank", "noopener,noreferrer");
       if (k === "t") location.assign("/try");
+      if (k === "e") location.assign("/learn");
       if (k === "h") {
         scrollTo({ top: 0 });
         hoot();

@@ -15,6 +15,9 @@ export function Language() {
           same six orders, and every answer shown came from a real Owl server.
         </p>
         <Tour />
+        <p className="learn-nudge">
+          Rather go one idea at a time, and change the code as you read? <a href="/learn">Try the interactive lessons.</a>
+        </p>
       </div>
     </section>
   );
