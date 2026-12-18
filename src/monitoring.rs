@@ -775,7 +775,7 @@ mod tests {
                     operator: ComparisonOperator::Equal,
                     right: Expression::Literal(Literal::String("Alice".to_string())),
                 },
-            })],
+            })], ..Default::default()
         }
     }
 

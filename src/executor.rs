@@ -333,7 +333,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let described = match query.operations.split_last() {
             Some((Operation::Explain, described)) => Some(OQLQuery {
                 collection: query.collection.clone(),
-                operations: described.to_vec(),
+                operations: described.to_vec(), ..Default::default()
             }),
             _ => None,
         };
@@ -476,6 +476,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// Execute an OQL query and return matching documents
     pub fn execute_query(&self, query: &OQLQuery) -> OQLResult<Vec<Document>> {
         let outermost = !StatementGuard::active();
+        let _parameters = (!query.parameters.is_empty())
+            .then(|| QueryParametersGuard::enter(query.parameters.clone()));
         let mut rows = self.atomically(query, || self.execute_statement(query))?;
         if outermost {
             Self::name_plain_values(query, &mut rows);
@@ -725,7 +727,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if let Some((Operation::Explain, described)) = query.operations.split_last() {
             return self.explain_query(&OQLQuery {
                 collection: query.collection.clone(),
-                operations: described.to_vec(),
+                operations: described.to_vec(), ..Default::default()
             });
         }
         self.validate_declared_paths(query)?;
@@ -828,7 +830,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 (None, None) => {
                     let mut rows = self.execute_general_query(&OQLQuery {
                         collection: query.collection.clone(),
-                        operations: before.clone(),
+                        operations: before.clone(), ..Default::default()
                     })?;
                     if Self::starts_in_scan_order(written, query) {
                         rows.sort_by(|left, right| left.id.cmp(&right.id));
@@ -1260,7 +1262,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         operations.push(Operation::Count);
         Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -1335,7 +1337,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         operations.extend(rest.iter().cloned());
         Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -1423,7 +1425,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         operations.extend(named);
         Ok(Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         }))
     }
 
@@ -2746,7 +2748,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
         // How the first rows were read: as the query's own leading
         // operations say, or from a capture's collection and back.
-        let start = OQLQuery { collection: query.collection.clone(), operations: recorded.before.clone() };
+        let start = OQLQuery { collection: query.collection.clone(), operations: recorded.before.clone(), ..Default::default() };
         let mut fields = self.explain_query(&start)?.pop().map(|row| row.fields).unwrap_or_default();
         if let Some((name, reads)) = &recorded.reached_back {
             let read = self.explain_query(reads)?.pop().map(|row| row.fields).unwrap_or_default();
@@ -4443,7 +4445,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                                 collection: collection.to_string(),
                                 operations: vec![Operation::Where(WhereBlock {
                                     condition: part.clone(),
-                                })],
+                                })], ..Default::default()
                             },
                             schema,
                         )
@@ -4968,7 +4970,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         }),
                     }],
                 }),
-            ],
+            ], ..Default::default()
         })?;
         // Following the relationship costs more per row than scanning, so it
         // pays only when the test keeps a minority of the documents.
@@ -4977,7 +4979,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             None => {
                 let total = self.execute_query(&OQLQuery {
                     collection: target.clone(),
-                    operations: vec![Operation::Count],
+                    operations: vec![Operation::Count], ..Default::default()
                 })?;
                 match total.first().and_then(|row| row.get_field("count")) {
                     Some(Value::Integer(count)) => *count as usize,
@@ -5164,7 +5166,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         operations[0] = Operation::Where(WhereBlock { condition });
         Ok(Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         }))
     }
 
@@ -5302,7 +5304,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
         moved.then(|| OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -5346,7 +5348,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         operations.extend(query.operations[1..].iter().cloned());
         Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -5461,7 +5463,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
         let prefix = OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         };
         // Every row that passes is fetched here; nothing bounds the read.
         // The planner has no statistics, so judge selectivity by shape: a
@@ -5633,7 +5635,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some((plan, sorts_itself)) = self.plan_for_index_order(
             &OQLQuery {
                 collection: query.collection.clone(),
-                operations: first_rows,
+                operations: first_rows, ..Default::default()
             },
             &schema,
         )?
@@ -5683,7 +5685,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }));
             let tied = self.execute_query(&OQLQuery {
                 collection: query.collection.clone(),
-                operations: tied,
+                operations: tied, ..Default::default()
             })?;
             let mut settled = Vec::with_capacity(candidates.len() + tied.len());
             for row in candidates {
@@ -5718,7 +5720,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let compute = || {
             self.fields_read_by(&OQLQuery {
                 collection: collection.to_string(),
-                operations: operations.to_vec(),
+                operations: operations.to_vec(), ..Default::default()
             })
         };
         if !StatementGuard::active() {
@@ -6197,7 +6199,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
         Some(OQLQuery {
             collection: query.collection.clone(),
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -6826,7 +6828,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             k_expression: None,
             within: None,
         }));
-        let searched = OQLQuery { collection: query.collection.clone(), operations };
+        let searched = OQLQuery { collection: query.collection.clone(), operations, ..Default::default() };
         let Some((mut rows, _)) = self.nearest_from_column(&searched)? else {
             return Ok(None);
         };
@@ -7789,7 +7791,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             {
                 self.execute_query(&OQLQuery {
                     collection: name.clone(),
-                    operations: Vec::new(),
+                    operations: Vec::new(), ..Default::default()
                 })
             }
             other => {
@@ -7952,6 +7954,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     return Ok(Value::List(rows.iter().map(Self::row_as_value).collect()));
                 }
                 if name.starts_with('$') {
+                    if let Some(value) = QueryParametersGuard::expression(name) {
+                        return self.evaluate_expression(document, &value);
+                    }
                     return Err(OQLError::Generic {
                         message: format!(
                             "query parameter {name} has no value; bind it before executing"
@@ -8132,7 +8137,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 if self.schema_of(name)?.is_some() {
                     let rows = self.execute_general_query(&OQLQuery {
                         collection: name.to_string(),
-                        operations: vec![Operation::Step(FieldAccess { path })],
+                        operations: vec![Operation::Step(FieldAccess { path })], ..Default::default()
                     })?;
                     MANY_VALUED.with(|flag| flag.set(true));
                     return Ok(Value::List(
@@ -9942,7 +9947,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         NAME_TAKEN_NEARER.with(|taken| taken.set(outer));
         Ok(crate::parser::OQLQuery {
             collection: query.collection.clone(),
-            operations: operations?,
+            operations: operations?, ..Default::default()
         })
     }
 
@@ -14771,7 +14776,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Expression::Identifier(name) if CallFrame::value(name).is_none() => {
                 self.execute_query(&OQLQuery {
                     collection: name.clone(),
-                    operations: Vec::new(),
+                    operations: Vec::new(), ..Default::default()
                 })?
             }
             other => {
@@ -15267,7 +15272,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     name,
                     source: match from {
                         Some(path) => Expression::CollectionExpression { source: Box::new(path), operations: filters },
-                        None => Expression::QueryExpression { query: OQLQuery { collection, operations: filters } },
+                        None => Expression::QueryExpression { query: OQLQuery { collection, operations: filters, ..Default::default() } },
                     },
                     optional: false,
                 };
@@ -15281,7 +15286,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         planned.extend_from_slice(&operations[end..]);
         Ok((planned != *operations).then(|| OQLQuery {
             collection: query.collection.clone(),
-            operations: planned,
+            operations: planned, ..Default::default()
         }))
     }
 
@@ -15747,7 +15752,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             let way: Vec<BackStep> = chain.iter().rev().flat_map(|link| link.way.iter().cloned()).collect();
 
-            let reads = OQLQuery { collection: members, operations: alone };
+            let reads = OQLQuery { collection: members, operations: alone, ..Default::default() };
             let mut few = reads.clone();
             few.operations.push(Operation::Limit(FEW as u64 + 1));
             let rows = self.execute_query(&few)?;
@@ -15937,7 +15942,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     && self.schema_of(name)?.is_some() =>
             {
                 Ok((
-                    self.execute_query(&OQLQuery { collection: name.clone(), operations: Vec::new() })?,
+                    self.execute_query(&OQLQuery { collection: name.clone(), operations: Vec::new(), ..Default::default() })?,
                     true,
                 ))
             }
@@ -17388,7 +17393,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             None => self
                 .execute_general_query(&OQLQuery {
                     collection: query.collection.clone(),
-                    operations: Vec::new(),
+                    operations: Vec::new(), ..Default::default()
                 })?
                 .into_iter()
                 .map(Arc::new)
@@ -17642,7 +17647,7 @@ impl NamedRows {
         });
         OQLQuery {
             collection: self.collection,
-            operations,
+            operations, ..Default::default()
         }
     }
 }
@@ -19037,6 +19042,42 @@ impl Drop for CallFrameGuard {
     }
 }
 
+thread_local! {
+    /// The `$name` values of the queries being run on this thread, innermost last. A function's
+    /// body is not part of the query that calls it, so it reads its parameters from here.
+    static QUERY_PARAMETERS: std::cell::RefCell<Vec<Vec<(String, Expression)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct QueryParametersGuard;
+
+impl QueryParametersGuard {
+    fn enter(parameters: Vec<(String, Expression)>) -> Self {
+        QUERY_PARAMETERS.with(|stack| stack.borrow_mut().push(parameters));
+        Self
+    }
+
+    /// The value given to `$name` (written with its `$`) by the query being run.
+    fn expression(name: &str) -> Option<Expression> {
+        QUERY_PARAMETERS.with(|stack| {
+            stack.borrow().last().and_then(|parameters| {
+                parameters
+                    .iter()
+                    .find(|(given, _)| given == name)
+                    .map(|(_, value)| value.clone())
+            })
+        })
+    }
+}
+
+impl Drop for QueryParametersGuard {
+    fn drop(&mut self) {
+        QUERY_PARAMETERS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19105,7 +19146,7 @@ mod tests {
             |_, _, c| Expression::QueryExpression {
                 query: OQLQuery {
                     collection: "other".into(),
-                    operations: vec![Operation::Where(crate::parser::WhereBlock { condition: *c })],
+                    operations: vec![Operation::Where(crate::parser::WhereBlock { condition: *c })], ..Default::default()
                 },
             },
         ];

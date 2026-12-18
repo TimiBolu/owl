@@ -41,7 +41,7 @@ fn test_simple_scan_plan() {
     
     let query = OQLQuery {
         collection: "users".to_string(),
-        operations: vec![],
+        operations: vec![], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -67,7 +67,7 @@ fn test_where_filter_plan() {
                     right: Expression::Literal(Literal::Integer(18)),
                 },
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -102,7 +102,7 @@ fn test_select_projection_plan() {
                     },
                 ],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -131,7 +131,7 @@ fn test_sort_plan() {
                     },
                 ],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -149,7 +149,7 @@ fn test_limit_plan() {
         collection: "users".to_string(),
         operations: vec![
             Operation::Limit(10),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -174,7 +174,7 @@ fn test_group_by_plan() {
                 ],
             computed: Vec::new(),
         }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -191,7 +191,7 @@ fn test_aggregate_count_plan() {
         collection: "users".to_string(),
         operations: vec![
             Operation::Count,
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -212,7 +212,7 @@ fn test_aggregate_sum_plan() {
             Operation::Sum(FieldAccess {
                 path: vec!["amount".to_string()],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -242,7 +242,7 @@ fn test_insert_plan() {
                     },
                 ],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -278,7 +278,7 @@ fn test_update_plan() {
                     },
                 ],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -306,7 +306,7 @@ fn test_delete_plan() {
                 },
             }),
             Operation::Delete,
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -354,7 +354,7 @@ fn test_complex_query_plan() {
                 ],
             }),
             Operation::Limit(10),
-        ],
+        ], ..Default::default()
     };
     
     let plan = planner.plan(&query).unwrap();
@@ -385,7 +385,7 @@ fn test_type_checking_invalid_comparison() {
                     right: Expression::Literal(Literal::String("test".to_string())),
                 },
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);
@@ -410,7 +410,7 @@ fn test_type_checking_incompatible_types() {
                     right: Expression::Literal(Literal::String("not a number".to_string())),
                 },
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);
@@ -435,7 +435,7 @@ fn test_schema_validation_missing_field() {
                     right: Expression::Literal(Literal::String("value".to_string())),
                 },
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);
@@ -460,7 +460,7 @@ fn test_reference_navigation_type_inference() {
                     right: Expression::Literal(Literal::String("Alice".to_string())),
                 },
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);
@@ -479,7 +479,7 @@ fn test_aggregate_on_non_numeric_field() {
             Operation::Sum(FieldAccess {
                 path: vec!["name".to_string()],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);
@@ -505,7 +505,7 @@ fn test_sort_on_unsortable_type() {
                     },
                 ],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let result = planner.plan(&query);

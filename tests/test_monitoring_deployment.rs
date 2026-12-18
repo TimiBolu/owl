@@ -41,7 +41,7 @@ fn create_test_query() -> OQLQuery {
                     right: Expression::Literal(Literal::String("shipped".to_string())),
                 },
             }),
-        ],
+        ], ..Default::default()
     }
 }
 

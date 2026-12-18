@@ -611,7 +611,7 @@ impl DistributedOQLEngine {
 
         let selection_query = OQLQuery {
             collection: query.collection.clone(),
-            operations: selection_operations,
+            operations: selection_operations, ..Default::default()
         };
 
         let adapter = Arc::new(QueryExecutorStoreAdapter::new(self.storage.clone()));

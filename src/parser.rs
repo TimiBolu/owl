@@ -929,10 +929,14 @@ pub enum OQLStatement {
     FunctionDef(FunctionDefinition),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OQLQuery {
     pub collection: String,
     pub operations: Vec<Operation>,
+    /// The values `bind_parameters` gave the query's `$name` parameters, kept so that a function
+    /// the query calls can read them too: its body is not part of this query's text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<(String, Expression)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2334,7 +2338,7 @@ impl Parser {
             }
             return Ok(OQLQuery {
                 collection: ROWS_OF.to_string(),
-                operations,
+                operations, ..Default::default()
             });
         }
         // Parse collection name (e.g., "customers" in "customers.where { ... }")
@@ -2412,7 +2416,7 @@ impl Parser {
 
         Ok(OQLQuery {
             collection,
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -2715,7 +2719,7 @@ impl Parser {
 
         Ok(OQLQuery {
             collection,
-            operations,
+            operations, ..Default::default()
         })
     }
 
@@ -3167,7 +3171,7 @@ impl Parser {
                             .map(|operation| {
                                 Self::substitute_scoped_locals_operation(operation, locals)
                             })
-                            .collect(),
+                            .collect(), ..Default::default()
                     },
                 }
             }
@@ -5475,7 +5479,7 @@ impl Parser {
             Expression::Identifier(collection) => Expression::QueryExpression {
                 query: OQLQuery {
                     collection,
-                    operations: vec![operation],
+                    operations: vec![operation], ..Default::default()
                 },
             },
             Expression::QueryExpression { mut query } => {
@@ -8052,7 +8056,7 @@ pub fn resolve_query_with_bindings(
 
     Ok(OQLQuery {
         collection,
-        operations,
+        operations, ..Default::default()
     })
 }
 
@@ -8066,7 +8070,7 @@ pub fn resolve_query_with_value_bindings(
             .operations
             .iter()
             .map(|operation| Parser::substitute_locals_in_operation(operation, bindings, false))
-            .collect(),
+            .collect(), ..Default::default()
     }
 }
 
@@ -8176,7 +8180,22 @@ pub fn bind_parameters(
             literal(value).map_err(|error| format!("query parameter ${name}: {error}"))?,
         );
     }
-    Ok(resolve_query_with_value_bindings(query, &bindings))
+    // The values the query does not name are kept too: a function it calls may read them. One
+    // that cannot be written as a literal is left out, and a function that reads it says so.
+    let mut kept: Vec<(String, Expression)> = bindings.clone().into_iter().collect();
+    for (name, value) in parameters {
+        let key = format!("${name}");
+        if !bindings.contains_key(&key) && !PARSER_NAMES.contains(&key.as_str()) {
+            if let Ok(expression) = literal(value) {
+                kept.push((key, expression));
+            }
+        }
+    }
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut bound = resolve_query_with_value_bindings(query, &bindings);
+    // Kept with the query for the functions it calls; their bodies read `$name` too.
+    bound.parameters = kept;
+    Ok(bound)
 }
 
 pub fn resolve_value_with_bindings(
@@ -8309,7 +8328,7 @@ fn resolve_expression_bindings(
                 query: resolve_query_with_bindings(
                     &OQLQuery {
                         collection: name.clone(),
-                        operations: Vec::new(),
+                        operations: Vec::new(), ..Default::default()
                     },
                     bindings,
                 )?,
@@ -9559,7 +9578,7 @@ transaction {
                     operator: ComparisonOperator::Equal,
                     right: Expression::Literal(Literal::String("paid".to_string())),
                 },
-            })],
+            })], ..Default::default()
         };
         let mut bindings = std::collections::HashMap::new();
         bindings.insert("openOrders".to_string(), base);

@@ -55,7 +55,7 @@ fn test_simple_seq_scan() {
     
     let query = OQLQuery {
         collection: "users".to_string(),
-        operations: vec![],
+        operations: vec![], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -86,7 +86,7 @@ fn test_filter_operator() {
                 operator: ComparisonOperator::GreaterThan,
                 right: Expression::Literal(Literal::Integer(18)),
             },
-        })],
+        })], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -129,7 +129,7 @@ fn test_project_operator() {
                     }),
                 },
             ],
-        })],
+        })], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -160,7 +160,7 @@ fn test_sort_operator() {
                 }),
                 direction: SortDirection::Desc,
             }],
-        })],
+        })], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -183,7 +183,7 @@ fn test_limit_operator() {
     
     let query = OQLQuery {
         collection: "users".to_string(),
-        operations: vec![Operation::Limit(10)],
+        operations: vec![Operation::Limit(10)], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -210,7 +210,7 @@ fn test_group_by_operator() {
                 path: vec!["age".to_string()],
             }],
             computed: Vec::new(),
-        })],
+        })], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -232,7 +232,7 @@ fn test_aggregate_operator() {
     
     let query = OQLQuery {
         collection: "users".to_string(),
-        operations: vec![Operation::Count],
+        operations: vec![Operation::Count], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -265,7 +265,7 @@ fn test_insert_operator() {
                     value: Expression::Literal(Literal::Integer(30)),
                 },
             ],
-        })],
+        })], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -304,7 +304,7 @@ fn test_update_operator() {
                     value: Expression::Literal(Literal::Integer(31)),
                 }],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -341,7 +341,7 @@ fn test_delete_operator() {
                 },
             }),
             Operation::Delete,
-        ],
+        ], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -393,7 +393,7 @@ fn test_complex_query_plan() {
                 }],
             }),
             Operation::Limit(10),
-        ],
+        ], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -457,7 +457,7 @@ fn test_cost_estimation() {
                     direction: SortDirection::Asc,
                 }],
             }),
-        ],
+        ], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();
@@ -477,7 +477,7 @@ fn test_cost_estimation() {
                 operator: ComparisonOperator::GreaterThan,
                 right: Expression::Literal(Literal::Integer(18)),
             },
-        })],
+        })], ..Default::default()
     };
     
     let simple_logical_plan = logical_planner.plan(&simple_query).unwrap();
@@ -545,7 +545,7 @@ fn test_statistics_usage() {
     
     let query = OQLQuery {
         collection: "users".to_string(),
-        operations: vec![],
+        operations: vec![], ..Default::default()
     };
     
     let logical_plan = logical_planner.plan(&query).unwrap();

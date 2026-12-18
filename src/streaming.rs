@@ -514,7 +514,7 @@ mod tests {
     fn create_test_query() -> OQLQuery {
         OQLQuery {
             collection: "users".to_string(),
-            operations: Vec::new(),
+            operations: Vec::new(), ..Default::default()
         }
     }
 
