@@ -502,7 +502,7 @@ mod tests {
                 let mut fields = crate::document::Fields::default();
                 fields.insert(
                     "name".to_string(),
-                    crate::document::Value::String(format!("User {}", i)),
+                    crate::document::Value::String(format!("User {}", i).into()),
                 );
                 fields.insert("id".to_string(), crate::document::Value::Integer(i as i64));
 

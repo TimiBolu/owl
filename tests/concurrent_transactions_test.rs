@@ -489,8 +489,8 @@ fn committed_transactions_survive_a_reopen() {
     assert_eq!(
         ids,
         vec![
-            Some(Value::String("a".to_string())),
-            Some(Value::String("b".to_string()))
+            Some(Value::String("a".to_string().into())),
+            Some(Value::String("b".to_string().into()))
         ]
     );
 }
@@ -574,8 +574,8 @@ fn only_one_of_many_inserts_of_an_id_succeeds() {
             .insert_documents(
                 "accounts",
                 vec![[
-                    ("id".to_string(), Value::String("given".to_string())),
-                    ("owner".to_string(), Value::String(format!("W{worker}"))),
+                    ("id".to_string(), Value::String("given".to_string().into())),
+                    ("owner".to_string(), Value::String(format!("W{worker}").into())),
                     ("balance".to_string(), Value::Integer(worker as i64)),
                 ]
                 .into_iter()
@@ -603,7 +603,7 @@ fn a_condition_and_its_update_are_a_compare_and_set() {
     let rows = db.run(r#"accounts.where { .id == "a" }.select { owner }"#).unwrap();
     assert_eq!(
         rows[0].get_field("owner"),
-        Some(&Value::String(format!("W{winner}")))
+        Some(&Value::String(format!("W{winner}").into()))
     );
 }
 

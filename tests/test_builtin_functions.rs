@@ -50,7 +50,7 @@ impl FunctionTestFixture {
 
 fn create_test_doc(id: &str, text: &str, number: i64, decimal: f64, flag: bool) -> Document {
     let mut fields = owl_db::Fields::default();
-    fields.insert("text".to_string(), Value::String(text.to_string()));
+    fields.insert("text".to_string(), Value::String(text.to_string().into()));
     fields.insert("number".to_string(), Value::Integer(number));
     fields.insert("decimal".to_string(), Value::Float(decimal));
     fields.insert("flag".to_string(), Value::Boolean(flag));
@@ -71,21 +71,21 @@ fn test_string_functions_basic() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("trimmed"), Some(&Value::String("TRIM ME".to_string())));
+    assert_eq!(results[0].get_field("trimmed"), Some(&Value::String("TRIM ME".to_string().into())));
     
     // Test upper function
     let query = parse_oql(r#"test_docs.where { .id == "doc3" }.select { upper_text: upper(.text) }"#).expect("Failed to parse query");
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("upper_text"), Some(&Value::String("LOWERCASE TEXT".to_string())));
+    assert_eq!(results[0].get_field("upper_text"), Some(&Value::String("LOWERCASE TEXT".to_string().into())));
     
     // Test lower function
     let query = parse_oql(r#"test_docs.where { .id == "doc4" }.select { lower_text: lower(.text) }"#).expect("Failed to parse query");
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("lower_text"), Some(&Value::String("mixed case".to_string())));
+    assert_eq!(results[0].get_field("lower_text"), Some(&Value::String("mixed case".to_string().into())));
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn test_string_length_and_substring() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("substr"), Some(&Value::String("World".to_string())));
+    assert_eq!(results[0].get_field("substr"), Some(&Value::String("World".to_string().into())));
 }
 
 #[test]
@@ -145,14 +145,14 @@ fn test_string_concat_and_replace() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("greeting"), Some(&Value::String("Hello World!".to_string())));
+    assert_eq!(results[0].get_field("greeting"), Some(&Value::String("Hello World!".to_string().into())));
     
     // Test replace function
     let query = parse_oql(r#"test_docs.where { .id == "doc1" }.select { replaced: replace(.text, "World", "Universe") }"#).expect("Failed to parse query");
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("replaced"), Some(&Value::String("Hello Universe".to_string())));
+    assert_eq!(results[0].get_field("replaced"), Some(&Value::String("Hello Universe".to_string().into())));
 }
 
 // ========== MATH FUNCTION TESTS ==========
@@ -353,14 +353,14 @@ fn test_utility_functions() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("first_value"), Some(&Value::String("Hello World".to_string())));
+    assert_eq!(results[0].get_field("first_value"), Some(&Value::String("Hello World".to_string().into())));
     
     // Test to_string function
     let query = parse_oql(r#"test_docs.where { .id == "doc1" }.select { number_as_string: to_string(.number) }"#).expect("Failed to parse query");
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("number_as_string"), Some(&Value::String("42".to_string())));
+    assert_eq!(results[0].get_field("number_as_string"), Some(&Value::String("42".to_string().into())));
     
     // Test to_int function
     let query = parse_oql(r#"test_docs.where { .id == "doc1" }.select { decimal_as_int: to_int(.decimal) }"#).expect("Failed to parse query");
@@ -374,7 +374,7 @@ fn test_utility_functions() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("text_type"), Some(&Value::String("String".to_string())));
+    assert_eq!(results[0].get_field("text_type"), Some(&Value::String("String".to_string().into())));
 }
 
 // ========== ERROR HANDLING TESTS ==========
@@ -438,7 +438,7 @@ fn test_nested_function_calls() {
     let results = fixture.executor.execute_query(&query).expect("Failed to execute query");
     
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("clean_upper"), Some(&Value::String("TRIM ME".to_string())));
+    assert_eq!(results[0].get_field("clean_upper"), Some(&Value::String("TRIM ME".to_string().into())));
 }
 
 #[test]

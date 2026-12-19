@@ -615,7 +615,7 @@ mod tests {
 
     fn create_test_document(id: &str, name: &str) -> Document {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String(name.to_string()));
+        fields.insert("name".to_string(), Value::String(name.to_string().into()));
         Document::with_id(id.to_string(), "users".to_string(), fields)
     }
 

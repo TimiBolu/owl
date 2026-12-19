@@ -787,7 +787,7 @@ impl DistributedOQLEngine {
             // Check if this is the ID field
             if field.name == "id" {
                 if let Value::String(id_str) = &value {
-                    document_id = Some(id_str.clone());
+                    document_id = Some(id_str.to_string());
                 } else {
                     return Err(OQLError::generic("Document ID must be a string"));
                 }
@@ -874,7 +874,7 @@ impl DistributedOQLEngine {
     /// Convert Literal to Value
     fn literal_to_value(&self, literal: &Literal) -> Value {
         match literal {
-            Literal::String(s) => Value::String(s.clone()),
+            Literal::String(s) => Value::String(s.clone().into()),
             Literal::Integer(i) => Value::Integer(*i),
             Literal::Float(f) => Value::Float(*f),
             Literal::Boolean(b) => Value::Boolean(*b),
@@ -890,7 +890,7 @@ impl DistributedOQLEngine {
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Integer(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Integer(b)) => Ok(Value::Float(a + b as f64)),
-            (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{}{}", a, b))),
+            (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{}{}", a, b).into())),
             _ => Err(OQLError::generic("Cannot add these value types")),
         }
     }
@@ -1273,14 +1273,14 @@ mod tests {
             .put_document(&Document::with_id(
                 "u1".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string().into()))]),
             ))
             .unwrap();
         storage
             .put_document(&Document::with_id(
                 "u2".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string().into()))]),
             ))
             .unwrap();
 
@@ -1293,7 +1293,7 @@ mod tests {
         assert_eq!(result.documents.len(), 1);
         assert_eq!(
             result.documents[0].fields.get("name"),
-            Some(&Value::String("Bob".to_string()))
+            Some(&Value::String("Bob".to_string().into()))
         );
     }
 
@@ -1304,14 +1304,14 @@ mod tests {
             .put_document(&Document::with_id(
                 "u1".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string().into()))]),
             ))
             .unwrap();
         storage
             .put_document(&Document::with_id(
                 "u2".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string().into()))]),
             ))
             .unwrap();
 
@@ -1333,7 +1333,7 @@ mod tests {
         assert_eq!(alice.fields.get("role"), None);
         assert_eq!(
             bob.fields.get("role"),
-            Some(&Value::String("admin".to_string()))
+            Some(&Value::String("admin".to_string().into()))
         );
     }
 
@@ -1344,7 +1344,7 @@ mod tests {
             .put_document(&Document::with_id(
                 "u1".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string().into()))]),
             ))
             .unwrap();
 
@@ -1361,7 +1361,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             bob.fields.get("greeting"),
-            Some(&Value::String("Bob".to_string()))
+            Some(&Value::String("Bob".to_string().into()))
         );
     }
 
@@ -1372,14 +1372,14 @@ mod tests {
             .put_document(&Document::with_id(
                 "u1".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Alice".to_string().into()))]),
             ))
             .unwrap();
         storage
             .put_document(&Document::with_id(
                 "u2".to_string(),
                 "User".to_string(),
-                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string()))]),
+                crate::document::Fields::from_iter([("name".to_string(), Value::String("Bob".to_string().into()))]),
             ))
             .unwrap();
 
@@ -1454,7 +1454,7 @@ mod tests {
         // Test literal conversion
         let literal_expr = Expression::Literal(Literal::String("test".to_string()));
         let value = engine.expression_to_value(&literal_expr).unwrap();
-        assert_eq!(value, Value::String("test".to_string()));
+        assert_eq!(value, Value::String("test".to_string().into()));
 
         // Test array literal
         let array_expr = Expression::ArrayLiteral(vec![
@@ -1484,11 +1484,11 @@ mod tests {
         // Test string concatenation
         let concat_result = engine
             .add_values(
-                Value::String("Hello ".to_string()),
-                Value::String("World".to_string()),
+                Value::String("Hello ".to_string().into()),
+                Value::String("World".to_string().into()),
             )
             .unwrap();
-        assert_eq!(concat_result, Value::String("Hello World".to_string()));
+        assert_eq!(concat_result, Value::String("Hello World".to_string().into()));
 
         // Test division
         let div_result = engine
@@ -1522,8 +1522,8 @@ mod tests {
         let (engine, _temp_dir) = create_test_engine();
 
         let mut fields = crate::document::Fields::default();
-        fields.insert("id".to_string(), Value::String("user1".to_string()));
-        fields.insert("name".to_string(), Value::String("Alice".to_string()));
+        fields.insert("id".to_string(), Value::String("user1".to_string().into()));
+        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
         fields.insert("age".to_string(), Value::Integer(30));
 
         let document = Document::with_id("user1".to_string(), "User".to_string(), fields);

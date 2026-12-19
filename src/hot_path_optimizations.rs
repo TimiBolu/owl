@@ -749,7 +749,7 @@ mod tests {
 
         let doc_id = "doc1".to_string();
         let field_id = intern_string("name");
-        let value = Value::String("Alice".to_string());
+        let value = Value::String("Alice".to_string().into());
 
         // Cache miss
         assert!(cache.get(&doc_id, field_id).is_none());
@@ -762,7 +762,7 @@ mod tests {
 
         // Test LRU eviction
         let field_id2 = intern_string("email");
-        let value2 = Value::String("alice@example.com".to_string());
+        let value2 = Value::String("alice@example.com".to_string().into());
         cache.put(doc_id.clone(), field_id2, value2.clone());
 
         let field_id3 = intern_string("age");

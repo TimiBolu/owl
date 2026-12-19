@@ -23,7 +23,7 @@ fn item(id: String, value: i64) -> Document {
         "items".to_string(),
         Fields::from_iter([
             ("n".to_string(), Value::Integer(value)),
-            ("name".to_string(), Value::String(format!("name {value}"))),
+            ("name".to_string(), Value::String(format!("name {value}").into())),
         ]),
     )
 }
@@ -84,7 +84,7 @@ fn opening_after_a_small_checkpoint_does_not_read_every_index_page() {
         for renamed in 0..50 {
             let number = 1_001 + renamed * 7;
             let mut document = item(format!("item-{number:08}"), number as i64);
-            document.fields.insert("name".to_string(), Value::String("renamed".to_string()));
+            document.fields.insert("name".to_string(), Value::String("renamed".to_string().into()));
             batch.push(WriteOperation::PutDocument(document));
         }
         for deleted in 0..50 {

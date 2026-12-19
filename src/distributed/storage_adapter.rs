@@ -851,7 +851,7 @@ mod tests {
 
     fn create_test_document(id: &str, name: &str) -> Document {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String(name.to_string()));
+        fields.insert("name".to_string(), Value::String(name.to_string().into()));
 
         Document::with_id(id.to_string(), "users".to_string(), fields)
     }
@@ -1075,14 +1075,14 @@ mod tests {
         let local_ref_doc = Document::with_id(
             "note_local".to_string(),
             "notes".to_string(),
-            crate::document::Fields::from_iter([("name".to_string(), Value::String("local".to_string()))]),
+            crate::document::Fields::from_iter([("name".to_string(), Value::String("local".to_string().into()))]),
         );
         local_storage.put_document(&local_ref_doc).unwrap();
 
         let remote_ref_doc = Document::with_id(
             "note_remote".to_string(),
             "notes".to_string(),
-            crate::document::Fields::from_iter([("name".to_string(), Value::String("remote".to_string()))]),
+            crate::document::Fields::from_iter([("name".to_string(), Value::String("remote".to_string().into()))]),
         );
         network.add_document(remote_shard, remote_ref_doc.clone());
 
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].fields.get("name"),
-            Some(&Value::String("Bob".to_string()))
+            Some(&Value::String("Bob".to_string().into()))
         );
 
         std::fs::remove_file("test_dist_exec_scan.owl").ok();
@@ -1201,7 +1201,7 @@ mod tests {
         let local_org = Document::with_id(
             org_id.clone(),
             "organizations".to_string(),
-            crate::document::Fields::from_iter([("id".to_string(), Value::String(org_id.clone()))]),
+            crate::document::Fields::from_iter([("id".to_string(), Value::String(org_id.clone().into()))]),
         );
         local_storage.put_document(&local_org).unwrap();
         let local_org_ref = local_storage
@@ -1216,8 +1216,8 @@ mod tests {
             "companies".to_string(),
             crate::document::Fields::from_iter([
                 // A document's `id` field is its identity.
-                ("id".to_string(), Value::String(remote_company_id.clone())),
-                ("name".to_string(), Value::String("Remote Co".to_string())),
+                ("id".to_string(), Value::String(remote_company_id.clone().into())),
+                ("name".to_string(), Value::String("Remote Co".to_string().into())),
                 ("org".to_string(), Value::Reference(local_org_ref)),
             ]),
         );
@@ -1250,7 +1250,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].fields.get("id"),
-            Some(&Value::String(expected_id))
+            Some(&Value::String(expected_id.into()))
         );
 
         std::fs::remove_file("test_dist_exec_refs.owl").ok();
@@ -1302,8 +1302,8 @@ mod tests {
             "org_doc_1".to_string(),
             "organizations".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("org_1".to_string())),
-                ("name".to_string(), Value::String("North Org".to_string())),
+                ("id".to_string(), Value::String("org_1".to_string().into())),
+                ("name".to_string(), Value::String("North Org".to_string().into())),
             ]),
         );
         local_storage.put_document(&local_org).unwrap();
@@ -1318,8 +1318,8 @@ mod tests {
             remote_company_id,
             "companies".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("c_global".to_string())),
-                ("name".to_string(), Value::String("Remote Co".to_string())),
+                ("id".to_string(), Value::String("c_global".to_string().into())),
+                ("name".to_string(), Value::String("Remote Co".to_string().into())),
                 (
                     "org".to_string(),
                     Value::GlobalReference(local_global_org_ref),
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].fields.get("org_name"),
-            Some(&Value::String("North Org".to_string()))
+            Some(&Value::String("North Org".to_string().into()))
         );
 
         std::fs::remove_file("test_dist_exec_global_refs.owl").ok();
@@ -1386,7 +1386,7 @@ mod tests {
         let org = Document::with_id(
             "org_doc_1".to_string(),
             "organizations".to_string(),
-            crate::document::Fields::from_iter([("id".to_string(), Value::String("org_1".to_string()))]),
+            crate::document::Fields::from_iter([("id".to_string(), Value::String("org_1".to_string().into()))]),
         );
         local_storage.put_document(&org).unwrap();
 
@@ -1401,8 +1401,8 @@ mod tests {
             "company_local_1".to_string(),
             "companies".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("c1".to_string())),
-                ("org".to_string(), Value::String("org_1".to_string())),
+                ("id".to_string(), Value::String("c1".to_string().into())),
+                ("org".to_string(), Value::String("org_1".to_string().into())),
             ]),
         );
         dist_storage.put_document(&company).unwrap();

@@ -34,10 +34,10 @@ fn fixture(document_count: usize) -> Fixture {
                 format!("event-{sequence}"),
                 "events".to_string(),
                 owl_db::Fields::from_iter([
-                    ("app".to_string(), Value::String("api".to_string())),
+                    ("app".to_string(), Value::String("api".to_string().into())),
                     (
                         "message".to_string(),
-                        Value::String(format!("log payload {sequence}")),
+                        Value::String(format!("log payload {sequence}").into()),
                     ),
                     ("timestamp".to_string(), Value::Integer(sequence as i64)),
                 ]),

@@ -59,7 +59,7 @@ impl Db {
         self.rows(query)
             .iter()
             .map(|row| match row.get_field("id") {
-                Some(Value::String(id)) => id.clone(),
+                Some(Value::String(id)) => id.to_string(),
                 other => panic!("row has no string id: {other:?}"),
             })
             .collect()
@@ -74,7 +74,7 @@ impl Db {
 }
 
 fn text(value: &str) -> Value {
-    Value::String(value.to_string())
+    Value::String(value.to_string().into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2784,7 +2784,7 @@ fn a_tie_broken_top_k_matches_a_full_sort() {
             .rows(&format!("entries.where {{ {filter} }}.select {{ id, day }}"))
             .iter()
             .map(|row| match (row.get_field("day"), row.get_field("id")) {
-                (Some(Value::Integer(day)), Some(Value::String(id))) => (*day, id.clone()),
+                (Some(Value::Integer(day)), Some(Value::String(id))) => (*day, id.to_string()),
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -3407,7 +3407,7 @@ fn inserting_values_is_inserting_text_without_the_parse() {
     written.script(schema);
     given.script(schema);
 
-    let text = |value: &str| Value::String(value.to_string());
+    let text = |value: &str| Value::String(value.to_string().into());
     let row = |fields: Vec<(&str, Value)>| -> owl_db::Fields {
         fields
             .into_iter()
@@ -4324,7 +4324,7 @@ fn a_filter_keeps_the_order_of_a_scan_whether_or_not_an_index_serves_it() {
         db.rows(query)
             .iter()
             .map(|row| match row.get_field("name") {
-                Some(Value::String(name)) => name.clone(),
+                Some(Value::String(name)) => name.to_string(),
                 other => panic!("no name in {other:?}"),
             })
             .collect()

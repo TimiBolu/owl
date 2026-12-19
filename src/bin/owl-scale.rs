@@ -223,8 +223,8 @@ fn run_case(
             "events".into(),
             owl_db::Fields::from_iter([
                 ("sequence".into(), Value::Integer(sequence as i64)),
-                ("message".into(), Value::String(message)),
-                ("padding".into(), Value::String(padding)),
+                ("message".into(), Value::String(message.into())),
+                ("padding".into(), Value::String(padding.into())),
             ]),
         ));
         if batch.len() == INGEST_BATCH_ROWS {

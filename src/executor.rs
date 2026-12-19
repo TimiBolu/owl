@@ -1624,7 +1624,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(carried.cloned());
         };
         let mut kept = crate::document::Fields::with_capacity_and_hasher(paths.len() + 1, Default::default());
-        kept.insert(ORIGIN_NAME.to_string(), Value::String(collection.to_string()));
+        kept.insert(ORIGIN_NAME.to_string(), Value::String(collection.to_string().into()));
         for path in paths {
             kept.insert(
                 path.join("."),
@@ -1861,7 +1861,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     Self::text_matches(Column::text(offsets, bytes, row), operator, text).unwrap_or(false)
                 }),
                 _ => keep(&|row| {
-                    matches(&Value::String(Column::text(offsets, bytes, row).to_string()), operator, wanted)
+                    matches(&Value::String(Column::text(offsets, bytes, row).to_string().into()), operator, wanted)
                 }),
             },
             // Which row a reference leads to is not in the column; only
@@ -2704,18 +2704,18 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Some(plan) => {
                 fields.insert(
                     "path".to_string(),
-                    Value::String("physical pipeline".to_string()),
+                    Value::String("physical pipeline".to_string().into()),
                 );
                 fields.insert(
                     "uses_index".to_string(),
                     Value::Boolean(Self::contains_native_index_scan(&plan.root)),
                 );
-                fields.insert("plan".to_string(), Value::String(plan.root.explain()));
+                fields.insert("plan".to_string(), Value::String(plan.root.explain().into()));
             }
             None => {
                 fields.insert(
                     "path".to_string(),
-                    Value::String("general executor".to_string()),
+                    Value::String("general executor".to_string().into()),
                 );
                 // The general executor still reads its rows through an
                 // index when its leading filters allow one.
@@ -2739,13 +2739,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             query.collection,
                             applied,
                             plan.root.explain()
-                        ),
+                        ).into(),
                         None => format!(
                             "scan {} and apply {} operation(s) in order: {}",
                             query.collection,
                             query.operations.len(),
                             Self::steps_in_words(&query.operations)
-                        ),
+                        ).into(),
                     }),
                 );
             }
@@ -2804,7 +2804,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 Value::String(format!(
                     "read the rows of {} that {name} may be, and follow the block's path back from them to {}{expected}\n{how}",
                     reads.collection, query.collection
-                )),
+                ).into()),
             );
         }
 
@@ -2815,8 +2815,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
         for entry in &recorded.steps {
             let text = |name: &str| match entry.get(name) {
                 Some(Value::String(text)) => text.clone(),
-                Some(Value::Integer(number)) => number.to_string(),
-                _ => String::new(),
+                Some(Value::Integer(number)) => number.to_string().into(),
+                _ => String::new().into(),
             };
             plan.push_str(&match entry.get("rows_in") {
                 Some(Value::Integer(_)) => format!("{}: {} rows in, {} out", text("step"), text("rows_in"), text("rows_out")),
@@ -2835,8 +2835,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             plan.push('\n');
         }
-        fields.insert("path".to_string(), Value::String("general executor".to_string()));
-        fields.insert("plan".to_string(), Value::String(plan.trim_end().to_string()));
+        fields.insert("path".to_string(), Value::String("general executor".to_string().into()));
+        fields.insert("plan".to_string(), Value::String(plan.trim_end().to_string().into()));
         fields.insert(
             "steps".to_string(),
             Value::List(recorded.steps.into_iter().map(Value::Object).collect()),
@@ -2847,7 +2847,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// One step as `explain()` gives it.
     fn explained_step(name: String, rows_in: Option<usize>, rows: &[Document], started: Instant) -> crate::document::Fields {
         let mut entry = crate::document::Fields::default();
-        entry.insert("step".to_string(), Value::String(name));
+        entry.insert("step".to_string(), Value::String(name.into()));
         entry.insert(
             "rows_in".to_string(),
             rows_in.map_or(Value::Null, |rows| Value::Integer(rows as i64)),
@@ -4272,7 +4272,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             Some(ProjectedValueRef::Boolean(value)) => Value::Boolean(value),
                             Some(ProjectedValueRef::DateTime(value)) => Value::DateTime(value),
                             Some(ProjectedValueRef::Reference(value)) => Value::Reference(value),
-                            Some(ProjectedValueRef::String(value)) => Value::String(value.to_string()),
+                            Some(ProjectedValueRef::String(value)) => Value::String(value.to_string().into()),
                             Some(ProjectedValueRef::Value(value)) => value.clone(),
                         };
                         scratch.fields.insert(plan.fields[slot].clone(), held);
@@ -4421,7 +4421,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     field: path[0].clone(),
                     operator: operator.clone(),
                     value: match literal {
-                        Literal::String(value) => Value::String(value.clone()),
+                        Literal::String(value) => Value::String(value.clone().into()),
                         Literal::Integer(value) => Value::Integer(*value),
                         Literal::Float(value) => Value::Float(*value),
                         Literal::Boolean(value) => Value::Boolean(*value),
@@ -4716,8 +4716,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 Some(value) => match scratch.fields.get_mut(name) {
                     Some(held) => match (held, *value) {
                         (Value::String(text), ProjectedValueRef::String(new)) => {
-                            text.clear();
-                            text.push_str(new);
+                            *text = new.into();
                         }
                         (held, value) => *held = value.to_owned(),
                     },
@@ -8509,7 +8508,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         continue;
                     };
                     if let Value::String(holder_id) = self.reference_as_id(reference)? {
-                        by_holder.entry(holder_id).or_default().push(row);
+                        by_holder.entry(holder_id.to_string()).or_default().push(row);
                     }
                 }
                 let by_holder = Arc::new(by_holder);
@@ -10430,7 +10429,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let mut fields = row.fields.clone();
         fields
             .entry("id".to_string())
-            .or_insert_with(|| Value::String(row.id.clone()));
+            .or_insert_with(|| Value::String(row.id.clone().into()));
         Value::Object(fields)
     }
 
@@ -10589,7 +10588,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             }
             (Value::String(a), Value::String(b)) if matches!(operator, BinaryOperator::Add) => {
-                Ok(Value::String(format!("{}{}", a, b)))
+                Ok(Value::String(format!("{}{}", a, b).into()))
             }
             // Lists concatenate, which is how an update appends:
             // `tags: .tags + ["new"]`. An absent list is empty.
@@ -10719,7 +10718,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             (Value::String(s), Value::Integer(index)) => {
                 let chars: Vec<char> = s.chars().collect();
                 Ok(Self::resolve_index(*index, chars.len())
-                    .map(|position| Value::String(chars[position].to_string()))
+                    .map(|position| Value::String(chars[position].to_string().into()))
                     .unwrap_or(Value::Null))
             }
             // Indexing is a read, and reads are null-safe: an absent list
@@ -11301,7 +11300,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// Convert a literal to a Value
     fn literal_to_value(&self, literal: &Literal) -> Value {
         match literal {
-            Literal::String(s) => Value::String(s.clone()),
+            Literal::String(s) => Value::String(s.clone().into()),
             Literal::Integer(i) => Value::Integer(*i),
             Literal::Float(f) => Value::Float(*f),
             Literal::Boolean(b) => Value::Boolean(*b),
@@ -11429,16 +11428,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
     fn reference_as_id(&self, value: &Value) -> OQLResult<Value> {
         Ok(match value {
             Value::Reference(reference) => match self.referenced_document(reference)? {
-                Some(document) => Value::String(document.id.clone()),
+                Some(document) => Value::String(document.id.clone().into()),
                 None => self
                     .resolve_objref_target(reference)?
-                    .map(|document| Value::String(document.id))
+                    .map(|document| Value::String(document.id.into()))
                     .unwrap_or(Value::Null),
             },
             Value::GlobalReference(reference) => self
                 .store
                 .navigate_global_reference(reference)?
-                .map(|document| Value::String(document.id))
+                .map(|document| Value::String(document.id.into()))
                 .unwrap_or(Value::Null),
             Value::List(items) => Value::List(
                 items
@@ -11524,12 +11523,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let mut fields = crate::document::Fields::default();
                 fields.insert(
                     "_group_schema".to_string(),
-                    Value::String(documents.first().map(|row| row.schema.to_string()).unwrap_or_default()),
+                    Value::String(documents.first().map(|row| row.schema.to_string()).unwrap_or_default().into()),
                 );
                 fields.insert("group_count".to_string(), Value::Integer(documents.len() as i64));
                 let key = StatementScope::keep_group_rows(documents);
                 let rows = StatementScope::group_rows(&key).expect("just kept");
-                fields.insert("_group_rows".to_string(), Value::String(key));
+                fields.insert("_group_rows".to_string(), Value::String(key.into()));
                 WHOLE_INPUT.with(|whole| {
                     whole.borrow_mut().push(Document::with_id(
                         "group_0".to_string(),
@@ -12681,7 +12680,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 return Ok(Document::new(collection.to_string(), fields));
             }
             Some(Value::String(id)) if !id.is_empty() => id.clone(),
-            Some(Value::Integer(id)) => id.to_string(),
+            Some(Value::Integer(id)) => id.to_string().into(),
             Some(other) => {
                 return Err(OQLError::SchemaValidation {
                     message: format!(
@@ -12691,7 +12690,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 });
             }
         };
-        Ok(Document::with_id(id, collection.to_string(), fields))
+        Ok(Document::with_id(id.to_string(), collection.to_string(), fields))
     }
 
     /// Reject an insert whose id is already taken, in the collection or
@@ -12753,7 +12752,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             rows.len(),
             rows.iter().map(|row| {
                 let id = (!row.fields.contains_key("id") && !row.id.is_empty())
-                    .then(|| Ok(("id".to_string(), Value::String(row.id.clone()))));
+                    .then(|| Ok(("id".to_string(), Value::String(row.id.clone().into()))));
                 id.into_iter()
                     .chain(row.fields.iter().map(|(name, value)| Ok((name.clone(), value.clone()))))
             }),
@@ -12878,7 +12877,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         match (value, field_type) {
             (_, FieldType::Optional(inner)) => Self::refers_into(value, inner, collection, ids),
             (Value::String(id), FieldType::Reference(reference)) => {
-                reference.target_schema == collection && ids.contains(id)
+                reference.target_schema == collection && ids.contains(id.as_str())
             }
             (Value::List(items), FieldType::List(inner)) => items
                 .iter()
@@ -12917,7 +12916,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let existing = document
                 .get_field(&upsert.key)
                 .cloned()
-                .or_else(|| (upsert.key == "id").then_some(Value::String(document.id.clone())));
+                .or_else(|| (upsert.key == "id").then_some(Value::String(document.id.clone().into())));
             existing.is_some_and(|existing| self.values_equal(&existing, key_value))
         });
         let matched = matches.next();
@@ -13047,11 +13046,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
                 // A document is stored under its id, so the target is one
                 // lookup away.
-                if self.store.document_exists(target_schema, &ref_id)? {
-                    if let Some(objref) = self.store.get_global_objref(target_schema, &ref_id)? {
+                if self.store.document_exists(target_schema, &ref_id.to_string())? {
+                    if let Some(objref) = self.store.get_global_objref(target_schema, &ref_id.to_string())? {
                         return Ok(Value::GlobalReference(objref));
                     }
-                    if let Some(objref) = self.store.get_objref(target_schema, &ref_id)? {
+                    if let Some(objref) = self.store.get_objref(target_schema, &ref_id.to_string())? {
                         return Ok(Value::Reference(objref));
                     }
                 }
@@ -13171,7 +13170,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let mut new_value = self.evaluate_expression(&document, &update_field.value)?;
             if path.len() == 1 {
                 if update_field.name == "id"
-                    && !self.values_equal(&new_value, &Value::String(document.id.clone()))
+                    && !self.values_equal(&new_value, &Value::String(document.id.clone().into()))
                 {
                     return Err(OQLError::SchemaValidation {
                         message: format!(
@@ -13632,7 +13631,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                                     let mut kept = Vec::new();
                                     for item in items {
                                         if self.reference_as_id(item)?
-                                            != Value::String(document.id.clone())
+                                            != Value::String(document.id.clone().into())
                                         {
                                             kept.push(item.clone());
                                         }
@@ -14296,7 +14295,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     .map(|number| Expression::Literal(Literal::Float(crate::vector::widened(number))))
                     .collect(),
             )),
-            Value::String(value) => Ok(Expression::Literal(Literal::String(value))),
+            Value::String(value) => Ok(Expression::Literal(Literal::String(value.to_string()))),
             Value::Integer(value) => Ok(Expression::Literal(Literal::Integer(value))),
             Value::Float(value) => Ok(Expression::Literal(Literal::Float(value))),
             Value::Boolean(value) => Ok(Expression::Literal(Literal::Boolean(value))),
@@ -14700,12 +14699,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .first()
                 .map(|d| d.schema.clone())
                 .unwrap_or_default();
-            fields.insert("_group_schema".to_string(), Value::String(group_schema.to_string()));
+            fields.insert("_group_schema".to_string(), Value::String(group_schema.to_string().into()));
 
             // The group's source rows stay as they are, shared by every
             // aggregate that reads them, and are found again by this key.
             let rows_key = StatementScope::keep_group_rows(group_documents);
-            fields.insert("_group_rows".to_string(), Value::String(rows_key));
+            fields.insert("_group_rows".to_string(), Value::String(rows_key.into()));
 
             // Create group document
             let group_doc = Document::with_id(
@@ -14949,7 +14948,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let identity = |row: &Document| -> OQLResult<Vec<u8>> {
             let key = match row.fields.get("id") {
                 Some(id) => (row.schema.as_str(), Self::canonical_key_value(id), Vec::new()),
-                None => (row.schema.as_str(), Value::String(row.id.clone()), Self::row_key(row)?),
+                None => (row.schema.as_str(), Value::String(row.id.clone().into()), Self::row_key(row)?),
             };
             bincode::serialize(&key).map_err(|error| OQLError::Generic {
                 message: format!("Failed to compare rows for walk: {error}"),
@@ -16101,7 +16100,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     entries
                         .into_iter()
                         .flat_map(|(name, value)| {
-                            [Value::String(name.clone()), Self::canonical_key_value(value)]
+                            [Value::String(name.clone().into()), Self::canonical_key_value(value)]
                         })
                         .collect(),
                 )
@@ -16286,7 +16285,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let some = match column.data() {
                     ColumnData::Integers(_) => Value::Integer(0),
                     ColumnData::DateTimes(values) => Value::DateTime(values[0]),
-                    ColumnData::Strings { .. } => Value::String(String::new()),
+                    ColumnData::Strings { .. } => Value::String(String::new().into()),
                     ColumnData::Floats(_) => Value::Float(0.0),
                     ColumnData::Booleans(_) => Value::Boolean(false),
                     ColumnData::References(values) => Value::Reference(values[0]),
@@ -16700,10 +16699,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     (Key::Id(left), Key::Id(right)) => left.cmp(right),
                     (Key::Value(left), Key::Value(right)) => self.compare_values_for_sort(left, right),
                     (Key::Id(left), Key::Value(right)) => {
-                        self.compare_values_for_sort(&Value::String(left.to_string()), right)
+                        self.compare_values_for_sort(&Value::String(left.to_string().into()), right)
                     }
                     (Key::Value(left), Key::Id(right)) => {
-                        self.compare_values_for_sort(left, &Value::String(right.to_string()))
+                        self.compare_values_for_sort(left, &Value::String(right.to_string().into()))
                     }
                 };
                 let order = match field.direction {
@@ -17219,7 +17218,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let origin = match &wanted {
                 Some((from, paths)) => {
                     let mut kept = crate::document::Fields::with_capacity_and_hasher(paths.len() + 1, Default::default());
-                    kept.insert(ORIGIN_NAME.to_string(), Value::String(from.to_string()));
+                    kept.insert(ORIGIN_NAME.to_string(), Value::String(from.to_string().into()));
                     for path in paths {
                         kept.insert(
                             path.join("."),
@@ -17860,7 +17859,7 @@ impl MatchAtom {
         Some(match value {
             Value::Integer(value) => Self::Integer(*value),
             Value::Float(value) => Self::number(*value),
-            Value::String(value) => Self::Text(value.clone()),
+            Value::String(value) => Self::Text(value.to_string()),
             Value::Boolean(value) => Self::Boolean(*value),
             Value::DateTime(value) => Self::Instant(value.timestamp_micros()),
             Value::Reference(value) => Self::Reference(*value),
@@ -19546,21 +19545,21 @@ mod tests {
         vec![
             Document::with_id("user_1".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Alice".to_string()));
+                fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
                 fields.insert("age".to_string(), Value::Integer(30));
                 fields.insert("active".to_string(), Value::Boolean(true));
                 fields
             }),
             Document::with_id("user_2".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Bob".to_string()));
+                fields.insert("name".to_string(), Value::String("Bob".to_string().into()));
                 fields.insert("age".to_string(), Value::Integer(25));
                 fields.insert("active".to_string(), Value::Boolean(false));
                 fields
             }),
             Document::with_id("user_3".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Charlie".to_string()));
+                fields.insert("name".to_string(), Value::String("Charlie".to_string().into()));
                 fields.insert("age".to_string(), Value::Integer(35));
                 fields.insert("active".to_string(), Value::Boolean(true));
                 fields
@@ -19607,7 +19606,7 @@ mod tests {
         assert_eq!(results[0].id, "user_1");
         assert_eq!(
             results[0].get_field("name"),
-            Some(&Value::String("Alice".to_string()))
+            Some(&Value::String("Alice".to_string().into()))
         );
     }
 
@@ -19649,8 +19648,8 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("level".to_string(), Value::String(level.to_string())),
-                        ("message".to_string(), Value::String(message.to_string())),
+                        ("level".to_string(), Value::String(level.to_string().into())),
+                        ("message".to_string(), Value::String(message.to_string().into())),
                         ("ts".to_string(), Value::Integer(ts)),
                     ]),
                 ))
@@ -19678,7 +19677,7 @@ mod tests {
         assert_eq!(results[0].id, "e3");
         assert_eq!(
             results[0].get_field("message"),
-            Some(&Value::String("newer".to_string()))
+            Some(&Value::String("newer".to_string().into()))
         );
         assert_eq!(results[0].fields.len(), 3);
 
@@ -19781,9 +19780,9 @@ mod tests {
                     id.to_string(),
                     "logs".to_string(),
                     crate::document::Fields::from_iter([
-                        ("level".to_string(), Value::String(level.to_string())),
-                        ("message".to_string(), Value::String(message.to_string())),
-                        ("payload".to_string(), Value::String("x".repeat(64 * 1024))),
+                        ("level".to_string(), Value::String(level.to_string().into())),
+                        ("message".to_string(), Value::String(message.to_string().into())),
+                        ("payload".to_string(), Value::String("x".repeat(64 * 1024).into())),
                         ("ts".to_string(), Value::Integer(ts)),
                     ]),
                 ))
@@ -19808,7 +19807,7 @@ mod tests {
         assert_eq!(execution.documents[0].id, "l3");
         assert_eq!(
             execution.documents[0].get_field("message"),
-            Some(&Value::String("newer".to_string()))
+            Some(&Value::String("newer".to_string().into()))
         );
         assert!(!execution.documents[0].fields.contains_key("payload"));
 
@@ -19922,8 +19921,8 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("level".to_string(), Value::String(level.to_string())),
-                        ("message".to_string(), Value::String(message.to_string())),
+                        ("level".to_string(), Value::String(level.to_string().into())),
+                        ("message".to_string(), Value::String(message.to_string().into())),
                         ("ts".to_string(), Value::Integer(ts)),
                     ]),
                 ))
@@ -19957,8 +19956,8 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                Value::String("older".to_string()),
-                Value::String("newer".to_string())
+                Value::String("older".to_string().into()),
+                Value::String("newer".to_string().into())
             ]
         );
         let profile = execution.operator_profile.expect("union profile");
@@ -19987,10 +19986,10 @@ mod tests {
                 "e4".to_string(),
                 "events".to_string(),
                 crate::document::Fields::from_iter([
-                    ("level".to_string(), Value::String("error".to_string())),
+                    ("level".to_string(), Value::String("error".to_string().into())),
                     (
                         "message".to_string(),
-                        Value::String("transaction-local".to_string()),
+                        Value::String("transaction-local".to_string().into()),
                     ),
                     ("ts".to_string(), Value::Integer(40)),
                 ]),
@@ -20002,7 +20001,7 @@ mod tests {
         assert_eq!(transactional.documents.len(), 3);
         assert_eq!(
             transactional.documents[2].get_field("message"),
-            Some(&Value::String("transaction-local".to_string()))
+            Some(&Value::String("transaction-local".to_string().into()))
         );
         executor
             .store
@@ -20048,8 +20047,8 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("level".to_string(), Value::String(level.to_string())),
-                        ("message".to_string(), Value::String(id.to_string())),
+                        ("level".to_string(), Value::String(level.to_string().into())),
+                        ("message".to_string(), Value::String(id.to_string().into())),
                         ("ts".to_string(), Value::Integer(ts)),
                     ]),
                 ))
@@ -20079,8 +20078,8 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                Value::String("e2".to_string()),
-                Value::String("e3".to_string())
+                Value::String("e2".to_string().into()),
+                Value::String("e3".to_string().into())
             ]
         );
     }
@@ -20123,8 +20122,8 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("app".to_string(), Value::String(app.to_string())),
-                        ("message".to_string(), Value::String(id.to_string())),
+                        ("app".to_string(), Value::String(app.to_string().into())),
+                        ("message".to_string(), Value::String(id.to_string().into())),
                         ("timestamp".to_string(), Value::Integer(timestamp)),
                     ]),
                 ))
@@ -20231,8 +20230,8 @@ mod tests {
             "event-42".to_string(),
             "events".to_string(),
             crate::document::Fields::from_iter([
-                ("app".to_string(), Value::String("api".to_string())),
-                ("message".to_string(), Value::String("failed".to_string())),
+                ("app".to_string(), Value::String("api".to_string().into())),
+                ("message".to_string(), Value::String("failed".to_string().into())),
                 ("timestamp".to_string(), Value::Integer(42)),
             ]),
         );
@@ -20259,10 +20258,10 @@ mod tests {
         assert_eq!(projected.created_at, source.created_at);
         assert_eq!(projected.updated_at, source.updated_at);
         assert_eq!(projected.version, source.version);
-        assert_eq!(projected.fields.get("id"), Some(&Value::String(source.id)));
+        assert_eq!(projected.fields.get("id"), Some(&Value::String(source.id.into())));
         assert_eq!(
             projected.fields.get("schema"),
-            Some(&Value::String("events".to_string()))
+            Some(&Value::String("events".to_string().into()))
         );
         assert_eq!(
             projected.fields.get("created_at"),
@@ -20337,7 +20336,7 @@ mod tests {
                         ("environment".to_string(), Value::String("prod".into())),
                         ("level_rank".to_string(), Value::Integer(rank)),
                         ("occurred_at".to_string(), Value::Integer(occurred_at)),
-                        ("message".to_string(), Value::String(id.to_string())),
+                        ("message".to_string(), Value::String(id.to_string().into())),
                     ]),
                 ))
                 .unwrap();
@@ -20541,7 +20540,7 @@ mod tests {
         assert_eq!(inserted_doc.schema, "users");
         assert_eq!(
             inserted_doc.get_field("name"),
-            Some(&Value::String("David".to_string()))
+            Some(&Value::String("David".to_string().into()))
         );
         assert_eq!(inserted_doc.get_field("age"), Some(&Value::Integer(28)));
         assert_eq!(
@@ -20643,7 +20642,7 @@ mod tests {
         assert_eq!(updated_doc.get_field("age"), Some(&Value::Integer(31)));
         assert_eq!(
             updated_doc.get_field("name"),
-            Some(&Value::String("Alice".to_string()))
+            Some(&Value::String("Alice".to_string().into()))
         );
 
         // Verify document was updated in storage
@@ -20674,7 +20673,7 @@ mod tests {
         assert_eq!(deleted_doc.id, "user_2");
         assert_eq!(
             deleted_doc.get_field("name"),
-            Some(&Value::String("Bob".to_string()))
+            Some(&Value::String("Bob".to_string().into()))
         );
 
         // Verify document was deleted from storage
@@ -20745,7 +20744,7 @@ mod tests {
         // Check specific values
         let alice_doc = results
             .iter()
-            .find(|d| d.get_field("full_name") == Some(&Value::String("Alice".to_string())))
+            .find(|d| d.get_field("full_name") == Some(&Value::String("Alice".to_string().into())))
             .unwrap();
         assert_eq!(alice_doc.get_field("years"), Some(&Value::Integer(30)));
     }
@@ -20777,7 +20776,7 @@ mod tests {
         let names: Vec<String> = results
             .iter()
             .filter_map(|d| match d.get_field("name") {
-                Some(Value::String(name)) => Some(name.clone()),
+                Some(Value::String(name)) => Some(name.to_string()),
                 _ => None,
             })
             .collect();
@@ -20923,20 +20922,20 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut o1 = crate::document::Fields::default();
-        o1.insert("id".to_string(), Value::String("o1".to_string()));
-        o1.insert("user_id".to_string(), Value::String("u1".to_string()));
+        o1.insert("id".to_string(), Value::String("o1".to_string().into()));
+        o1.insert("user_id".to_string(), Value::String("u1".to_string().into()));
         o1.insert("amount".to_string(), Value::Float(320.0));
-        o1.insert("status".to_string(), Value::String("paid".to_string()));
+        o1.insert("status".to_string(), Value::String("paid".to_string().into()));
         let mut o2 = crate::document::Fields::default();
-        o2.insert("id".to_string(), Value::String("o2".to_string()));
-        o2.insert("user_id".to_string(), Value::String("u1".to_string()));
+        o2.insert("id".to_string(), Value::String("o2".to_string().into()));
+        o2.insert("user_id".to_string(), Value::String("u1".to_string().into()));
         o2.insert("amount".to_string(), Value::Float(120.0));
-        o2.insert("status".to_string(), Value::String("pending".to_string()));
+        o2.insert("status".to_string(), Value::String("pending".to_string().into()));
         let mut o3 = crate::document::Fields::default();
-        o3.insert("id".to_string(), Value::String("o3".to_string()));
-        o3.insert("user_id".to_string(), Value::String("u2".to_string()));
+        o3.insert("id".to_string(), Value::String("o3".to_string().into()));
+        o3.insert("user_id".to_string(), Value::String("u2".to_string().into()));
         o3.insert("amount".to_string(), Value::Float(80.0));
-        o3.insert("status".to_string(), Value::String("paid".to_string()));
+        o3.insert("status".to_string(), Value::String("paid".to_string().into()));
 
         executor
             .store
@@ -20978,7 +20977,7 @@ mod tests {
 
         let u1 = results
             .iter()
-            .find(|d| d.get_field("user_id") == Some(&Value::String("u1".to_string())))
+            .find(|d| d.get_field("user_id") == Some(&Value::String("u1".to_string().into())))
             .unwrap();
         assert_eq!(u1.get_field("total_orders"), Some(&Value::Integer(2)));
         assert_eq!(u1.get_field("total_amount"), Some(&Value::Float(440.0)));
@@ -20986,7 +20985,7 @@ mod tests {
 
         let u2 = results
             .iter()
-            .find(|d| d.get_field("user_id") == Some(&Value::String("u2".to_string())))
+            .find(|d| d.get_field("user_id") == Some(&Value::String("u2".to_string().into())))
             .unwrap();
         assert_eq!(u2.get_field("total_orders"), Some(&Value::Integer(1)));
         assert_eq!(u2.get_field("total_amount"), Some(&Value::Float(80.0)));
@@ -21089,21 +21088,21 @@ mod tests {
 
         let infra = results
             .iter()
-            .find(|d| d.get_field("team_id") == Some(&Value::String("team_infra".to_string())))
+            .find(|d| d.get_field("team_id") == Some(&Value::String("team_infra".to_string().into())))
             .expect("infra group");
         assert_eq!(
             infra.get_field("team_name"),
-            Some(&Value::String("Infra".to_string()))
+            Some(&Value::String("Infra".to_string().into()))
         );
         assert_eq!(infra.get_field("chunk_count"), Some(&Value::Integer(2)));
 
         let payments = results
             .iter()
-            .find(|d| d.get_field("team_id") == Some(&Value::String("team_payments".to_string())))
+            .find(|d| d.get_field("team_id") == Some(&Value::String("team_payments".to_string().into())))
             .expect("payments group");
         assert_eq!(
             payments.get_field("team_name"),
-            Some(&Value::String("Payments".to_string()))
+            Some(&Value::String("Payments".to_string().into()))
         );
         assert_eq!(payments.get_field("chunk_count"), Some(&Value::Integer(1)));
     }
@@ -21113,9 +21112,9 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut u1 = crate::document::Fields::default();
-        u1.insert("id".to_string(), Value::String("u1".to_string()));
+        u1.insert("id".to_string(), Value::String("u1".to_string().into()));
         let mut u2 = crate::document::Fields::default();
-        u2.insert("id".to_string(), Value::String("u2".to_string()));
+        u2.insert("id".to_string(), Value::String("u2".to_string().into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21134,11 +21133,11 @@ mod tests {
             .unwrap();
 
         let mut f1 = crate::document::Fields::default();
-        f1.insert("status".to_string(), Value::String("open".to_string()));
+        f1.insert("status".to_string(), Value::String("open".to_string().into()));
         let mut f2 = crate::document::Fields::default();
-        f2.insert("status".to_string(), Value::String("open".to_string()));
+        f2.insert("status".to_string(), Value::String("open".to_string().into()));
         let mut f3 = crate::document::Fields::default();
-        f3.insert("status".to_string(), Value::String("closed".to_string()));
+        f3.insert("status".to_string(), Value::String("closed".to_string().into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21180,9 +21179,9 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut c1 = crate::document::Fields::default();
-        c1.insert("id".to_string(), Value::String("c1".to_string()));
+        c1.insert("id".to_string(), Value::String("c1".to_string().into()));
         let mut c2 = crate::document::Fields::default();
-        c2.insert("id".to_string(), Value::String("c2".to_string()));
+        c2.insert("id".to_string(), Value::String("c2".to_string().into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21201,11 +21200,11 @@ mod tests {
             .unwrap();
 
         let mut f1 = crate::document::Fields::default();
-        f1.insert("company_id".to_string(), Value::String("c1".to_string()));
+        f1.insert("company_id".to_string(), Value::String("c1".to_string().into()));
         let mut f2 = crate::document::Fields::default();
-        f2.insert("company_id".to_string(), Value::String("c1".to_string()));
+        f2.insert("company_id".to_string(), Value::String("c1".to_string().into()));
         let mut f3 = crate::document::Fields::default();
-        f3.insert("company_id".to_string(), Value::String("c2".to_string()));
+        f3.insert("company_id".to_string(), Value::String("c2".to_string().into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21240,11 +21239,11 @@ mod tests {
 
         let r_c1 = results
             .iter()
-            .find(|d| d.get_field("id") == Some(&Value::String("c1".to_string())))
+            .find(|d| d.get_field("id") == Some(&Value::String("c1".to_string().into())))
             .expect("row c1");
         let r_c2 = results
             .iter()
-            .find(|d| d.get_field("id") == Some(&Value::String("c2".to_string())))
+            .find(|d| d.get_field("id") == Some(&Value::String("c2".to_string().into())))
             .expect("row c2");
 
         assert_eq!(r_c1.get_field("finding_count"), Some(&Value::Integer(2)));
@@ -21333,7 +21332,7 @@ mod tests {
             .store
             .put_document(&Document::new(
                 "companies".to_string(),
-                crate::document::Fields::from_iter([(String::from("id"), Value::String("c1".to_string()))]),
+                crate::document::Fields::from_iter([(String::from("id"), Value::String("c1".to_string().into()))]),
             ))
             .unwrap();
 
@@ -21393,7 +21392,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         let top_id = results[0].get_field("id").cloned();
-        assert_eq!(top_id, Some(Value::String("p1".to_string())));
+        assert_eq!(top_id, Some(Value::String("p1".to_string().into())));
         assert!(results[0].get_field("_score").is_some());
     }
 
@@ -21485,7 +21484,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].get_field("id"),
-            Some(&Value::String("chunk_1".to_string()))
+            Some(&Value::String("chunk_1".to_string().into()))
         );
     }
 
@@ -21587,7 +21586,7 @@ mod tests {
         assert_eq!(prefiltered.len(), 1);
         assert_eq!(
             prefiltered[0].get_field("id"),
-            Some(&Value::String("chunk_1".to_string()))
+            Some(&Value::String("chunk_1".to_string().into()))
         );
     }
 
@@ -21662,7 +21661,7 @@ mod tests {
         assert_eq!(prefiltered.len(), 1);
         assert_eq!(
             prefiltered[0].get_field("id"),
-            Some(&Value::String("f1".to_string()))
+            Some(&Value::String("f1".to_string().into()))
         );
     }
 

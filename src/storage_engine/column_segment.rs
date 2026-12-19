@@ -553,7 +553,7 @@ impl TypedSegment {
             let value = match column.cell(row)? {
                 TypedCell::Missing => continue,
                 TypedCell::Null => Value::Null,
-                TypedCell::String(value) => Value::String(value.to_owned()),
+                TypedCell::String(value) => Value::String(value.to_owned().into()),
                 TypedCell::Integer(value) => Value::Integer(value),
                 TypedCell::Float(value) => Value::Float(value),
                 TypedCell::Boolean(value) => Value::Boolean(value),
@@ -1763,7 +1763,7 @@ mod tests {
                         crate::document::Fields::from_iter([
                             (
                                 "message".into(),
-                                Value::String("repeated stack frame".repeat(8)),
+                                Value::String("repeated stack frame".repeat(8).into()),
                             ),
                             ("level".into(), Value::Integer(50)),
                         ]),

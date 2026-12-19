@@ -65,7 +65,7 @@ fn document(collection: &str, id: &str, row: &Row) -> Document {
         collection.to_string(),
         Fields::from_iter([
             ("n".to_string(), Value::Integer(row.0)),
-            ("pad".to_string(), Value::String(row.1.clone())),
+            ("pad".to_string(), Value::String(row.1.clone().into())),
         ]),
     )
 }
@@ -171,7 +171,7 @@ fn read(store: &RustStore) -> Result<Rows, String> {
                 other => return Err(format!("{collection}/{} has pad = {other:?}", document.id)),
             };
             if rows
-                .insert((collection.to_string(), document.id.clone()), (n, pad))
+                .insert((collection.to_string(), document.id.clone()), (n, pad.to_string()))
                 .is_some()
             {
                 return Err(format!("{collection}/{} is there twice", document.id));

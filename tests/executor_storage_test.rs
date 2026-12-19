@@ -30,7 +30,7 @@ fn test_basic_query_with_zig_storage() {
 
     // Create test documents
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
     fields.insert("age".to_string(), Value::Integer(30));
     let doc = Document::new("users".to_string(), fields);
     executor.store().put_document(&doc).unwrap();
@@ -40,7 +40,7 @@ fn test_basic_query_with_zig_storage() {
     let results = executor.execute_query(&query).unwrap();
 
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("name"), Some(&Value::String("Alice".to_string())));
+    assert_eq!(results[0].get_field("name"), Some(&Value::String("Alice".to_string().into())));
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn test_insert_with_zig_storage() {
     assert_eq!(results.len(), 1);
     let inserted_doc = &results[0];
     assert_eq!(inserted_doc.schema, "users");
-    assert_eq!(inserted_doc.get_field("name"), Some(&Value::String("Bob".to_string())));
+    assert_eq!(inserted_doc.get_field("name"), Some(&Value::String("Bob".to_string().into())));
     assert_eq!(inserted_doc.get_field("age"), Some(&Value::Integer(25)));
 
     // Verify document was stored
@@ -68,7 +68,7 @@ fn test_update_with_zig_storage() {
 
     // Create initial document
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String("Charlie".to_string()));
+    fields.insert("name".to_string(), Value::String("Charlie".to_string().into()));
     fields.insert("age".to_string(), Value::Integer(35));
     let doc = Document::new("users".to_string(), fields);
     executor.store().put_document(&doc).unwrap();
@@ -91,7 +91,7 @@ fn test_delete_with_zig_storage() {
 
     // Create initial document
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String("David".to_string()));
+    fields.insert("name".to_string(), Value::String("David".to_string().into()));
     let doc = Document::new("users".to_string(), fields);
     let doc_id = doc.id.clone();
     executor.store().put_document(&doc).unwrap();
@@ -114,9 +114,9 @@ fn test_select_projection_with_zig_storage() {
     // Create test documents
     for i in 0..3 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         fields.insert("age".to_string(), Value::Integer(20 + i));
-        fields.insert("email".to_string(), Value::String(format!("user{}@example.com", i)));
+        fields.insert("email".to_string(), Value::String(format!("user{}@example.com", i).into()));
         let doc = Document::new("users".to_string(), fields);
         executor.store().put_document(&doc).unwrap();
     }
@@ -140,7 +140,7 @@ fn test_aggregation_with_zig_storage() {
     // Create test documents
     for i in 0..5 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         fields.insert("score".to_string(), Value::Integer(10 * (i + 1)));
         let doc = Document::new("users".to_string(), fields);
         executor.store().put_document(&doc).unwrap();
@@ -175,7 +175,7 @@ fn test_sorting_with_zig_storage() {
     let ages = vec![35, 25, 30, 40, 20];
     for (i, age) in ages.iter().enumerate() {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         fields.insert("age".to_string(), Value::Integer(*age));
         let doc = Document::new("users".to_string(), fields);
         executor.store().put_document(&doc).unwrap();
@@ -201,7 +201,7 @@ fn test_limit_with_zig_storage() {
     // Create test documents
     for i in 0..10 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         let doc = Document::new("users".to_string(), fields);
         executor.store().put_document(&doc).unwrap();
     }
@@ -220,7 +220,7 @@ fn test_complex_query_with_zig_storage() {
     // Create test documents
     for i in 0..10 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         fields.insert("age".to_string(), Value::Integer(20 + i));
         fields.insert("active".to_string(), Value::Boolean(i % 2 == 0));
         let doc = Document::new("users".to_string(), fields);
@@ -272,7 +272,7 @@ fn test_concurrent_queries_with_zig_storage() {
     // Pre-populate with documents
     for i in 0..100 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("User{}", i)));
+        fields.insert("name".to_string(), Value::String(format!("User{}", i).into()));
         fields.insert("value".to_string(), Value::Integer(i));
         let doc = Document::new("users".to_string(), fields);
         storage.put_document(&doc).unwrap();
@@ -306,7 +306,7 @@ fn test_memory_efficiency_with_zig_storage() {
     for i in 0..1000 {
         let mut fields = owl_db::Fields::default();
         fields.insert("id".to_string(), Value::Integer(i));
-        fields.insert("data".to_string(), Value::String(format!("Data{}", i)));
+        fields.insert("data".to_string(), Value::String(format!("Data{}", i).into()));
         let doc = Document::new("items".to_string(), fields);
         executor.store().put_document(&doc).unwrap();
     }
@@ -326,7 +326,7 @@ fn test_null_handling_with_zig_storage() {
 
     // Create document with null field
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
     fields.insert("email".to_string(), Value::Null);
     let doc = Document::new("users".to_string(), fields);
     executor.store().put_document(&doc).unwrap();
@@ -355,7 +355,7 @@ fn test_error_handling_with_zig_storage() {
 
     // Test invalid field access
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
     let doc = Document::new("users".to_string(), fields);
     executor.store().put_document(&doc).unwrap();
 

@@ -2783,7 +2783,7 @@ mod tests {
     fn event(number: i64) -> Document {
         let mut event = Document::with_id(format!("event-{number:05}"), "events".to_string(), Fields::default());
         event.fields.insert("code".into(), Value::Integer(number));
-        event.fields.insert("note".into(), Value::String(format!("note {number} {}", "x".repeat(200))));
+        event.fields.insert("note".into(), Value::String(format!("note {number} {}", "x".repeat(200)).into()));
         event
     }
 

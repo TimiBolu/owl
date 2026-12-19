@@ -54,9 +54,9 @@ impl Db {
         self.rows(query)
             .iter()
             .map(|row| match row.get_field(field) {
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Null) | None => "null".to_string(),
-                Some(other) => other.to_string_repr(),
+                Some(Value::String(text)) => text.to_string(),
+                Some(Value::Null) | None => "null".to_string().into(),
+                Some(other) => other.to_string_repr().into(),
             })
             .collect()
     }
@@ -123,9 +123,9 @@ fn a_vector_is_kept_packed_however_it_is_written_and_survives_a_reopen() {
     assert_eq!(db.value(r#"docs.where { .id == "d2" }.select { embedding }"#), vector(&[0.9, 0.1, 0.0]));
     // Written as documents, as a server does from JSON: whole numbers too.
     let mut fields = owl_db::Fields::default();
-    fields.insert("id".to_string(), Value::String("d6".to_string()));
-    fields.insert("owner".to_string(), Value::String("a".to_string()));
-    fields.insert("kind".to_string(), Value::String("x".to_string()));
+    fields.insert("id".to_string(), Value::String("d6".to_string().into()));
+    fields.insert("owner".to_string(), Value::String("a".to_string().into()));
+    fields.insert("kind".to_string(), Value::String("x".to_string().into()));
     fields.insert("embedding".to_string(), Value::List(vec![Value::Integer(0), Value::Float(0.5), Value::Integer(1)]));
     db.executor.insert_documents("docs", vec![fields]).unwrap();
     assert_eq!(db.value(r#"docs.where { .id == "d6" }.select { embedding }"#), vector(&[0.0, 0.5, 1.0]));
@@ -153,9 +153,9 @@ fn what_is_not_a_vector_of_the_declared_length_is_refused() {
     // A number a vector cannot hold: not finite, or too large for 32 bits.
     for number in [f64::NAN, f64::INFINITY, 1e40] {
         let mut fields = owl_db::Fields::default();
-        fields.insert("id".to_string(), Value::String("bad".to_string()));
-        fields.insert("owner".to_string(), Value::String("a".to_string()));
-        fields.insert("kind".to_string(), Value::String("x".to_string()));
+        fields.insert("id".to_string(), Value::String("bad".to_string().into()));
+        fields.insert("owner".to_string(), Value::String("a".to_string().into()));
+        fields.insert("kind".to_string(), Value::String("x".to_string().into()));
         fields.insert(
             "embedding".to_string(),
             Value::List(vec![Value::Float(1.0), Value::Float(number), Value::Float(0.0)]),
@@ -223,7 +223,7 @@ fn a_vector_still_reads_as_the_list_of_its_numbers() {
     let db = library();
     let d2 = |expression: &str| db.value(&format!(r#"docs.where {{ .id == "d2" }}.select {{ v: {expression} }}"#));
     assert_eq!(d2("length(.embedding)"), Value::Integer(3));
-    assert_eq!(d2("type_of(.embedding)"), Value::String("Vector".to_string()));
+    assert_eq!(d2("type_of(.embedding)"), Value::String("Vector".to_string().into()));
     assert!(matches!(d2(".embedding[0]"), Value::Float(first) if close(first, 0.9)));
     assert!(matches!(d2(".embedding[-1]"), Value::Float(last) if last == 0.0));
     assert!(matches!(d2(".embedding[0:2]"), Value::List(cut) if cut.len() == 2));
@@ -335,9 +335,9 @@ fn a_vector_stored_as_a_list_before_vectors_were_packed_is_still_found() {
     // A row as an earlier build stored it: the embedding a list of numbers.
     let owner = db.rows(r#"docs.where { .id == "d1" }"#)[0].fields["owner"].clone();
     let mut fields = owl_db::Fields::default();
-    fields.insert("id".to_string(), Value::String("old".to_string()));
+    fields.insert("id".to_string(), Value::String("old".to_string().into()));
     fields.insert("owner".to_string(), owner);
-    fields.insert("kind".to_string(), Value::String("x".to_string()));
+    fields.insert("kind".to_string(), Value::String("x".to_string().into()));
     fields.insert(
         "embedding".to_string(),
         Value::List(vec![Value::Float(0.95), Value::Float(0.05), Value::Float(0.0)]),
@@ -469,9 +469,9 @@ fn what_twenty_thousand_vectors_cost() {
     };
     let row_of = |row: usize| {
         let mut fields = owl_db::Fields::default();
-        fields.insert("id".to_string(), Value::String(format!("d{row:06}")));
+        fields.insert("id".to_string(), Value::String(format!("d{row:06}").into()));
         let kind = if row % 10 == 0 { "rare" } else { "common" };
-        fields.insert("kind".to_string(), Value::String(kind.to_string()));
+        fields.insert("kind".to_string(), Value::String(kind.to_string().into()));
         fields.insert(
             "embedding".to_string(),
             Value::List(vector_of(row as u64).iter().map(|number| Value::Float(f64::from(*number))).collect()),
@@ -636,8 +636,8 @@ fn clumps() -> Db {
     let owners: Vec<owl_db::Fields> = (0..OWNERS)
         .map(|owner| {
             let mut fields = owl_db::Fields::default();
-            fields.insert("id".to_string(), Value::String(format!("o{owner:02}")));
-            fields.insert("name".to_string(), Value::String(format!("Owner {owner}")));
+            fields.insert("id".to_string(), Value::String(format!("o{owner:02}").into()));
+            fields.insert("name".to_string(), Value::String(format!("Owner {owner}").into()));
             fields
         })
         .collect();
@@ -668,9 +668,9 @@ fn clump_vector(row: usize) -> Vec<f32> {
 
 fn clump_row(row: usize) -> owl_db::Fields {
     let mut fields = owl_db::Fields::default();
-    fields.insert("id".to_string(), Value::String(format!("d{row:05}")));
-    fields.insert("kind".to_string(), Value::String(if row % 2 == 0 { "even" } else { "odd" }.to_string()));
-    fields.insert("owner".to_string(), Value::String(format!("o{:02}", row % OWNERS)));
+    fields.insert("id".to_string(), Value::String(format!("d{row:05}").into()));
+    fields.insert("kind".to_string(), Value::String(if row % 2 == 0 { "even" } else { "odd" }.to_string().into()));
+    fields.insert("owner".to_string(), Value::String(format!("o{:02}", row % OWNERS).into()));
     fields.insert(
         "embedding".to_string(),
         Value::List(clump_vector(row).iter().map(|number| Value::Float(f64::from(*number))).collect()),
@@ -1191,7 +1191,7 @@ fn what_the_index_finds_among_real_vectors() {
             .map(|(at, vector)| {
                 let mut fields = owl_db::Fields::default();
                 // The id is the vector's place in the file, as the truth names it.
-                fields.insert("id".to_string(), Value::String(format!("{:05}", chunk.0 * 1000 + at)));
+                fields.insert("id".to_string(), Value::String(format!("{:05}", chunk.0 * 1000 + at).into()));
                 fields.insert(
                     "descriptor".to_string(),
                     Value::List(vector.iter().map(|number| Value::Float(f64::from(*number))).collect()),

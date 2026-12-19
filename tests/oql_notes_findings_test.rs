@@ -84,7 +84,7 @@ fn a_search_with_no_vector_finds_nothing_and_one_on_a_missing_field_is_a_mistake
     let search = r#"notes.nearest { field: .embedding, query: $q, metric: "cosine", k: 2 }"#;
     let along_first = Value::List(vec![Value::Float(1.0), Value::Float(0.0), Value::Float(0.0)]);
     let found = db.try_rows(search, &[("q", along_first.clone())]).unwrap();
-    assert_eq!(found[0].get_field("id"), Some(&Value::String("a".to_string())));
+    assert_eq!(found[0].get_field("id"), Some(&Value::String("a".into())));
 
     // No vector to compare with: nothing is near it. With a filter first,
     // and as a nested query, the same.
@@ -96,7 +96,7 @@ fn a_search_with_no_vector_finds_nothing_and_one_on_a_missing_field_is_a_mistake
 
     // What is not a vector at all is still refused, and the message says
     // which part of the search it was.
-    let refused = db.try_rows(search, &[("q", Value::String("near".to_string()))]).unwrap_err();
+    let refused = db.try_rows(search, &[("q", Value::String("near".into()))]).unwrap_err();
     assert!(refused.contains("nearest.query"), "{refused}");
 
     // A field that is not there used to be a search of nothing.

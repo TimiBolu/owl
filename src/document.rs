@@ -237,10 +237,130 @@ impl Document {
     }
 }
 
+/// The text of a string value. Copying a row copies a count, not the text.
+/// It reads, compares, hashes and serializes as a `str` does.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Text(std::sync::Arc<str>);
+
+impl Text {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, formatter)
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self(text.into())
+    }
+}
+
+impl From<&String> for Text {
+    fn from(text: &String) -> Self {
+        Self(text.as_str().into())
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+impl From<std::borrow::Cow<'_, str>> for Text {
+    fn from(text: std::borrow::Cow<'_, str>) -> Self {
+        Self(text.as_ref().into())
+    }
+}
+
+impl From<Text> for String {
+    fn from(text: Text) -> Self {
+        text.0.to_string()
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Text {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<Text> for String {
+    fn eq(&self, other: &Text) -> bool {
+        self.as_str() == &*other.0
+    }
+}
+
+impl PartialEq<Text> for &str {
+    fn eq(&self, other: &Text) -> bool {
+        *self == &*other.0
+    }
+}
+
+impl PartialEq<Text> for str {
+    fn eq(&self, other: &Text) -> bool {
+        self == &*other.0
+    }
+}
+
+impl Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Value types supported in OQL documents
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Value {
-    String(String),
+    String(Text),
     Integer(i64),
     Float(f64),
     Boolean(bool),
@@ -331,7 +451,7 @@ impl Value {
     /// Convert value to string representation
     pub fn to_string_repr(&self) -> String {
         match self {
-            Value::String(s) => s.clone(),
+            Value::String(s) => s.to_string(),
             Value::Integer(i) => i.to_string(),
             Value::Float(f) => f.to_string(),
             Value::Boolean(b) => b.to_string(),
@@ -416,13 +536,13 @@ impl Value {
 
 impl From<String> for Value {
     fn from(s: String) -> Self {
-        Value::String(s)
+        Value::String(s.into())
     }
 }
 
 impl From<&str> for Value {
     fn from(s: &str) -> Self {
-        Value::String(s.to_string())
+        Value::String(s.to_string().into())
     }
 }
 
@@ -463,7 +583,7 @@ mod tests {
     #[test]
     fn test_document_creation() {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String("Alice".to_string()));
+        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
         fields.insert("age".to_string(), Value::Integer(30));
 
         let doc = Document::new("users".to_string(), fields);
@@ -471,7 +591,7 @@ mod tests {
         assert_eq!(doc.schema, "users");
         assert_eq!(
             doc.get_field("name"),
-            Some(&Value::String("Alice".to_string()))
+            Some(&Value::String("Alice".to_string().into()))
         );
         assert_eq!(doc.get_field("age"), Some(&Value::Integer(30)));
         assert!(!doc.id.is_empty());
@@ -480,7 +600,7 @@ mod tests {
     #[test]
     fn test_document_update() {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String("Alice".to_string()));
+        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
 
         let mut doc = Document::new("users".to_string(), fields);
         let original_updated_at = doc.updated_at;
@@ -495,7 +615,7 @@ mod tests {
 
     #[test]
     fn test_value_type_names() {
-        assert_eq!(Value::String("test".to_string()).type_name(), "String");
+        assert_eq!(Value::String("test".to_string().into()).type_name(), "String");
         assert_eq!(Value::Integer(42).type_name(), "Integer");
         assert_eq!(Value::Float(3.14).type_name(), "Float");
         assert_eq!(Value::Boolean(true).type_name(), "Boolean");
@@ -507,7 +627,7 @@ impl Value {
     /// Convert Value to clean JSON without type wrappers
     pub fn to_clean_json(&self) -> serde_json::Value {
         match self {
-            Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::String(s) => serde_json::Value::String(s.to_string()),
             Value::Integer(i) => serde_json::Value::Number(serde_json::Number::from(*i)),
             Value::Float(f) => serde_json::Number::from_f64(*f)
                 .map(serde_json::Value::Number)

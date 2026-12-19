@@ -1096,8 +1096,8 @@ impl Server {
     /// it is kept if and only if the write it answers is.
     fn keep(&self, key: &str, asked: &str, answer: &Json) -> Result<(), Failure> {
         let mut fields = owl_db::Fields::default();
-        fields.insert("asked".to_string(), Value::String(asked.to_string()));
-        fields.insert("answer".to_string(), Value::String(answer.to_string()));
+        fields.insert("asked".to_string(), Value::String(asked.to_string().into()));
+        fields.insert("answer".to_string(), Value::String(answer.to_string().into()));
         fields.insert("at".to_string(), Value::Integer(now_seconds()));
         let mut record = owl_db::Document::new(REQUESTS.to_string(), fields);
         record.id = key.to_string();
@@ -1641,7 +1641,7 @@ fn from_json(value: &Json) -> Result<Value, Failure> {
     Ok(match value {
         Json::Null => Value::Null,
         Json::Bool(value) => Value::Boolean(*value),
-        Json::String(value) => Value::String(value.clone()),
+        Json::String(value) => Value::String(value.clone().into()),
         Json::Number(number) => match (number.as_i64(), number.as_f64()) {
             (Some(integer), _) => Value::Integer(integer),
             (None, Some(float)) => Value::Float(float),
@@ -1663,7 +1663,7 @@ fn from_json_owned(value: Json) -> Result<Value, Failure> {
     Ok(match value {
         Json::Null => Value::Null,
         Json::Bool(value) => Value::Boolean(value),
-        Json::String(value) => Value::String(value),
+        Json::String(value) => Value::String(value.into()),
         Json::Number(number) => match (number.as_i64(), number.as_f64()) {
             (Some(integer), _) => Value::Integer(integer),
             (None, Some(float)) => Value::Float(float),

@@ -24,7 +24,7 @@ fn item(number: usize, value: i64) -> Document {
         "items".to_string(),
         Fields::from_iter([
             ("n".to_string(), Value::Integer(value)),
-            ("name".to_string(), Value::String(format!("name {number}"))),
+            ("name".to_string(), Value::String(format!("name {number}").into())),
         ]),
     )
 }
@@ -38,7 +38,7 @@ fn note(number: usize, value: i64) -> Document {
             ("n".to_string(), Value::Integer(value)),
             (
                 "tags".to_string(),
-                Value::List(vec![Value::String(format!("tag-{}", number % 7))]),
+                Value::List(vec![Value::String(format!("tag-{}", number % 7).into())]),
             ),
         ]),
     )

@@ -71,7 +71,7 @@ fn json_to_value(raw: &serde_json::Value) -> Result<Value, String> {
                 Err("Unsupported JSON number".to_string())
             }
         }
-        serde_json::Value::String(s) => Ok(Value::String(s.clone())),
+        serde_json::Value::String(s) => Ok(Value::String(s.clone().into())),
         serde_json::Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -563,7 +563,7 @@ fn coerce_json_value_to_field_type(
     match field_type {
         FieldType::String => value
             .as_str()
-            .map(|s| Value::String(s.to_string()))
+            .map(|s| Value::String(s.to_string().into()))
             .ok_or_else(|| "Expected string".to_string()),
         FieldType::Integer => {
             if let Some(v) = value.as_i64() {
@@ -1808,7 +1808,7 @@ pub fn duplicate_document(
     let mut fields = source.fields.clone();
     if let Some(Value::String(id_value)) = fields.get_mut("id") {
         let suffix = Utc::now().timestamp_millis();
-        *id_value = format!("{}_copy_{}", id_value, suffix);
+        *id_value = format!("{}_copy_{}", id_value, suffix).into();
     }
 
     let duplicated = Document::new(source.schema.to_string(), fields);

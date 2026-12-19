@@ -28,7 +28,7 @@ fn setup_store(seed_rows: usize) -> (TempDir, Arc<RustStore>) {
                     format!("item-{i}"),
                     "items".to_string(),
                     owl_db::Fields::from_iter([
-                        ("name".to_string(), Value::String(format!("name-{i}"))),
+                        ("name".to_string(), Value::String(format!("name-{i}").into())),
                         ("counter".to_string(), Value::Integer(i as i64)),
                     ]),
                 )
@@ -72,7 +72,7 @@ fn run_writes(threads: usize, ops_per_thread: usize) {
                         format!("t{tid}-{i}"),
                         "items".to_string(),
                         owl_db::Fields::from_iter([
-                            ("name".to_string(), Value::String("payload".to_string())),
+                            ("name".to_string(), Value::String("payload".to_string().into())),
                             ("counter".to_string(), Value::Integer(i as i64)),
                         ]),
                     );
@@ -175,7 +175,7 @@ fn run_mixed(threads: usize, duration: Duration) {
                             format!("m-{tid}-{writes}"),
                             "items".to_string(),
                             owl_db::Fields::from_iter([
-                                ("name".to_string(), Value::String("mixed".to_string())),
+                                ("name".to_string(), Value::String("mixed".to_string().into())),
                                 ("counter".to_string(), Value::Integer(writes as i64)),
                             ]),
                         );

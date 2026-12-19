@@ -1051,7 +1051,7 @@ impl IndexScanExec {
 
     fn literal_to_value(literal: &crate::parser::Literal) -> crate::document::Value {
         match literal {
-            crate::parser::Literal::String(value) => crate::document::Value::String(value.clone()),
+            crate::parser::Literal::String(value) => crate::document::Value::String(value.clone().into()),
             crate::parser::Literal::Integer(value) => crate::document::Value::Integer(*value),
             crate::parser::Literal::Float(value) => crate::document::Value::Float(*value),
             crate::parser::Literal::Boolean(value) => crate::document::Value::Boolean(*value),
@@ -1417,12 +1417,12 @@ mod tests {
         );
 
         let mut profile1 = crate::document::Fields::default();
-        profile1.insert("country".to_string(), Value::String("NG".to_string()));
+        profile1.insert("country".to_string(), Value::String("NG".to_string().into()));
         let mut d1 = crate::document::Fields::default();
         d1.insert("profile".to_string(), Value::Object(profile1));
 
         let mut profile2 = crate::document::Fields::default();
-        profile2.insert("country".to_string(), Value::String("US".to_string()));
+        profile2.insert("country".to_string(), Value::String("US".to_string().into()));
         let mut d2 = crate::document::Fields::default();
         d2.insert("profile".to_string(), Value::Object(profile2));
 
@@ -1508,12 +1508,12 @@ mod tests {
             .expect("persist scalar index metadata");
 
         let mut profile1 = crate::document::Fields::default();
-        profile1.insert("country".to_string(), Value::String("NG".to_string()));
+        profile1.insert("country".to_string(), Value::String("NG".to_string().into()));
         let mut d1 = crate::document::Fields::default();
         d1.insert("profile".to_string(), Value::Object(profile1));
 
         let mut profile2 = crate::document::Fields::default();
-        profile2.insert("country".to_string(), Value::String("US".to_string()));
+        profile2.insert("country".to_string(), Value::String("US".to_string().into()));
         let mut d2 = crate::document::Fields::default();
         d2.insert("profile".to_string(), Value::Object(profile2));
 
@@ -1914,7 +1914,7 @@ mod tests {
                     "events".into(),
                     crate::document::Fields::from_iter([
                         ("level".into(), Value::String("error".into())),
-                        ("large_payload".into(), Value::String("x".repeat(1024))),
+                        ("large_payload".into(), Value::String("x".repeat(1024).into())),
                     ]),
                 ))
                 .unwrap();

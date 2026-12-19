@@ -14,7 +14,7 @@ use std::sync::Arc;
 fn create_test_document(schema: &str, id: &str, value: i64, category: &str) -> Document {
     let mut fields = owl_db::Fields::default();
     fields.insert("value".to_string(), Value::Integer(value));
-    fields.insert("category".to_string(), Value::String(category.to_string()));
+    fields.insert("category".to_string(), Value::String(category.to_string().into()));
     
     Document::with_id(
         id.to_string(),

@@ -298,8 +298,8 @@ async fn many_old_answers_are_forgotten_and_the_new_ones_kept() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let record = |key: String, at: i64| {
         let mut fields = Fields::default();
-        fields.insert("asked".to_string(), Owl::String("0".repeat(64)));
-        fields.insert("answer".to_string(), Owl::String(r#"{"rows":[]}"#.to_string()));
+        fields.insert("asked".to_string(), Owl::String("0".repeat(64).into()));
+        fields.insert("answer".to_string(), Owl::String(r#"{"rows":[]}"#.to_string().into()));
         fields.insert("at".to_string(), Owl::Integer(at));
         let mut record = Document::new("_owl_requests".to_string(), fields);
         record.id = key;

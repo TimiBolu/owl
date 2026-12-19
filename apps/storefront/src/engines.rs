@@ -114,7 +114,7 @@ impl Owl {
     /// field values, which it types, validates and commits with one durable
     /// write. This is what SQLite's prepared statements are compared with.
     pub fn load(&self, data: &Dataset) -> Result<()> {
-        let text = |value: &str| Value::String(value.to_string());
+        let text = |value: &str| Value::String(value.to_string().into());
         let roots: Vec<_> = data.categories.iter().filter(|c| c.parent.is_none()).collect();
         let leaves: Vec<_> = data.categories.iter().filter(|c| c.parent.is_some()).collect();
         self.insert("categories", &roots, |c| {

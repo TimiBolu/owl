@@ -67,7 +67,7 @@ impl Db {
         self.table(query, &["id"])
             .into_iter()
             .map(|row| match &row[0] {
-                Value::String(id) => id.clone(),
+                Value::String(id) => id.to_string(),
                 other => panic!("row has no string id: {other:?}"),
             })
             .collect()
@@ -81,7 +81,7 @@ impl Db {
 }
 
 fn text(value: &str) -> Value {
-    Value::String(value.to_string())
+    Value::String(value.to_string().into())
 }
 
 fn int(value: i64) -> Value {
@@ -379,7 +379,7 @@ fn a_walk_from_one_row_gives_every_row_it_reaches() {
     assert_eq!(ids(rows[1].get_field("above")), ["b", "a"]);
     // `first()` after the walk is one row again; before it, it is not.
     let rows = db.try_rows("staff.where { .id == \"e\" }.select { nearest: .boss.walk(.boss).first().id, far: .boss.walk(.boss).select { id }.first() }").unwrap();
-    assert_eq!(rows[0].get_field("nearest"), Some(&Value::String("b".to_string())));
+    assert_eq!(rows[0].get_field("nearest"), Some(&Value::String("b".to_string().into())));
     assert!(matches!(rows[0].get_field("far"), Some(Value::Object(_))));
 }
 

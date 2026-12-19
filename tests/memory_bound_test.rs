@@ -63,8 +63,8 @@ fn listed(number: usize) -> Document {
             (
                 "tags".to_string(),
                 Value::List(vec![
-                    Value::String("one".to_string()),
-                    Value::String(format!("tag-{}", number % 7)),
+                    Value::String("one".to_string().into()),
+                    Value::String(format!("tag-{}", number % 7).into()),
                 ]),
             ),
         ]),
@@ -78,7 +78,7 @@ fn plain(number: usize) -> Document {
         "items".to_string(),
         Fields::from_iter([
             ("n".to_string(), Value::Integer(number as i64)),
-            ("name".to_string(), Value::String(format!("name {number}"))),
+            ("name".to_string(), Value::String(format!("name {number}").into())),
         ]),
     )
 }

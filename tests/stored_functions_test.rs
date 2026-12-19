@@ -187,7 +187,7 @@ fn a_stored_function_that_cannot_be_read_says_so() {
         .unwrap();
         damaged
             .fields
-            .insert("definition".to_string(), Value::String("{ \"not\": \"a function\" }".to_string()));
+            .insert("definition".to_string(), Value::String("{ \"not\": \"a function\" }".into()));
         store.put_document(&damaged).unwrap();
     }
     let store = open(&path);

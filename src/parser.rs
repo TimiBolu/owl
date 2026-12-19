@@ -8136,7 +8136,7 @@ pub fn bind_parameters(
     fn literal(value: &crate::document::Value) -> Result<Expression, String> {
         use crate::document::Value;
         Ok(match value {
-            Value::String(text) => Expression::Literal(Literal::String(text.clone())),
+            Value::String(text) => Expression::Literal(Literal::String(text.to_string())),
             Value::Integer(integer) => Expression::Literal(Literal::Integer(*integer)),
             Value::Float(float) => Expression::Literal(Literal::Float(*float)),
             Value::Boolean(boolean) => Expression::Literal(Literal::Boolean(*boolean)),

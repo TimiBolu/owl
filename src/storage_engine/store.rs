@@ -11120,8 +11120,8 @@ fn document_index_value(document: &Document, path: &str) -> Option<Value> {
             .then(|| Value::Integer(crate::geo::cell(latitude, longitude)));
     }
     match normalized {
-        "id" => return Some(Value::String(document.id.clone())),
-        "schema" => return Some(Value::String(document.schema.to_string())),
+        "id" => return Some(Value::String(document.id.clone().into())),
+        "schema" => return Some(Value::String(document.schema.to_string().into())),
         "created_at" => return Some(Value::DateTime(document.created_at)),
         "updated_at" => return Some(Value::DateTime(document.updated_at)),
         "version" => return i64::try_from(document.version).ok().map(Value::Integer),
@@ -12389,7 +12389,7 @@ fn typed_cell_less(left: TypedCell<'_>, right: &Value) -> bool {
                 == Some(std::cmp::Ordering::Less)
         }
         (TypedCell::String(a), Value::DateTime(_)) => {
-            crate::value_semantics::compare(&Value::String(a.to_string()), right)
+            crate::value_semantics::compare(&Value::String(a.to_string().into()), right)
                 == Some(std::cmp::Ordering::Less)
         }
         (TypedCell::Boolean(a), Value::Boolean(b)) => !a && *b,
@@ -12406,7 +12406,7 @@ fn typed_value_less(left: &Value, right: TypedCell<'_>) -> bool {
         (Value::String(a), TypedCell::String(b)) => a.as_str() < b,
         (Value::DateTime(a), TypedCell::DateTime(b)) => *a < b,
         (Value::DateTime(_), TypedCell::String(b)) => {
-            crate::value_semantics::compare(left, &Value::String(b.to_string()))
+            crate::value_semantics::compare(left, &Value::String(b.to_string().into()))
                 == Some(std::cmp::Ordering::Less)
         }
         (Value::String(_), TypedCell::DateTime(b)) => {
@@ -12665,7 +12665,7 @@ fn borrowed_value_less(left: &BorrowedRecordValue<'_>, right: &Value) -> bool {
         (BorrowedRecordValue::Float(a), Value::Integer(b)) => *a < (*b as f64),
         (BorrowedRecordValue::String(a), Value::String(b)) => *a < b.as_str(),
         (BorrowedRecordValue::DateTime(a), Value::DateTime(b)) => a < b,
-        (BorrowedRecordValue::DateTime(a), Value::String(b)) => a.to_rfc3339() < *b,
+        (BorrowedRecordValue::DateTime(a), Value::String(b)) => a.to_rfc3339() < (*b).to_string(),
         (BorrowedRecordValue::String(a), Value::DateTime(b)) => *a < b.to_rfc3339().as_str(),
         (BorrowedRecordValue::Boolean(a), Value::Boolean(b)) => !a && *b,
         (BorrowedRecordValue::Owned(a), b) => {
@@ -12685,7 +12685,7 @@ fn scan_owned_value_less(left: &Value, right: &BorrowedRecordValue<'_>) -> bool 
         (Value::String(a), BorrowedRecordValue::String(b)) => a.as_str() < *b,
         (Value::DateTime(a), BorrowedRecordValue::DateTime(b)) => a < b,
         (Value::DateTime(a), BorrowedRecordValue::String(b)) => a.to_rfc3339().as_str() < *b,
-        (Value::String(a), BorrowedRecordValue::DateTime(b)) => *a < b.to_rfc3339(),
+        (Value::String(a), BorrowedRecordValue::DateTime(b)) => *a < b.to_rfc3339().into(),
         (Value::Boolean(a), BorrowedRecordValue::Boolean(b)) => !a && *b,
         (a, BorrowedRecordValue::Owned(b)) => scan_predicate_owned_less(a, b),
         _ => false,
@@ -12700,8 +12700,8 @@ fn scan_predicate_owned_less(left: &Value, right: &Value) -> bool {
         (Value::Float(a), Value::Integer(b)) => *a < (*b as f64),
         (Value::String(a), Value::String(b)) => a < b,
         (Value::DateTime(a), Value::DateTime(b)) => a < b,
-        (Value::DateTime(a), Value::String(b)) => a.to_rfc3339() < *b,
-        (Value::String(a), Value::DateTime(b)) => *a < b.to_rfc3339(),
+        (Value::DateTime(a), Value::String(b)) => a.to_rfc3339() < (*b).to_string(),
+        (Value::String(a), Value::DateTime(b)) => *a < b.to_rfc3339().into(),
         (Value::Boolean(a), Value::Boolean(b)) => !a && *b,
         _ => false,
     }
@@ -15542,7 +15542,7 @@ mod tests {
                 "text",
                 FieldType::String,
                 ["", "open", "opened", "shut", "été"].map(|text| Some(Value::String(text.into()))).to_vec(),
-                vec![Value::String("open".into()), Value::String(String::new()), Value::String("p".into())],
+                vec![Value::String("open".into()), Value::String(String::new().into()), Value::String("p".into())],
             ),
         ];
         let operators = [
@@ -16547,7 +16547,7 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("severity_code".to_string(), Value::String("E".to_string())),
+                        ("severity_code".to_string(), Value::String("E".to_string().into())),
                         ("sequence_number".to_string(), Value::Integer(7)),
                     ]),
                 );
@@ -16569,7 +16569,7 @@ mod tests {
         assert_eq!(projected.fields.len(), 1);
         assert_eq!(
             projected.fields["severity_code"],
-            Value::String("E".to_string())
+            Value::String("E".to_string().into())
         );
     }
 
@@ -16686,13 +16686,13 @@ mod tests {
             let first = Document::with_id(
                 "first".to_string(),
                 "events".to_string(),
-                crate::document::Fields::from_iter([("message".to_string(), Value::String("old".to_string()))]),
+                crate::document::Fields::from_iter([("message".to_string(), Value::String("old".to_string().into()))]),
             );
             let second = Document::with_id(
                 "second".to_string(),
                 "events".to_string(),
                 crate::document::Fields::from_iter([
-                    ("message".to_string(), Value::String("new".to_string())),
+                    ("message".to_string(), Value::String("new".to_string().into())),
                     ("code".to_string(), Value::Integer(500)),
                 ]),
             );
@@ -16792,7 +16792,7 @@ mod tests {
                         id.into(),
                         "events".into(),
                         crate::document::Fields::from_iter([
-                            ("message".into(), Value::String(format!("message-{id}"))),
+                            ("message".into(), Value::String(format!("message-{id}").into())),
                             ("level_rank".into(), Value::Integer(rank)),
                         ]),
                     ))
@@ -16978,7 +16978,7 @@ mod tests {
                         id.into(),
                         "events".into(),
                         crate::document::Fields::from_iter([
-                            ("message".into(), Value::String(format!("message-{id}"))),
+                            ("message".into(), Value::String(format!("message-{id}").into())),
                             ("level_rank".into(), Value::Integer(rank)),
                         ]),
                     ))
@@ -17906,7 +17906,7 @@ mod tests {
             current.version = 2;
             current
                 .fields
-                .insert("message".to_string(), Value::String("updated".to_string()));
+                .insert("message".to_string(), Value::String("updated".to_string().into()));
             store.put_document(&current).unwrap();
             store.wait_for_maintenance().unwrap();
             store
@@ -17947,7 +17947,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .fields["message"],
-            Value::String("updated".to_string())
+            Value::String("updated".to_string().into())
         );
     }
 
@@ -18414,7 +18414,7 @@ mod tests {
         let large = Document::with_id(
             "large".to_string(),
             "events".to_string(),
-            crate::document::Fields::from_iter([("message".to_string(), Value::String("x".repeat(70 * 1024)))]),
+            crate::document::Fields::from_iter([("message".to_string(), Value::String("x".repeat(70 * 1024).into()))]),
         );
         store.put_document(&large).unwrap();
         store.wait_for_maintenance().unwrap();
@@ -18656,7 +18656,7 @@ mod tests {
             current.version = 2;
             current
                 .fields
-                .insert("message".to_string(), Value::String("updated".to_string()));
+                .insert("message".to_string(), Value::String("updated".to_string().into()));
             store.put_document(&current).unwrap();
             assert!(store
                 .delete_document("events", &"deleted".to_string())
@@ -18672,7 +18672,7 @@ mod tests {
         assert_eq!(current.version, 2);
         assert_eq!(
             current.fields["message"],
-            Value::String("updated".to_string())
+            Value::String("updated".to_string().into())
         );
         assert_eq!(
             reopened

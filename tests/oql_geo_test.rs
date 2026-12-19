@@ -45,7 +45,7 @@ impl Db {
         self.rows(query)
             .iter()
             .map(|row| match row.get_field("id") {
-                Some(Value::String(id)) => id.clone(),
+                Some(Value::String(id)) => id.to_string(),
                 other => panic!("a row with no id: {other:?}"),
             })
             .collect()

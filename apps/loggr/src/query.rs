@@ -129,9 +129,9 @@ pub fn issues(store: &RustStore, filter: IssueFilter) -> Result<QueryResponse<Is
     let limit = filter.limit.unwrap_or(50).clamp(1, 100);
     let status = filter.status.unwrap_or_else(|| "unresolved".into());
     let prefix = vec![
-        Value::String(filter.application.clone()),
-        Value::String(filter.environment.clone()),
-        Value::String(status.clone()),
+        Value::String(filter.application.clone().into()),
+        Value::String(filter.environment.clone().into()),
+        Value::String(status.clone().into()),
     ];
     let range = ScalarIndexRange {
         lower: Some(ScalarIndexBound {
@@ -387,7 +387,7 @@ fn event_access_path(
     if let Some(trace_id) = &filter.trace_id {
         return Ok((
             "events_by_trace_time",
-            vec![Value::String(trace_id.clone())],
+            vec![Value::String(trace_id.clone().into())],
             None,
         ));
     }
@@ -400,12 +400,12 @@ fn event_access_path(
         .as_ref()
         .ok_or_else(|| anyhow!("environment is required"))?;
     let base = vec![
-        Value::String(application.clone()),
-        Value::String(environment.clone()),
+        Value::String(application.clone().into()),
+        Value::String(environment.clone().into()),
     ];
     if let Some(fingerprint) = &filter.fingerprint {
         let mut prefix = base;
-        prefix.push(Value::String(fingerprint.clone()));
+        prefix.push(Value::String(fingerprint.clone().into()));
         return Ok(("events_by_fingerprint_time", prefix, None));
     }
     if let Some(level) = &filter.level {

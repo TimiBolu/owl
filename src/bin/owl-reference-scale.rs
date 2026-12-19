@@ -179,7 +179,7 @@ fn run_case(
                 ("sequence".into(), Value::Integer(target as i64)),
                 (
                     "message".into(),
-                    Value::String(padded_message("target", target, record_bytes)),
+                    Value::String(padded_message("target", target, record_bytes).into()),
                 ),
             ]),
         ));
@@ -202,7 +202,7 @@ fn run_case(
             ("sequence".into(), Value::Integer(source as i64)),
             (
                 "message".into(),
-                Value::String(padded_message("source", source, record_bytes)),
+                Value::String(padded_message("source", source, record_bytes).into()),
             ),
             (
                 "parent".into(),

@@ -153,7 +153,7 @@ fn lower_scan_condition(
 
     fn literal_value(literal: &Literal) -> Value {
         match literal {
-            Literal::String(value) => Value::String(value.clone()),
+            Literal::String(value) => Value::String(value.clone().into()),
             Literal::Integer(value) => Value::Integer(*value),
             Literal::Float(value) => Value::Float(*value),
             Literal::Boolean(value) => Value::Boolean(*value),

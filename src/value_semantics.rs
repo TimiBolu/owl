@@ -220,7 +220,7 @@ mod tests {
     }
 
     fn text(value: &str) -> Value {
-        Value::String(value.to_string())
+        Value::String(value.to_string().into())
     }
 
     #[test]

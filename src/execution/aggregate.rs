@@ -78,7 +78,7 @@ impl GroupByExec {
         );
         fields.insert(
             "_group_key".to_string(),
-            Value::String(group_key.to_string()),
+            Value::String(group_key.to_string().into()),
         );
 
         Document {

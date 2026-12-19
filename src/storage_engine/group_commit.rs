@@ -244,7 +244,7 @@ mod tests {
                         "events".to_string(),
                         crate::document::Fields::from_iter([(
                             "fingerprint".to_string(),
-                            Value::String(fingerprint.to_string()),
+                            Value::String(fingerprint.to_string().into()),
                         )]),
                     )],
                     reply,

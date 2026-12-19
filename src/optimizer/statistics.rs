@@ -654,7 +654,7 @@ mod tests {
             .map(|i| {
                 let mut fields = crate::document::Fields::default();
                 fields.insert("id".to_string(), Value::Integer(i as i64));
-                fields.insert("name".to_string(), Value::String(format!("User {}", i)));
+                fields.insert("name".to_string(), Value::String(format!("User {}", i).into()));
                 fields.insert("age".to_string(), Value::Integer(20 + (i % 50) as i64));
                 fields.insert("score".to_string(), Value::Float((i % 100) as f64));
 

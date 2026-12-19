@@ -251,18 +251,18 @@ fn event_document(event: &PreparedEvent) -> Result<Document> {
         owl_db::Fields::from_iter([
             (
                 "application".into(),
-                Value::String(event.application.clone()),
+                Value::String(event.application.clone().into()),
             ),
             (
                 "environment".into(),
-                Value::String(event.environment.clone()),
+                Value::String(event.environment.clone().into()),
             ),
             ("occurred_at".into(), Value::DateTime(event.occurred_at)),
             ("received_at".into(), Value::DateTime(event.received_at)),
-            ("level".into(), Value::String(event.level.clone())),
+            ("level".into(), Value::String(event.level.clone().into())),
             ("level_rank".into(), Value::Integer(event.level_rank)),
-            ("kind".into(), Value::String(event.kind.clone())),
-            ("message".into(), Value::String(event.message.clone())),
+            ("kind".into(), Value::String(event.kind.clone().into())),
+            ("message".into(), Value::String(event.message.clone().into())),
             (
                 "exception_type".into(),
                 optional_value(&event.exception_type),
@@ -284,25 +284,25 @@ fn new_issue(event: &PreparedEvent, fingerprint: &str) -> Document {
         owl_db::Fields::from_iter([
             (
                 "application".into(),
-                Value::String(event.application.clone()),
+                Value::String(event.application.clone().into()),
             ),
             (
                 "environment".into(),
-                Value::String(event.environment.clone()),
+                Value::String(event.environment.clone().into()),
             ),
             ("fingerprint".into(), Value::String(fingerprint.into())),
             (
                 "exception_type".into(),
                 optional_value(&event.exception_type),
             ),
-            ("title".into(), Value::String(event.message.clone())),
+            ("title".into(), Value::String(event.message.clone().into())),
             ("status".into(), Value::String("unresolved".into())),
             ("first_seen".into(), Value::DateTime(event.occurred_at)),
             ("last_seen".into(), Value::DateTime(event.occurred_at)),
             ("occurrences".into(), Value::Integer(1)),
             ("resolved_at".into(), Value::Null),
-            ("sample_event_id".into(), Value::String(event.id.clone())),
-            ("latest_event_id".into(), Value::String(event.id.clone())),
+            ("sample_event_id".into(), Value::String(event.id.clone().into())),
+            ("latest_event_id".into(), Value::String(event.id.clone().into())),
             ("first_release".into(), optional_value(&event.release)),
             ("last_release".into(), optional_value(&event.release)),
         ]),
@@ -350,7 +350,7 @@ fn advance_issue(issue: Document, event: &PreparedEvent) -> Document {
         ),
     ]);
     if is_latest {
-        updates.insert("latest_event_id".into(), Value::String(event.id.clone()));
+        updates.insert("latest_event_id".into(), Value::String(event.id.clone().into()));
         updates.insert("last_release".into(), optional_value(&event.release));
     }
     issue.new_version_with_fields(updates)
@@ -363,11 +363,11 @@ fn frame_value(frame: &StackFrame) -> Value {
             frame
                 .module
                 .clone()
-                .map(Value::String)
+                .map(|text| Value::String(text.into()))
                 .unwrap_or(Value::Null),
         ),
-        ("function".into(), Value::String(frame.function.clone())),
-        ("file".into(), Value::String(frame.file.clone())),
+        ("function".into(), Value::String(frame.function.clone().into())),
+        ("file".into(), Value::String(frame.file.clone().into())),
         (
             "line".into(),
             frame
@@ -387,7 +387,7 @@ fn frame_value(frame: &StackFrame) -> Value {
 }
 
 fn optional_value(value: &Option<String>) -> Value {
-    value.clone().map(Value::String).unwrap_or(Value::Null)
+    value.clone().map(|text| Value::String(text.into())).unwrap_or(Value::Null)
 }
 
 fn json_value(value: &serde_json::Value) -> Result<Value> {
@@ -399,7 +399,7 @@ fn json_value(value: &serde_json::Value) -> Result<Value> {
             .map(Value::Integer)
             .or_else(|| value.as_f64().map(Value::Float))
             .ok_or_else(|| anyhow!("unsupported JSON number"))?,
-        serde_json::Value::String(value) => Value::String(value.clone()),
+        serde_json::Value::String(value) => Value::String(value.clone().into()),
         serde_json::Value::Array(values) => {
             Value::List(values.iter().map(json_value).collect::<Result<_>>()?)
         }

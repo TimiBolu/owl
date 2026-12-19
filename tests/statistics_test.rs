@@ -19,7 +19,7 @@ fn create_test_documents(count: usize) -> Vec<Document> {
         .map(|i| {
             let mut fields = owl_db::Fields::default();
             fields.insert("id".to_string(), Value::Integer(i as i64));
-            fields.insert("name".to_string(), Value::String(format!("User {}", i)));
+            fields.insert("name".to_string(), Value::String(format!("User {}", i).into()));
             fields.insert("age".to_string(), Value::Integer(20 + (i % 50) as i64));
             fields.insert("score".to_string(), Value::Float((i % 100) as f64));
             fields.insert("active".to_string(), Value::Boolean(i % 2 == 0));
@@ -288,7 +288,7 @@ fn test_selectivity_estimation_without_histogram() {
     let selectivity = manager.estimate_selectivity(
         "users",
         "name",
-        &Value::String("User 10".to_string()),
+        &Value::String("User 10".to_string().into()),
     ).unwrap();
     
     assert!(selectivity > 0.0);

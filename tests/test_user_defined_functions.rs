@@ -24,9 +24,9 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) -> OQLResult<()> {
             id: "cust_1".to_string(),
             schema: "customers".into(),
             fields: [
-                ("name".to_string(), Value::String("Alice".to_string())),
+                ("name".to_string(), Value::String("Alice".to_string().into())),
                 ("age".to_string(), Value::Integer(30)),
-                ("email".to_string(), Value::String("alice@example.com".to_string())),
+                ("email".to_string(), Value::String("alice@example.com".to_string().into())),
             ].into_iter().collect(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -36,9 +36,9 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) -> OQLResult<()> {
             id: "cust_2".to_string(),
             schema: "customers".into(),
             fields: [
-                ("name".to_string(), Value::String("Bob".to_string())),
+                ("name".to_string(), Value::String("Bob".to_string().into())),
                 ("age".to_string(), Value::Integer(25)),
-                ("email".to_string(), Value::String("bob@example.com".to_string())),
+                ("email".to_string(), Value::String("bob@example.com".to_string().into())),
             ].into_iter().collect(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -168,7 +168,7 @@ fn test_function_with_multiple_parameters() {
     let info_values: Vec<String> = results.iter()
         .filter_map(|doc| doc.fields.get("info"))
         .filter_map(|v| match v {
-            Value::String(s) => Some(s.clone()),
+            Value::String(s) => Some(s.to_string()),
             _ => None,
         })
         .collect();

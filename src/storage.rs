@@ -213,7 +213,7 @@ impl<'a> ProjectedValueRef<'a> {
         match self {
             Self::Value(value) => value.clone(),
             Self::Null => Value::Null,
-            Self::String(value) => Value::String(value.to_owned()),
+            Self::String(value) => Value::String(value.to_owned().into()),
             Self::Integer(value) => Value::Integer(value),
             Self::Float(value) => Value::Float(value),
             Self::Boolean(value) => Value::Boolean(value),
@@ -623,7 +623,7 @@ mod projected_batch_tests {
     fn row(id: &str, include_optional: bool) -> Arc<Document> {
         let mut fields = crate::document::Fields::from_iter([(
             "message".to_string(),
-            Value::String(format!("message-{id}")),
+            Value::String(format!("message-{id}").into()),
         )]);
         if include_optional {
             fields.insert("optional".to_string(), Value::Null);

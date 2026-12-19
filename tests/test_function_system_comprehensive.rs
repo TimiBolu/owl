@@ -75,29 +75,29 @@ impl FunctionSystemTestFixture {
     
     fn create_customer(&self, id: &str, name: &str, age: i64, balance: f64, premium: bool, joined_date: &str) -> Document {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(name.to_string()));
+        fields.insert("name".to_string(), Value::String(name.to_string().into()));
         fields.insert("age".to_string(), Value::Integer(age));
         fields.insert("balance".to_string(), Value::Float(balance));
         fields.insert("premium".to_string(), Value::Boolean(premium));
-        fields.insert("joined_date".to_string(), Value::String(joined_date.to_string()));
-        fields.insert("email".to_string(), Value::String(format!("{}@example.com", name.to_lowercase().replace(" ", "."))));
+        fields.insert("joined_date".to_string(), Value::String(joined_date.to_string().into()));
+        fields.insert("email".to_string(), Value::String(format!("{}@example.com", name.to_lowercase().replace(" ", ".")).into()));
         
         Document::with_id(id.to_string(), "customers".to_string(), fields)
     }
     
     fn create_order(&self, id: &str, customer_id: &str, total: f64, status: &str, order_date: &str) -> Document {
         let mut fields = owl_db::Fields::default();
-        fields.insert("customer_id".to_string(), Value::String(customer_id.to_string()));
+        fields.insert("customer_id".to_string(), Value::String(customer_id.to_string().into()));
         fields.insert("total".to_string(), Value::Float(total));
-        fields.insert("status".to_string(), Value::String(status.to_string()));
-        fields.insert("order_date".to_string(), Value::String(order_date.to_string()));
+        fields.insert("status".to_string(), Value::String(status.to_string().into()));
+        fields.insert("order_date".to_string(), Value::String(order_date.to_string().into()));
         
         Document::with_id(id.to_string(), "orders".to_string(), fields)
     }
     
     fn create_product(&self, id: &str, name: &str, price: f64, inventory: i64) -> Document {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(name.to_string()));
+        fields.insert("name".to_string(), Value::String(name.to_string().into()));
         fields.insert("price".to_string(), Value::Float(price));
         fields.insert("inventory".to_string(), Value::Integer(inventory));
         
@@ -126,8 +126,8 @@ line
     
     assert!(results.len() > 0);
     let first_result = &results[0];
-    assert_eq!(first_result.get_field("trimmed_empty"), Some(&Value::String("".to_string())));
-    assert_eq!(first_result.get_field("trimmed_spaces"), Some(&Value::String("hello".to_string())));
+    assert_eq!(first_result.get_field("trimmed_empty"), Some(&Value::String("".to_string().into())));
+    assert_eq!(first_result.get_field("trimmed_spaces"), Some(&Value::String("hello".to_string().into())));
     
     // Test substring with edge cases
     let query = parse_oql(r#"customers.where { .id == "cust_1" }.select { 
@@ -141,10 +141,10 @@ line
     
     assert_eq!(results.len(), 1);
     let result = &results[0];
-    assert_eq!(result.get_field("substr_empty"), Some(&Value::String("".to_string())));
-    assert_eq!(result.get_field("substr_out_of_bounds"), Some(&Value::String("".to_string())));
-    assert_eq!(result.get_field("substr_negative_length"), Some(&Value::String("".to_string())));
-    assert_eq!(result.get_field("substr_partial"), Some(&Value::String("Alice".to_string())));
+    assert_eq!(result.get_field("substr_empty"), Some(&Value::String("".to_string().into())));
+    assert_eq!(result.get_field("substr_out_of_bounds"), Some(&Value::String("".to_string().into())));
+    assert_eq!(result.get_field("substr_negative_length"), Some(&Value::String("".to_string().into())));
+    assert_eq!(result.get_field("substr_partial"), Some(&Value::String("Alice".to_string().into())));
 }
 
 #[test]
@@ -154,8 +154,8 @@ fn test_string_functions_with_null_and_empty() {
     // Create document with null and empty string values
     let mut fields = owl_db::Fields::default();
     fields.insert("null_field".to_string(), Value::Null);
-    fields.insert("empty_field".to_string(), Value::String("".to_string()));
-    fields.insert("whitespace_field".to_string(), Value::String("   ".to_string()));
+    fields.insert("empty_field".to_string(), Value::String("".to_string().into()));
+    fields.insert("whitespace_field".to_string(), Value::String("   ".to_string().into()));
     
     let test_doc = Document::with_id("test_null".to_string(), "test_docs".to_string(), fields);
     fixture.store.put_document(&test_doc).expect("Failed to store test document");
@@ -178,7 +178,7 @@ fn test_string_functions_with_null_and_empty() {
     assert_eq!(result.get_field("trim_null"), Some(&Value::Null));
     assert_eq!(result.get_field("length_null"), Some(&Value::Null));
     assert_eq!(result.get_field("length_empty"), Some(&Value::Integer(0)));
-    assert_eq!(result.get_field("trim_whitespace"), Some(&Value::String("".to_string())));
+    assert_eq!(result.get_field("trim_whitespace"), Some(&Value::String("".to_string().into())));
 }
 
 #[test]
@@ -187,8 +187,8 @@ fn test_string_functions_unicode_support() {
     
     // Create document with Unicode strings
     let mut fields = owl_db::Fields::default();
-    fields.insert("unicode_text".to_string(), Value::String("Hello 世界 🌍".to_string()));
-    fields.insert("emoji_text".to_string(), Value::String("🚀🎉🔥".to_string()));
+    fields.insert("unicode_text".to_string(), Value::String("Hello 世界 🌍".to_string().into()));
+    fields.insert("emoji_text".to_string(), Value::String("🚀🎉🔥".to_string().into()));
     
     let unicode_doc = Document::with_id("unicode_test".to_string(), "test_docs".to_string(), fields);
     fixture.store.put_document(&unicode_doc).expect("Failed to store unicode document");
@@ -203,7 +203,7 @@ fn test_string_functions_unicode_support() {
     
     assert_eq!(results.len(), 1);
     let result = &results[0];
-    assert_eq!(result.get_field("unicode_upper"), Some(&Value::String("HELLO 世界 🌍".to_string())));
+    assert_eq!(result.get_field("unicode_upper"), Some(&Value::String("HELLO 世界 🌍".to_string().into())));
     assert_eq!(result.get_field("unicode_contains"), Some(&Value::Boolean(true)));
 }
 
@@ -497,14 +497,14 @@ fn test_complex_user_defined_functions() {
     }).expect("Alice not found");
     
     // Alice has balance 15000.50, so risk should be "low"
-    assert_eq!(alice.get_field("risk"), Some(&Value::String("low".to_string())));
+    assert_eq!(alice.get_field("risk"), Some(&Value::String("low".to_string().into())));
     
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob Smith")
     }).expect("Bob not found");
     
     // Bob has balance 8500.75, so risk should be "medium"
-    assert_eq!(bob.get_field("risk"), Some(&Value::String("medium".to_string())));
+    assert_eq!(bob.get_field("risk"), Some(&Value::String("medium".to_string().into())));
 }
 
 #[test]
@@ -567,21 +567,21 @@ fn test_complex_conditional_logic() {
     }).expect("Charlie not found");
     
     // Charlie: premium=true, balance=25000.00, should be "VIP Gold"
-    assert_eq!(charlie.get_field("category"), Some(&Value::String("VIP Gold".to_string())));
+    assert_eq!(charlie.get_field("category"), Some(&Value::String("VIP Gold".to_string().into())));
     
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice Johnson")
     }).expect("Alice not found");
     
     // Alice: premium=true, balance=15000.50, should be "VIP Silver"
-    assert_eq!(alice.get_field("category"), Some(&Value::String("VIP Silver".to_string())));
+    assert_eq!(alice.get_field("category"), Some(&Value::String("VIP Silver".to_string().into())));
     
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob Smith")
     }).expect("Bob not found");
     
     // Bob: premium=false, balance=8500.75, should be "Standard Plus"
-    assert_eq!(bob.get_field("category"), Some(&Value::String("Standard Plus".to_string())));
+    assert_eq!(bob.get_field("category"), Some(&Value::String("Standard Plus".to_string().into())));
 }
 
 #[test]
@@ -611,18 +611,18 @@ fn test_conditional_logic_with_functions() {
     }).expect("Alice not found");
     
     // Alice Johnson (13 chars) should have "Long name: ALICE JOHNSON"
-    assert_eq!(alice.get_field("status"), Some(&Value::String("Long name: ALICE JOHNSON".to_string())));
+    assert_eq!(alice.get_field("status"), Some(&Value::String("Long name: ALICE JOHNSON".to_string().into())));
     // Alice (30) should be "Adult"
-    assert_eq!(alice.get_field("age_category"), Some(&Value::String("Adult".to_string())));
+    assert_eq!(alice.get_field("age_category"), Some(&Value::String("Adult".to_string().into())));
     
     let charlie = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Charlie Brown")
     }).expect("Charlie not found");
     
     // Charlie Brown (13 chars) should have "Long name: CHARLIE BROWN"
-    assert_eq!(charlie.get_field("status"), Some(&Value::String("Long name: CHARLIE BROWN".to_string())));
+    assert_eq!(charlie.get_field("status"), Some(&Value::String("Long name: CHARLIE BROWN".to_string().into())));
     // Charlie (45) should be "Senior"
-    assert_eq!(charlie.get_field("age_category"), Some(&Value::String("Senior".to_string())));
+    assert_eq!(charlie.get_field("age_category"), Some(&Value::String("Senior".to_string().into())));
 }
 
 #[test]
@@ -711,7 +711,7 @@ fn test_nested_function_calls_complex() {
     }).expect("Alice not found");
     
     // Alice Johnson -> lower -> substring(0,5) -> trim -> upper = "ALICE"
-    assert_eq!(alice.get_field("processed_name"), Some(&Value::String("ALICE".to_string())));
+    assert_eq!(alice.get_field("processed_name"), Some(&Value::String("ALICE".to_string().into())));
     
     // Verify formatted info contains expected components
     if let Some(Value::String(formatted)) = alice.get_field("formatted_info") {
@@ -730,9 +730,9 @@ fn test_function_performance_with_large_dataset() {
     // Create a larger dataset for performance testing
     for i in 0..100 {
         let mut fields = owl_db::Fields::default();
-        fields.insert("name".to_string(), Value::String(format!("Customer {}", i)));
+        fields.insert("name".to_string(), Value::String(format!("Customer {}", i).into()));
         fields.insert("value".to_string(), Value::Float(i as f64 * 1.5));
-        fields.insert("category".to_string(), Value::String(if i % 2 == 0 { "even".to_string() } else { "odd".to_string() }));
+        fields.insert("category".to_string(), Value::String(if i % 2 == 0 { "even".to_string().into() } else { "odd".to_string().into() }));
         
         let doc = Document::with_id(format!("perf_{}", i), "performance_test".to_string(), fields);
         fixture.store.put_document(&doc).expect("Failed to store performance test document");
@@ -799,10 +799,10 @@ fn test_function_type_coercion() {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice Johnson")
     }).expect("Alice not found");
     
-    assert_eq!(alice.get_field("string_from_int"), Some(&Value::String("30".to_string())));
+    assert_eq!(alice.get_field("string_from_int"), Some(&Value::String("30".to_string().into())));
     assert_eq!(alice.get_field("int_from_float"), Some(&Value::Integer(15000))); // truncated
     assert_eq!(alice.get_field("float_from_int"), Some(&Value::Float(30.0)));
-    assert_eq!(alice.get_field("concat_mixed"), Some(&Value::String("Alice Johnson is 30 years old".to_string())));
+    assert_eq!(alice.get_field("concat_mixed"), Some(&Value::String("Alice Johnson is 30 years old".to_string().into())));
 }
 
 #[test]

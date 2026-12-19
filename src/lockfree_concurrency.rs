@@ -1198,7 +1198,7 @@ mod tests {
         let mut fields = crate::document::Fields::default();
         fields.insert(
             "name".to_string(),
-            crate::document::Value::String("Alice".to_string()),
+            crate::document::Value::String("Alice".to_string().into()),
         );
         let document =
             crate::document::Document::with_id("user1".to_string(), "users".to_string(), fields);
@@ -1247,7 +1247,7 @@ mod tests {
         let mut fields1 = crate::document::Fields::default();
         fields1.insert(
             "name".to_string(),
-            crate::document::Value::String("Alice".to_string()),
+            crate::document::Value::String("Alice".to_string().into()),
         );
         let doc1 =
             crate::document::Document::with_id("user1".to_string(), "users".to_string(), fields1);
@@ -1255,7 +1255,7 @@ mod tests {
         let mut fields2 = crate::document::Fields::default();
         fields2.insert(
             "name".to_string(),
-            crate::document::Value::String("Alice Updated".to_string()),
+            crate::document::Value::String("Alice Updated".to_string().into()),
         );
         let doc2 =
             crate::document::Document::with_id("user1".to_string(), "users".to_string(), fields2);
@@ -1365,7 +1365,7 @@ mod tests {
         let mut fields = crate::document::Fields::default();
         fields.insert(
             "name".to_string(),
-            crate::document::Value::String("Test".to_string()),
+            crate::document::Value::String("Test".to_string().into()),
         );
         let document =
             crate::document::Document::with_id("doc1".to_string(), "test".to_string(), fields);

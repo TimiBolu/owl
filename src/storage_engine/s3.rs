@@ -1622,7 +1622,7 @@ mod tests {
             for number in 0..2000 {
                 let mut event = Document::with_id(format!("e{number:05}"), "events".to_string(), Fields::default());
                 event.fields.insert("code".into(), Value::Integer(number));
-                event.fields.insert("note".into(), Value::String("x".repeat(300)));
+                event.fields.insert("note".into(), Value::String("x".repeat(300).into()));
                 writer.put_document(&event).unwrap();
             }
             writer.checkpoint().unwrap();

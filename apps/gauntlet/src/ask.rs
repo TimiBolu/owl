@@ -436,9 +436,9 @@ fn with_notes(executor: &QueryExecutor<RustStore>) -> Result<(Vec<Note>, Vec<Str
             .map(|note| {
                 use owl_db::Value;
                 let mut fields = owl_db::Fields::default();
-                fields.insert("id".to_string(), Value::String(note.id.clone()));
-                fields.insert("person".to_string(), Value::String(note.person.clone()));
-                fields.insert("topic".to_string(), Value::String(note.topic.to_string()));
+                fields.insert("id".to_string(), Value::String(note.id.clone().into()));
+                fields.insert("person".to_string(), Value::String(note.person.clone().into()));
+                fields.insert("topic".to_string(), Value::String(note.topic.to_string().into()));
                 fields.insert(
                     "about".to_string(),
                     Value::List(note.about.iter().map(|number| Value::Float(owl_db::vector::widened(*number))).collect()),
@@ -470,7 +470,7 @@ fn rows_as_served(executor: &QueryExecutor<RustStore>, oql: &str) -> Result<Vec<
             Value::Boolean(value) => Json::from(*value),
             Value::Integer(value) => Json::from(*value),
             Value::Float(value) => Json::from(*value),
-            Value::String(value) => Json::from(value.clone()),
+            Value::String(value) => Json::from(value.to_string()),
             Value::DateTime(instant) => Json::from(instant.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
             Value::List(items) => Json::Array(items.iter().map(json).collect()),
             Value::Object(fields) => {

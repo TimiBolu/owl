@@ -172,7 +172,7 @@ impl MigrationScript {
     /// Parse a default value string based on field type
     fn parse_default_value(value_str: &str, field_type: &FieldType) -> Option<Value> {
         match field_type {
-            FieldType::String => Some(Value::String(value_str.to_string())),
+            FieldType::String => Some(Value::String(value_str.to_string().into())),
             FieldType::Integer => value_str.parse::<i64>().ok().map(Value::Integer),
             FieldType::Float => value_str.parse::<f64>().ok().map(Value::Float),
             FieldType::Boolean => value_str.parse::<bool>().ok().map(Value::Boolean),
@@ -250,16 +250,16 @@ impl MigrationScript {
                 // Convert value to string representation
                 let string_val = match value {
                     Value::String(s) => s.clone(),
-                    Value::Integer(i) => i.to_string(),
-                    Value::Float(f) => f.to_string(),
-                    Value::Boolean(b) => b.to_string(),
-                    Value::Null => "null".to_string(),
-                    Value::List(_) => "[list]".to_string(),
-                    Value::Vector(_) => "[vector]".to_string(),
-                    Value::DateTime(dt) => dt.to_rfc3339(),
-                    Value::Reference(_) => "[reference]".to_string(),
-                    Value::GlobalReference(_) => "[reference]".to_string(),
-                    Value::Object(_) => "[object]".to_string(),
+                    Value::Integer(i) => i.to_string().into(),
+                    Value::Float(f) => f.to_string().into(),
+                    Value::Boolean(b) => b.to_string().into(),
+                    Value::Null => "null".to_string().into(),
+                    Value::List(_) => "[list]".to_string().into(),
+                    Value::Vector(_) => "[vector]".to_string().into(),
+                    Value::DateTime(dt) => dt.to_rfc3339().into(),
+                    Value::Reference(_) => "[reference]".to_string().into(),
+                    Value::GlobalReference(_) => "[reference]".to_string().into(),
+                    Value::Object(_) => "[object]".to_string().into(),
                 };
                 Ok(Value::String(string_val))
             }
@@ -558,19 +558,19 @@ mod tests {
 
         script.add_step(MigrationStep::AddField {
             field_name: "email".to_string(),
-            default_value: Value::String("unknown@example.com".to_string()),
+            default_value: Value::String("unknown@example.com".to_string().into()),
         });
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string()));
+            .insert("name".to_string(), Value::String("Alice".to_string().into()));
 
         script.apply_to_document(&mut doc).unwrap();
 
         assert_eq!(doc.fields.len(), 2);
         assert_eq!(
             doc.fields.get("email"),
-            Some(&Value::String("unknown@example.com".to_string()))
+            Some(&Value::String("unknown@example.com".to_string().into()))
         );
     }
 
@@ -585,10 +585,10 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string()));
+            .insert("name".to_string(), Value::String("Alice".to_string().into()));
         doc.fields.insert(
             "old_field".to_string(),
-            Value::String("deprecated".to_string()),
+            Value::String("deprecated".to_string().into()),
         );
 
         script.apply_to_document(&mut doc).unwrap();
@@ -609,10 +609,10 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string()));
+            .insert("name".to_string(), Value::String("Alice".to_string().into()));
         doc.fields.insert(
             "email".to_string(),
-            Value::String("alice@example.com".to_string()),
+            Value::String("alice@example.com".to_string().into()),
         );
 
         script.apply_to_document(&mut doc).unwrap();
@@ -620,7 +620,7 @@ mod tests {
         assert!(!doc.fields.contains_key("email"));
         assert_eq!(
             doc.fields.get("email_address"),
-            Some(&Value::String("alice@example.com".to_string()))
+            Some(&Value::String("alice@example.com".to_string().into()))
         );
     }
 
@@ -641,7 +641,7 @@ mod tests {
 
         assert_eq!(
             doc.fields.get("age"),
-            Some(&Value::String("30".to_string()))
+            Some(&Value::String("30".to_string().into()))
         );
     }
 
@@ -657,7 +657,7 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("age".to_string(), Value::String("30".to_string()));
+            .insert("age".to_string(), Value::String("30".to_string().into()));
 
         script.apply_to_document(&mut doc).unwrap();
 
@@ -685,7 +685,7 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string()));
+            .insert("name".to_string(), Value::String("Alice".to_string().into()));
 
         plan.apply_to_document(&mut doc).unwrap();
 

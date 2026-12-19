@@ -304,11 +304,11 @@ fn test_migration_script_add_field() {
 
     script.add_step(MigrationStep::AddField {
         field_name: "email".to_string(),
-        default_value: Value::String("unknown@example.com".to_string()),
+        default_value: Value::String("unknown@example.com".to_string().into()),
     });
 
     let mut fields = HashMap::new();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     script.apply_to_document(&mut doc).unwrap();
@@ -316,7 +316,7 @@ fn test_migration_script_add_field() {
     assert_eq!(doc.fields.len(), 2);
     assert_eq!(
         doc.fields.get("email"),
-        Some(&Value::String("unknown@example.com".to_string()))
+        Some(&Value::String("unknown@example.com".to_string().into()))
     );
 }
 
@@ -334,8 +334,8 @@ fn test_migration_script_remove_field() {
     });
 
     let mut fields = HashMap::new();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
-    fields.insert("old_field".to_string(), Value::String("deprecated".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+    fields.insert("old_field".to_string(), Value::String("deprecated".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     script.apply_to_document(&mut doc).unwrap();
@@ -359,8 +359,8 @@ fn test_migration_script_rename_field() {
     });
 
     let mut fields = HashMap::new();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
-    fields.insert("email".to_string(), Value::String("alice@example.com".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+    fields.insert("email".to_string(), Value::String("alice@example.com".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     script.apply_to_document(&mut doc).unwrap();
@@ -368,7 +368,7 @@ fn test_migration_script_rename_field() {
     assert!(!doc.fields.contains_key("email"));
     assert_eq!(
         doc.fields.get("email_address"),
-        Some(&Value::String("alice@example.com".to_string()))
+        Some(&Value::String("alice@example.com".to_string().into()))
     );
 }
 
@@ -392,7 +392,7 @@ fn test_migration_transform_to_string() {
 
     script.apply_to_document(&mut doc).unwrap();
 
-    assert_eq!(doc.fields.get("age"), Some(&Value::String("30".to_string())));
+    assert_eq!(doc.fields.get("age"), Some(&Value::String("30".to_string().into())));
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn test_migration_transform_to_integer() {
     });
 
     let mut fields = HashMap::new();
-    fields.insert("age".to_string(), Value::String("30".to_string()));
+    fields.insert("age".to_string(), Value::String("30".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     script.apply_to_document(&mut doc).unwrap();
@@ -456,7 +456,7 @@ fn test_migration_transform_to_boolean() {
     });
 
     let mut fields = HashMap::new();
-    fields.insert("active".to_string(), Value::String("true".to_string()));
+    fields.insert("active".to_string(), Value::String("true".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     script.apply_to_document(&mut doc).unwrap();
@@ -484,7 +484,7 @@ fn test_migration_plan_multiple_steps() {
     plan.add_script(script2);
 
     let mut fields = HashMap::new();
-    fields.insert("name".to_string(), Value::String("Alice".to_string()));
+    fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
     let mut doc = create_test_document("user1", fields);
 
     plan.apply_to_document(&mut doc).unwrap();

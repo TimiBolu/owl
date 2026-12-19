@@ -12,7 +12,7 @@ use owl_db::storage::create_storage;
 
 fn create_test_document(schema: &str, id: &str, name: &str, age: i64) -> Document {
     let mut fields = owl_db::Fields::default();
-    fields.insert("name".to_string(), Value::String(name.to_string()));
+    fields.insert("name".to_string(), Value::String(name.to_string().into()));
     fields.insert("age".to_string(), Value::Integer(age));
     
     Document::with_id(

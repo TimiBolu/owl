@@ -51,8 +51,8 @@ pub fn stored_function(definition: &FunctionDefinition) -> OQLResult<crate::docu
         ))
     })?;
     let mut fields = crate::document::Fields::default();
-    fields.insert("name".to_string(), Value::String(definition.name.clone()));
-    fields.insert(STORED_DEFINITION.to_string(), Value::String(written));
+    fields.insert("name".to_string(), Value::String(definition.name.clone().into()));
+    fields.insert(STORED_DEFINITION.to_string(), Value::String(written.into()));
     Ok(crate::document::Document::with_id(
         definition.name.clone(),
         STORED_FUNCTIONS.to_string(),
@@ -430,7 +430,7 @@ fn string_trim(args: &[Value]) -> OQLResult<Value> {
     }
 
     match &args[0] {
-        Value::String(s) => Ok(Value::String(s.trim().to_string())),
+        Value::String(s) => Ok(Value::String(s.trim().to_string().into())),
         Value::Null => Ok(Value::Null),
         _ => Err(OQLError::TypeError {
             expected: "string".to_string(),
@@ -448,7 +448,7 @@ fn string_upper(args: &[Value]) -> OQLResult<Value> {
     }
 
     match &args[0] {
-        Value::String(s) => Ok(Value::String(s.to_uppercase())),
+        Value::String(s) => Ok(Value::String(s.to_uppercase().into())),
         Value::Null => Ok(Value::Null),
         _ => Err(OQLError::TypeError {
             expected: "string".to_string(),
@@ -466,7 +466,7 @@ fn string_lower(args: &[Value]) -> OQLResult<Value> {
     }
 
     match &args[0] {
-        Value::String(s) => Ok(Value::String(s.to_lowercase())),
+        Value::String(s) => Ok(Value::String(s.to_lowercase().into())),
         Value::Null => Ok(Value::Null),
         _ => Err(OQLError::TypeError {
             expected: "string".to_string(),
@@ -540,13 +540,13 @@ fn string_substring(args: &[Value]) -> OQLResult<Value> {
 
     let result: String = string.chars().skip(start).take(length).collect();
 
-    Ok(Value::String(result))
+    Ok(Value::String(result.into()))
 }
 
 /// Concatenate strings
 fn string_concat(args: &[Value]) -> OQLResult<Value> {
     if args.is_empty() {
-        return Ok(Value::String(String::new()));
+        return Ok(Value::String(String::new().into()));
     }
 
     let mut result = String::new();
@@ -561,7 +561,7 @@ fn string_concat(args: &[Value]) -> OQLResult<Value> {
         }
     }
 
-    Ok(Value::String(result))
+    Ok(Value::String(result.into()))
 }
 
 /// Replace substring
@@ -603,7 +603,7 @@ fn string_replace(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::String(string.replace(from, to)))
+    Ok(Value::String(string.replace(from.as_str(), to.as_str()).into()))
 }
 
 /// Split string into array
@@ -638,7 +638,7 @@ fn string_split(args: &[Value]) -> OQLResult<Value> {
     Ok(Value::List(
         string
             .split(delimiter.as_str())
-            .map(|piece| Value::String(piece.to_string()))
+            .map(|piece| Value::String(piece.to_string().into()))
             .collect(),
     ))
 }
@@ -673,7 +673,7 @@ fn string_starts_with(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::Boolean(string.starts_with(prefix)))
+    Ok(Value::Boolean(string.starts_with(prefix.as_str())))
 }
 
 /// Check if string ends with suffix
@@ -706,7 +706,7 @@ fn string_ends_with(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::Boolean(string.ends_with(suffix)))
+    Ok(Value::Boolean(string.ends_with(suffix.as_str())))
 }
 
 thread_local! {
@@ -849,7 +849,7 @@ fn string_contains(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::Boolean(string.contains(substring)))
+    Ok(Value::Boolean(string.contains(substring.as_str())))
 }
 
 /// Longest string a padding function will produce. A query must not be able
@@ -916,7 +916,7 @@ fn string_pad_left(args: &[Value]) -> OQLResult<Value> {
         Ok(Value::String(string.clone()))
     } else {
         let padding = pad_char.to_string().repeat(length - current);
-        Ok(Value::String(format!("{}{}", padding, string)))
+        Ok(Value::String(format!("{}{}", padding, string).into()))
     }
 }
 
@@ -968,7 +968,7 @@ fn string_pad_right(args: &[Value]) -> OQLResult<Value> {
         Ok(Value::String(string.clone()))
     } else {
         let padding = pad_char.to_string().repeat(length - current);
-        Ok(Value::String(format!("{}{}", string, padding)))
+        Ok(Value::String(format!("{}{}", string, padding).into()))
     }
 }
 
@@ -1491,7 +1491,7 @@ fn datetime_format(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::String(datetime.format(format).to_string()))
+    Ok(Value::String(datetime.format(format).to_string().into()))
 }
 
 /// Parse date from string
@@ -1564,7 +1564,7 @@ fn datetime_parse(args: &[Value]) -> OQLResult<Value> {
 fn truncate_text_or_timestamp(args: &[Value]) -> OQLResult<Value> {
     match args {
         [Value::String(text), Value::Integer(length)] => {
-            Ok(Value::String(text.chars().take((*length).max(0) as usize).collect()))
+            Ok(Value::String(text.chars().take((*length).max(0) as usize).collect::<String>().into()))
         }
         [Value::Null, Value::Integer(_)] => Ok(Value::Null),
         _ => text_or_datetime_truncate(args),
@@ -1878,7 +1878,7 @@ fn utility_to_string(args: &[Value]) -> OQLResult<Value> {
         });
     }
 
-    Ok(Value::String(args[0].to_string_repr()))
+    Ok(Value::String(args[0].to_string_repr().into()))
 }
 
 /// Convert value to integer
@@ -1941,7 +1941,7 @@ fn utility_type_of(args: &[Value]) -> OQLResult<Value> {
         });
     }
 
-    Ok(Value::String(args[0].type_name().to_string()))
+    Ok(Value::String(args[0].type_name().to_string().into()))
 }
 
 /// Convert a value to a boolean: `true`/`false` text, zero and non-zero
@@ -2107,7 +2107,7 @@ fn list_contains_any(args: &[Value]) -> OQLResult<Value> {
 
 fn as_text(value: &Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => text.to_string(),
         Value::Null => String::new(),
         other => other.to_string_repr(),
     }
@@ -2117,9 +2117,9 @@ fn as_text(value: &Value) -> String {
 fn list_join(args: &[Value]) -> OQLResult<Value> {
     match args {
         [Value::List(items), Value::String(between)] => {
-            Ok(Value::String(items.iter().map(as_text).collect::<Vec<_>>().join(between)))
+            Ok(Value::String(items.iter().map(as_text).collect::<Vec<_>>().join(between).into()))
         }
-        [Value::List(items)] => Ok(Value::String(items.iter().map(as_text).collect())),
+        [Value::List(items)] => Ok(Value::String(items.iter().map(as_text).collect::<String>().into())),
         [Value::Null, ..] => Ok(Value::Null),
         _ => Err(wrong_arguments("join(list, text between)")),
     }
@@ -2129,7 +2129,7 @@ fn list_join(args: &[Value]) -> OQLResult<Value> {
 fn reverse(args: &[Value]) -> OQLResult<Value> {
     match args {
         [Value::List(items)] => Ok(Value::List(items.iter().rev().cloned().collect())),
-        [Value::String(text)] => Ok(Value::String(text.chars().rev().collect())),
+        [Value::String(text)] => Ok(Value::String(text.chars().rev().collect::<String>().into())),
         [Value::Null] => Ok(Value::Null),
         _ => Err(wrong_arguments("reverse(list or text)")),
     }
@@ -2156,7 +2156,7 @@ fn string_repeat(args: &[Value]) -> OQLResult<Value> {
     match args {
         [Value::String(text), Value::Integer(times)] => {
             let times = (*times).clamp(0, 100_000) as usize;
-            Ok(Value::String(text.repeat(times)))
+            Ok(Value::String(text.repeat(times).into()))
         }
         [Value::Null, _] => Ok(Value::Null),
         _ => Err(wrong_arguments("repeat(text, how many times)")),
@@ -2197,7 +2197,7 @@ fn slice(args: &[Value]) -> OQLResult<Value> {
                 bound(from, characters.len(), 0)?,
                 bound(to, characters.len(), characters.len())?,
             );
-            Ok(Value::String(characters.get(from..to.max(from)).unwrap_or_default().iter().collect()))
+            Ok(Value::String(characters.get(from..to.max(from)).unwrap_or_default().iter().collect::<String>().into()))
         }
         Value::Null => Ok(Value::Null),
         other => Err(OQLError::TypeError {
@@ -2210,7 +2210,7 @@ fn slice(args: &[Value]) -> OQLResult<Value> {
 /// The names of an object's fields.
 fn object_keys(args: &[Value]) -> OQLResult<Value> {
     match args {
-        [Value::Object(fields)] => Ok(Value::List(fields.keys().cloned().map(Value::String).collect())),
+        [Value::Object(fields)] => Ok(Value::List(fields.keys().cloned().map(|key| Value::String(key.into())).collect())),
         [Value::Null] => Ok(Value::Null),
         _ => Err(wrong_arguments("keys(object)")),
     }

@@ -107,7 +107,7 @@ impl TypedKey {
                     }
                     Value::String(String::from_utf8(bytes).map_err(|_| {
                         OQLError::storage_error("ordered index string is not UTF-8", None)
-                    })?)
+                    })?.into())
                 }
                 REFERENCE => Value::Reference(ObjRef::new(u64::from_be_bytes(read_bytes::<8>(
                     key,
@@ -242,7 +242,7 @@ fn decode_component(input: &[u8], cursor: &mut usize) -> OQLResult<Value> {
             }
             Ok(Value::String(String::from_utf8(bytes).map_err(|_| {
                 OQLError::storage_error("ordered index string is not UTF-8", None)
-            })?))
+            })?.into()))
         }
         REFERENCE => Ok(Value::Reference(ObjRef::new(u64::from_be_bytes(
             read_bytes::<8>(input, cursor)?,
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn strings_preserve_byte_order_and_component_boundaries() {
         assert_order(vec![
-            Value::String(String::new()),
+            Value::String(String::new().into()),
             Value::String("a".into()),
             Value::String("a\0".into()),
             Value::String("aa".into()),

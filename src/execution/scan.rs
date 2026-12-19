@@ -218,7 +218,7 @@ impl FilterExec {
 
     fn literal_to_value(lit: &Literal) -> Value {
         match lit {
-            Literal::String(s) => Value::String(s.clone()),
+            Literal::String(s) => Value::String(s.clone().into()),
             Literal::Integer(i) => Value::Integer(*i),
             Literal::Float(f) => Value::Float(*f),
             Literal::Boolean(b) => Value::Boolean(*b),
@@ -729,7 +729,7 @@ mod batch_tests {
             "events".to_string(),
             crate::document::Fields::from_iter([
                 ("level".to_string(), Value::Integer(level)),
-                ("message".to_string(), Value::String(message.to_string())),
+                ("message".to_string(), Value::String(message.to_string().into())),
             ]),
         )
     }
@@ -772,11 +772,11 @@ mod batch_tests {
         assert_eq!(documents[0].fields.len(), 1);
         assert_eq!(
             documents[0].fields["message"],
-            Value::String("failure".to_string())
+            Value::String("failure".to_string().into())
         );
         assert_eq!(
             documents[1].fields["message"],
-            Value::String("timeout".to_string())
+            Value::String("timeout".to_string().into())
         );
     }
 
@@ -797,7 +797,7 @@ mod batch_tests {
                 .put_document(&Document::with_id(
                     id.to_string(),
                     "events".to_string(),
-                    crate::document::Fields::from_iter([("message".to_string(), Value::String(id.to_string()))]),
+                    crate::document::Fields::from_iter([("message".to_string(), Value::String(id.to_string().into()))]),
                 ))
                 .unwrap();
         }

@@ -105,7 +105,7 @@ fn test_complete_query_pipeline_insert() {
     
     let inserted_doc = &results[0];
     assert_eq!(inserted_doc.schema, "users");
-    assert_eq!(inserted_doc.get_field("name"), Some(&Value::String("TestUser".to_string())));
+    assert_eq!(inserted_doc.get_field("name"), Some(&Value::String("TestUser".to_string().into())));
     assert_eq!(inserted_doc.get_field("age"), Some(&Value::Integer(42)));
     assert_eq!(inserted_doc.get_field("active"), Some(&Value::Boolean(true)));
     
@@ -169,7 +169,7 @@ fn test_complete_query_pipeline_where_filter() {
     // Verify specific users
     let names: Vec<String> = results.iter()
         .filter_map(|d| match d.get_field("name") {
-            Some(Value::String(name)) => Some(name.clone()),
+            Some(Value::String(name)) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -208,7 +208,7 @@ fn test_complete_query_pipeline_chained_operations() {
     // Verify only active users returned
     let names: Vec<String> = results.iter()
         .filter_map(|d| match d.get_field("name") {
-            Some(Value::String(name)) => Some(name.clone()),
+            Some(Value::String(name)) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -231,9 +231,9 @@ fn test_crud_create_operations() {
     
     assert_eq!(results.len(), 1);
     let doc = &results[0];
-    assert_eq!(doc.get_field("name"), Some(&Value::String("CreateTest".to_string())));
+    assert_eq!(doc.get_field("name"), Some(&Value::String("CreateTest".to_string().into())));
     assert_eq!(doc.get_field("age"), Some(&Value::Integer(25)));
-    assert_eq!(doc.get_field("email"), Some(&Value::String("create@test.com".to_string())));
+    assert_eq!(doc.get_field("email"), Some(&Value::String("create@test.com".to_string().into())));
     assert_eq!(doc.get_field("active"), Some(&Value::Boolean(true)));
     assert_eq!(doc.get_field("score"), Some(&Value::Float(88.5)));
     
@@ -256,7 +256,7 @@ fn test_crud_read_operations() {
     let query = parse_oql(r#"users.where { .name == "Alice" }"#).expect("Failed to parse filtered SELECT");
     let results = fixture.executor.execute_query(&query).expect("Failed to execute filtered SELECT");
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].get_field("name"), Some(&Value::String("Alice".to_string())));
+    assert_eq!(results[0].get_field("name"), Some(&Value::String("Alice".to_string().into())));
     
     // Test SELECT with aliases
     let query = parse_oql("users.select { full_name: .name, years: .age }").expect("Failed to parse aliased SELECT");
@@ -283,7 +283,7 @@ fn test_crud_update_operations() {
     
     assert_eq!(results.len(), 1);
     let updated_doc = &results[0];
-    assert_eq!(updated_doc.get_field("name"), Some(&Value::String("Alice".to_string())));
+    assert_eq!(updated_doc.get_field("name"), Some(&Value::String("Alice".to_string().into())));
     assert_eq!(updated_doc.get_field("age"), Some(&Value::Integer(31))); // Updated
     assert_eq!(updated_doc.get_field("score"), Some(&Value::Float(96.0))); // Updated
     assert_eq!(updated_doc.get_field("active"), Some(&Value::Boolean(true))); // Unchanged
@@ -317,7 +317,7 @@ fn test_crud_delete_operations() {
     
     assert_eq!(results.len(), 1);
     let deleted_doc = &results[0];
-    assert_eq!(deleted_doc.get_field("name"), Some(&Value::String("Bob".to_string())));
+    assert_eq!(deleted_doc.get_field("name"), Some(&Value::String("Bob".to_string().into())));
     
     // Verify deletion from storage
     let stored = fixture.store.get_document("users", &deleted_doc.id).unwrap();
@@ -330,7 +330,7 @@ fn test_crud_delete_operations() {
     
     let remaining_names: Vec<String> = remaining.iter()
         .filter_map(|d| match d.get_field("name") {
-            Some(Value::String(name)) => Some(name.clone()),
+            Some(Value::String(name)) => Some(name.to_string()),
             _ => None,
         })
         .collect();

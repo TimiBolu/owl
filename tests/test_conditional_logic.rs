@@ -20,7 +20,7 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) {
     let customers = vec![
         Document::with_id("cust_1".to_string(), "customers".to_string(), {
             let mut fields = owl_db::Fields::default();
-            fields.insert("name".to_string(), Value::String("Alice".to_string()));
+            fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
             fields.insert("age".to_string(), Value::Integer(25));
             fields.insert("premium".to_string(), Value::Boolean(true));
             fields.insert("active".to_string(), Value::Boolean(true));
@@ -28,7 +28,7 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) {
         }),
         Document::with_id("cust_2".to_string(), "customers".to_string(), {
             let mut fields = owl_db::Fields::default();
-            fields.insert("name".to_string(), Value::String("Bob".to_string()));
+            fields.insert("name".to_string(), Value::String("Bob".to_string().into()));
             fields.insert("age".to_string(), Value::Integer(17));
             fields.insert("premium".to_string(), Value::Boolean(false));
             fields.insert("active".to_string(), Value::Boolean(false));
@@ -56,13 +56,13 @@ fn test_if_then_else_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("status"), Some(&Value::String("adult".to_string())));
+    assert_eq!(alice.get_field("status"), Some(&Value::String("adult".to_string().into())));
     
     // Bob (17) should be minor
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("status"), Some(&Value::String("minor".to_string())));
+    assert_eq!(bob.get_field("status"), Some(&Value::String("minor".to_string().into())));
 }
 
 #[test]
@@ -152,13 +152,13 @@ fn test_match_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("tier"), Some(&Value::String("premium".to_string())));
+    assert_eq!(alice.get_field("tier"), Some(&Value::String("premium".to_string().into())));
     
     // Bob (premium=false) should be standard tier
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("tier"), Some(&Value::String("standard".to_string())));
+    assert_eq!(bob.get_field("tier"), Some(&Value::String("standard".to_string().into())));
 }
 
 #[test]
@@ -184,13 +184,13 @@ fn test_nested_conditional_logic() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("category"), Some(&Value::String("VIP".to_string())));
+    assert_eq!(alice.get_field("category"), Some(&Value::String("VIP".to_string().into())));
     
     // Bob (premium=false, active=false) should be Inactive
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("category"), Some(&Value::String("Inactive".to_string())));
+    assert_eq!(bob.get_field("category"), Some(&Value::String("Inactive".to_string().into())));
 }
 
 #[test]
@@ -242,13 +242,13 @@ fn test_block_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("category"), Some(&Value::String("adult".to_string())));
+    assert_eq!(alice.get_field("category"), Some(&Value::String("adult".to_string().into())));
     
     // Bob (17) should be minor
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("category"), Some(&Value::String("minor".to_string())));
+    assert_eq!(bob.get_field("category"), Some(&Value::String("minor".to_string().into())));
 }
 
 #[test]
@@ -273,13 +273,13 @@ fn test_nested_block_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("status"), Some(&Value::String("VIP Active".to_string())));
+    assert_eq!(alice.get_field("status"), Some(&Value::String("VIP Active".to_string().into())));
     
     // Bob (premium=false, active=false) should be "Regular Inactive"
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("status"), Some(&Value::String("Regular Inactive".to_string())));
+    assert_eq!(bob.get_field("status"), Some(&Value::String("Regular Inactive".to_string().into())));
 }
 
 #[test]
@@ -301,13 +301,13 @@ fn test_dual_syntax_single_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("category"), Some(&Value::String("adult".to_string())));
+    assert_eq!(alice.get_field("category"), Some(&Value::String("adult".to_string().into())));
     
     // Bob (17) should be minor
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("category"), Some(&Value::String("minor".to_string())));
+    assert_eq!(bob.get_field("category"), Some(&Value::String("minor".to_string().into())));
 }
 
 #[test]
@@ -333,11 +333,11 @@ fn test_dual_syntax_block_expressions() {
     let alice = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Alice")
     }).unwrap();
-    assert_eq!(alice.get_field("tier"), Some(&Value::String("premium_customer".to_string())));
+    assert_eq!(alice.get_field("tier"), Some(&Value::String("premium_customer".to_string().into())));
     
     // Bob (premium=false) should be standard_customer
     let bob = results.iter().find(|doc| {
         matches!(doc.get_field("name"), Some(Value::String(name)) if name == "Bob")
     }).unwrap();
-    assert_eq!(bob.get_field("tier"), Some(&Value::String("standard_customer".to_string())));
+    assert_eq!(bob.get_field("tier"), Some(&Value::String("standard_customer".to_string().into())));
 }

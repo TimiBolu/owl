@@ -988,7 +988,7 @@ mod tests {
             IndexManager::new_with_backend(Arc::new(RealClock::new()), IndexBackendKind::InMemory);
 
         let mut profile = crate::document::Fields::default();
-        profile.insert("country".to_string(), Value::String("NG".to_string()));
+        profile.insert("country".to_string(), Value::String("NG".to_string().into()));
         profile.insert("age".to_string(), Value::Integer(29));
 
         let mut fields = crate::document::Fields::default();

@@ -136,7 +136,7 @@ fn decode_params(buf: &[u8], pos: &mut usize) -> Result<HashMap<String, Value>, 
                     .map_err(|_| "invalid utf8 string param")?
                     .to_string();
                 *pos += slen;
-                Value::String(s)
+                Value::String(s.into())
             }
             _ => return Err(format!("unknown param tag {tag}")),
         };

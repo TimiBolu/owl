@@ -29,10 +29,10 @@ impl Db {
                 fields
                     .iter()
                     .map(|field| match row.get_field(field) {
-                        Some(Value::String(text)) => text.clone(),
-                        Some(Value::Integer(number)) => number.to_string(),
-                        Some(Value::Null) | None => "null".to_string(),
-                        Some(other) => format!("{other:?}"),
+                        Some(Value::String(text)) => text.to_string(),
+                        Some(Value::Integer(number)) => number.to_string().into(),
+                        Some(Value::Null) | None => "null".to_string().into(),
+                        Some(other) => format!("{other:?}").into(),
                     })
                     .collect()
             })
@@ -457,7 +457,7 @@ fn explain_shows_each_capture_with_its_rows() {
         )
         .unwrap_or_else(|error| panic!("{error}"));
     let row = &explained[0];
-    assert_eq!(row.get_field("path"), Some(&Value::String("general executor".to_string())));
+    assert_eq!(row.get_field("path"), Some(&Value::String("general executor".to_string().into())));
     // One step for the rows the block starts from, then one for every
     // entry from the first capture on, each with its rows in and out.
     let Some(Value::List(steps)) = row.get_field("steps") else {
@@ -468,9 +468,9 @@ fn explain_shows_each_capture_with_its_rows() {
         .map(|step| {
             let Value::Object(step) = step else { panic!("a step is an object") };
             let cell = |name: &str| match step.get(name) {
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Integer(number)) => number.to_string(),
-                _ => "-".to_string(),
+                Some(Value::String(text)) => text.to_string(),
+                Some(Value::Integer(number)) => number.to_string().into(),
+                _ => "-".to_string().into(),
             };
             assert!(matches!(step.get("ms"), Some(Value::Float(_))));
             (cell("step"), cell("rows_in"), cell("rows_out"))
@@ -518,8 +518,8 @@ fn steps(db: &Db, block: &str) -> Vec<String> {
             let Value::Object(step) = step else { panic!("a step is an object") };
             let cell = |name: &str| match step.get(name) {
                 Some(Value::String(text)) => text.clone(),
-                Some(Value::Integer(number)) => number.to_string(),
-                _ => "-".to_string(),
+                Some(Value::Integer(number)) => number.to_string().into(),
+                _ => "-".to_string().into(),
             };
             format!("{} | {} | {}", cell("step"), cell("rows_in"), cell("rows_out"))
         })

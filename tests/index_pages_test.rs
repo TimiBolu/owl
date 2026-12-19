@@ -21,7 +21,7 @@ fn item(id: String, value: i64) -> Document {
         "items".to_string(),
         Fields::from_iter([
             ("n".to_string(), Value::Integer(value)),
-            ("name".to_string(), Value::String(format!("name {value}"))),
+            ("name".to_string(), Value::String(format!("name {value}").into())),
         ]),
     )
 }

@@ -209,11 +209,11 @@ struct Loaded {
 
 fn owl_value(cell: &Cell) -> Option<Value> {
     Some(match cell {
-        Cell::Text(value) => Value::String(value.clone()),
+        Cell::Text(value) => Value::String(value.clone().into()),
         Cell::Int(value) => Value::Integer(*value),
         Cell::Float(value) => Value::Float(*value),
         Cell::Absent => return None,
-        Cell::Texts(values) => Value::List(values.iter().cloned().map(Value::String).collect()),
+        Cell::Texts(values) => Value::List(values.iter().cloned().map(|text| Value::String(text.into())).collect()),
         Cell::Rows(rows) => Value::List(rows.iter().map(|row| Value::Object(owl_row(row))).collect()),
     })
 }

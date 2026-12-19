@@ -675,7 +675,7 @@ fn decode_dynamic(input: &[u8], cursor: &mut usize, depth: usize) -> OQLResult<V
             let bytes = take_sized(input, cursor)?;
             let value = std::str::from_utf8(bytes)
                 .map_err(|_| OQLError::storage_error("string is not valid UTF-8", None))?;
-            Ok(Value::String(value.to_string()))
+            Ok(Value::String(value.to_string().into()))
         }
         TAG_INTEGER => Ok(Value::Integer(i64::from_le_bytes(
             take(input, cursor, 8)?.try_into().unwrap(),
@@ -932,7 +932,7 @@ mod tests {
             id: "event-1".to_string(),
             schema: "events".into(),
             fields: crate::document::Fields::from_iter([
-                ("message".to_string(), Value::String("boom".to_string())),
+                ("message".to_string(), Value::String("boom".to_string().into())),
                 ("count".to_string(), Value::Integer(-42)),
                 ("ratio".to_string(), Value::Float(1.25)),
                 ("active".to_string(), Value::Boolean(true)),
@@ -947,13 +947,13 @@ mod tests {
                 ),
                 (
                     "items".to_string(),
-                    Value::List(vec![Value::Integer(1), Value::String("two".to_string())]),
+                    Value::List(vec![Value::Integer(1), Value::String("two".to_string().into())]),
                 ),
                 (
                     "attrs".to_string(),
                     Value::Object(crate::document::Fields::from_iter([(
                         "region".to_string(),
-                        Value::String("ng".to_string()),
+                        Value::String("ng".to_string().into()),
                     )])),
                 ),
                 ("missing".to_string(), Value::Null),
@@ -995,7 +995,7 @@ mod tests {
         let decoded =
             RecordCodec::decode_projection(&encoded, &compiled, Some(&projection)).unwrap();
         assert_eq!(decoded.fields.len(), 2);
-        assert_eq!(decoded.fields["message"], Value::String("boom".to_string()));
+        assert_eq!(decoded.fields["message"], Value::String("boom".to_string().into()));
         assert_eq!(decoded.fields["count"], Value::Integer(-42));
     }
 
@@ -1056,7 +1056,7 @@ mod tests {
     fn field_ids_survive_schema_evolution() {
         let first = CompiledSchema::first(&schema(), 1).unwrap();
         let names = HashMap::from([
-            ("message".to_string(), Value::String(String::new())),
+            ("message".to_string(), Value::String(String::new().into())),
             ("new_field".to_string(), Value::Integer(1)),
         ]);
         let evolved = CompiledSchema::evolve(&first, names.keys()).unwrap();
