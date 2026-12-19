@@ -436,7 +436,7 @@ impl DocumentStore for DistributedStorage {
                         .objref_cache
                         .write()
                         .map_err(|_| OQLError::generic("Failed to acquire write lock"))?;
-                    let key = (document.schema.clone(), document.id.clone());
+                    let key = (document.schema.to_string(), document.id.clone());
                     cache.insert(key, global_ref);
                 }
             }
@@ -452,7 +452,7 @@ impl DocumentStore for DistributedStorage {
                     .remote_cache
                     .write()
                     .map_err(|_| OQLError::generic("Failed to acquire write lock"))?;
-                let key = (target_shard, document.schema.clone(), document.id.clone());
+                let key = (target_shard, document.schema.to_string(), document.id.clone());
                 cache.remove(&key);
             }
 
@@ -514,7 +514,7 @@ impl DocumentStore for DistributedStorage {
             };
 
             for doc in docs {
-                let key = (doc.schema.clone(), doc.id.clone());
+                let key = (doc.schema.to_string(), doc.id.clone());
                 if seen.insert(key) {
                     all_documents.push(doc);
                 }
@@ -706,7 +706,7 @@ mod tests {
         #[allow(dead_code)]
         fn add_document(&self, shard_id: ShardId, document: Document) {
             let mut docs = self.documents.write().unwrap();
-            let key = (shard_id, document.schema.clone(), document.id.clone());
+            let key = (shard_id, document.schema.to_string(), document.id.clone());
             docs.insert(key, document);
         }
 
@@ -759,7 +759,7 @@ mod tests {
 
         fn put_document_remote(&self, shard_id: ShardId, document: &Document) -> OQLResult<()> {
             let mut docs = self.documents.write().unwrap();
-            let key = (shard_id, document.schema.clone(), document.id.clone());
+            let key = (shard_id, document.schema.to_string(), document.id.clone());
             docs.insert(key, document.clone());
             Ok(())
         }

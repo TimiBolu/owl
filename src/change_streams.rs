@@ -545,7 +545,7 @@ impl<S: DocumentStore + Send + Sync + 'static> DocumentStore for ChangeTrackingS
 
         let change = DocumentChange::new(
             document.id.clone(),
-            document.schema.clone(),
+            document.schema.to_string(),
             change_type,
             old_document,
             Some(document.clone()),

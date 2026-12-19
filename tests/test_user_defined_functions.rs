@@ -22,7 +22,7 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) -> OQLResult<()> {
     let customers = vec![
         Document {
             id: "cust_1".to_string(),
-            schema: "customers".to_string(),
+            schema: "customers".into(),
             fields: [
                 ("name".to_string(), Value::String("Alice".to_string())),
                 ("age".to_string(), Value::Integer(30)),
@@ -34,7 +34,7 @@ fn setup_test_data(executor: &QueryExecutor<RustStore>) -> OQLResult<()> {
         },
         Document {
             id: "cust_2".to_string(),
-            schema: "customers".to_string(),
+            schema: "customers".into(),
             fields: [
                 ("name".to_string(), Value::String("Bob".to_string())),
                 ("age".to_string(), Value::Integer(25)),

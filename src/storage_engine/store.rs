@@ -1198,7 +1198,7 @@ impl WrittenKeys {
             match operation {
                 WriteOperation::PutDocument(document) => {
                     keys.documents
-                        .insert((document.schema.clone(), document.id.clone()));
+                        .insert((document.schema.to_string(), document.id.clone()));
                 }
                 WriteOperation::DeleteDocument { schema, id } => {
                     keys.documents.insert((schema.clone(), id.clone()));
@@ -4735,7 +4735,7 @@ impl StoreCore {
                 let schema = state
                     .compiled_schemas
                     .get(&(segment.collection_id(), segment.schema_version()))
-                    .map(|compiled| compiled.name.clone())
+                    .map(|compiled| compiled.name.to_string())
                     .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
                 let id = segment.document_id(*row)?;
                 state.object_directory.remove(object_ref);
@@ -6230,10 +6230,10 @@ impl RustStore {
         for operation in operations {
             match operation {
                 WriteOperation::PutDocument(document) => {
-                    if let Some(schema) = logical_schemas.get(&document.schema) {
+                    if let Some(schema) = logical_schemas.get(document.schema.as_str()) {
                         schema.validate_document(&document.fields)?;
                     }
-                    let key = (document.schema.clone(), document.id.clone());
+                    let key = (document.schema.to_string(), document.id.clone());
                     let collection_id = ensure_collection_id(
                         &document.schema,
                         &mut collection_ids,
@@ -6259,7 +6259,7 @@ impl RustStore {
                     };
                     known_documents.insert(key, Some(object_ref));
 
-                    for index in scalar_indexes.get(&document.schema).into_iter().flatten() {
+                    for index in scalar_indexes.get(document.schema.as_str()).into_iter().flatten() {
                         validate_index_definition(index)?;
                         let _ = document_index_key(&document, index)?;
                         if index.unique {
@@ -6280,7 +6280,7 @@ impl RustStore {
                         &compiled_schemas,
                         collection_id,
                     );
-                    let compiled = if let Some(schema) = logical_schemas.get(&document.schema) {
+                    let compiled = if let Some(schema) = logical_schemas.get(document.schema.as_str()) {
                         match previous {
                             Some(previous) => {
                                 CompiledSchema::evolve(previous, schema.fields.keys())?
@@ -6304,7 +6304,7 @@ impl RustStore {
                     if previous != Some(&compiled) {
                         compiled_schemas
                             .insert((collection_id, compiled.version), compiled.clone());
-                        current_schema_versions.insert(document.schema.clone(), compiled.version);
+                        current_schema_versions.insert(document.schema.to_string(), compiled.version);
                         mutations.push(Mutation::PutCompiledSchema(compiled.clone()));
                     }
                     let record = RecordCodec::encode(&document, object_ref, &compiled)?;
@@ -6397,14 +6397,14 @@ impl RustStore {
         for operation in operations {
             match operation {
                 WriteOperation::PutDocument(document) => {
-                    let schema = state.schemas.get(&document.schema);
+                    let schema = state.schemas.get(document.schema.as_str());
                     if let Some(schema) = schema {
                         schema.validate_document(&document.fields)?;
                     }
                     let collection_id =
-                        if let Some(&id) = state.collection_ids.get(&document.schema) {
+                        if let Some(&id) = state.collection_ids.get(document.schema.as_str()) {
                             id
-                        } else if let Some(&id) = new_collection_ids.get(&document.schema) {
+                        } else if let Some(&id) = new_collection_ids.get(document.schema.as_str()) {
                             id
                         } else {
                             if next_collection_id == 0 {
@@ -6415,13 +6415,13 @@ impl RustStore {
                             }
                             let id = next_collection_id;
                             next_collection_id = next_collection_id.checked_add(1).unwrap_or(0);
-                            new_collection_ids.insert(document.schema.clone(), id);
+                            new_collection_ids.insert(document.schema.to_string(), id);
                             id
                         };
 
                     let need_key = multi || !reserved.is_empty();
                     let key = if need_key {
-                        Some((document.schema.clone(), document.id.clone()))
+                        Some((document.schema.to_string(), document.id.clone()))
                     } else {
                         None
                     };
@@ -6455,7 +6455,7 @@ impl RustStore {
                     }
 
                     let mut has_unique = false;
-                    if let Some(indexes) = state.scalar_indexes.get(&document.schema) {
+                    if let Some(indexes) = state.scalar_indexes.get(document.schema.as_str()) {
                         for index in indexes {
                             validate_index_definition(index)?;
                             let _ = document_index_key(&document, index)?;
@@ -6476,8 +6476,8 @@ impl RustStore {
                     }
 
                     let previous = new_schema_versions
-                        .get(&document.schema)
-                        .or_else(|| state.current_schema_versions.get(&document.schema))
+                        .get(document.schema.as_str())
+                        .or_else(|| state.current_schema_versions.get(document.schema.as_str()))
                         .and_then(|&version| {
                             new_compiled_schemas
                                 .get(&(collection_id, version))
@@ -6513,7 +6513,7 @@ impl RustStore {
                                 new_compiled_schemas
                                     .insert((collection_id, compiled.version), compiled.clone());
                                 new_schema_versions
-                                    .insert(document.schema.clone(), compiled.version);
+                                    .insert(document.schema.to_string(), compiled.version);
                                 mutations.push(Mutation::PutCompiledSchema(compiled));
                             }
                             encoded
@@ -6527,7 +6527,7 @@ impl RustStore {
                         let encoded = RecordCodec::encode(&document, object_ref, &compiled)?;
                         new_compiled_schemas
                             .insert((collection_id, compiled.version), compiled.clone());
-                        new_schema_versions.insert(document.schema.clone(), compiled.version);
+                        new_schema_versions.insert(document.schema.to_string(), compiled.version);
                         mutations.push(Mutation::PutCompiledSchema(compiled));
                         encoded
                     };
@@ -7130,7 +7130,7 @@ impl RustStore {
         for mutation in batch.mutations {
             match mutation {
                 Mutation::PutCompiledSchema(compiled) => {
-                    if let Some(existing) = state.collection_ids.get(&compiled.name) {
+                    if let Some(existing) = state.collection_ids.get(compiled.name.as_str()) {
                         if *existing != compiled.collection_id {
                             return Err(OQLError::storage_error(
                                 "compiled schema collection ID conflicts with catalog",
@@ -7149,13 +7149,13 @@ impl RustStore {
                     }
                     state
                         .collection_ids
-                        .insert(compiled.name.clone(), compiled.collection_id);
+                        .insert(compiled.name.to_string(), compiled.collection_id);
                     state.next_collection_id = state
                         .next_collection_id
                         .max(compiled.collection_id.saturating_add(1));
                     state
                         .current_schema_versions
-                        .insert(compiled.name.clone(), compiled.version);
+                        .insert(compiled.name.to_string(), compiled.version);
                     state.compiled_schemas.insert(key, compiled);
                 }
                 Mutation::PutDocument { record, object_ref } => {
@@ -7206,13 +7206,13 @@ impl RustStore {
                         )?;
                     }
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
-                    let delta_schema = document.schema.clone();
+                    let delta_schema = document.schema.to_string();
                     let delta_id = document.id.clone();
                     state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
                     state.forget_count(&delta_schema);
                     state
                         .collection_rows
-                        .entry(document.schema.clone())
+                        .entry(document.schema.to_string())
                         .or_default()
                         .insert(document.id.clone(), object_ref);
                     state
@@ -7342,7 +7342,7 @@ impl RustStore {
             match mutation {
                 Mutation::PutCompiledSchema(compiled) => {
                     if collection_ids
-                        .get(&compiled.name)
+                        .get(compiled.name.as_str())
                         .is_some_and(|id| *id != compiled.collection_id)
                     {
                         return Err(OQLError::storage_error(
@@ -7360,7 +7360,7 @@ impl RustStore {
                             None,
                         ));
                     }
-                    collection_ids.insert(compiled.name.clone(), compiled.collection_id);
+                    collection_ids.insert(compiled.name.to_string(), compiled.collection_id);
                     compiled_schemas.insert(key, compiled.clone());
                 }
                 Mutation::PutDocument { record, object_ref } => {
@@ -7459,7 +7459,7 @@ fn apply_compaction_batch(
             Mutation::PutCompiledSchema(compiled) => {
                 if state
                     .collection_ids
-                    .get(&compiled.name)
+                    .get(compiled.name.as_str())
                     .is_some_and(|id| *id != compiled.collection_id)
                     || state
                         .compiled_schemas
@@ -7473,13 +7473,13 @@ fn apply_compaction_batch(
                 }
                 state
                     .collection_ids
-                    .insert(compiled.name.clone(), compiled.collection_id);
+                    .insert(compiled.name.to_string(), compiled.collection_id);
                 state.next_collection_id = state
                     .next_collection_id
                     .max(compiled.collection_id.saturating_add(1));
                 state
                     .current_schema_versions
-                    .insert(compiled.name.clone(), compiled.version);
+                    .insert(compiled.name.to_string(), compiled.version);
                 state
                     .compiled_schemas
                     .insert((compiled.collection_id, compiled.version), compiled);
@@ -7511,7 +7511,7 @@ fn apply_compaction_batch(
                         *next = (*next).max(object_ref.object_id().saturating_add(1))
                     })
                     .or_insert_with(|| object_ref.object_id().saturating_add(1));
-                overlay.put(compiled.name.clone(), id, object_ref, record)?;
+                overlay.put(compiled.name.to_string(), id, object_ref, record)?;
             }
             Mutation::DeleteDocument {
                 schema,
@@ -8533,7 +8533,7 @@ fn take_out_base_entries(
     ids_number: usize,
     gone: &mut IndexSorter,
 ) -> OQLResult<()> {
-    for definition in state.scalar_indexes.get(&document.schema).into_iter().flatten() {
+    for definition in state.scalar_indexes.get(document.schema.as_str()).into_iter().flatten() {
         let number = *index_numbers
             .get(&(definition.schema.clone(), definition.name.clone()))
             .ok_or_else(|| OQLError::storage_error("compaction index builder is missing", None))?;
@@ -9196,7 +9196,7 @@ fn add_compaction_indexes(
         .ok_or_else(|| OQLError::storage_error("a row to index was not made a document", None))?;
     for definition in state
         .scalar_indexes
-        .get(&document.schema)
+        .get(document.schema.as_str())
         .into_iter()
         .flatten()
     {
@@ -9438,7 +9438,7 @@ fn rebuild_typed_id_fences(state: &mut State) -> OQLResult<()> {
                 None,
             ));
         }
-        let collection_fences = fences.entry(compiled.name.clone()).or_default();
+        let collection_fences = fences.entry(compiled.name.to_string()).or_default();
         if collection_fences
             .last()
             .is_some_and(|previous| previous.last >= first)
@@ -9478,7 +9478,7 @@ fn install_typed_id_fences(state: &mut State, locator: &TypedLocatorLeaf) -> OQL
             .compiled_schemas
             .get(&(segment.collection_id(), segment.schema_version()))
             .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-        let collection_fences = fences.entry(compiled.name.clone()).or_default();
+        let collection_fences = fences.entry(compiled.name.to_string()).or_default();
         if collection_fences
             .last()
             .is_some_and(|previous| previous.last >= persisted.first)
@@ -10445,11 +10445,11 @@ fn logical_object_identity(
     object_ref: ObjRef,
 ) -> OQLResult<Option<(String, DocumentId)>> {
     if let Some(document) = state.object_directory.get(&object_ref) {
-        return Ok(Some((document.schema.clone(), document.id.clone())));
+        return Ok(Some((document.schema.to_string(), document.id.clone())));
     }
     let Some((segment_index, row)) = state.typed_row_locations.get(&object_ref)? else {
         return Ok(record_document(state, object_ref)?
-            .map(|(document, _)| (document.schema.clone(), document.id.clone())));
+            .map(|(document, _)| (document.schema.to_string(), document.id.clone())));
     };
     let segment = state.typed_segments.get(segment_index).ok_or_else(|| {
         OQLError::storage_error("typed row location references a missing segment", None)
@@ -10457,7 +10457,7 @@ fn logical_object_identity(
     let schema = state
         .compiled_schemas
         .get(&(segment.collection_id(), segment.schema_version()))
-        .map(|compiled| compiled.name.clone())
+        .map(|compiled| compiled.name.to_string())
         .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
     Ok(Some((schema, segment.document_id(row)?)))
 }
@@ -10495,8 +10495,8 @@ fn typed_row_remains_checkpoint_authoritative(
         return Ok(false);
     };
     Ok(segment.authoritative()
-        && state.current_schema_versions.get(&compiled.name) == Some(&segment.schema_version())
-        && state.schemas.get(&compiled.name).is_some_and(|schema| {
+        && state.current_schema_versions.get(compiled.name.as_str()) == Some(&segment.schema_version())
+        && state.schemas.get(compiled.name.as_str()).is_some_and(|schema| {
             segment
                 .load()
                 .is_ok_and(|segment| segment.matches_schema(compiled, schema))
@@ -10606,7 +10606,7 @@ fn restore_checkpoint(
     }
     let mut compiled_schemas = HashMap::new();
     for compiled in metadata.compiled_schemas {
-        if collection_ids.get(&compiled.name) != Some(&compiled.collection_id) {
+        if collection_ids.get(compiled.name.as_str()) != Some(&compiled.collection_id) {
             return Err(OQLError::storage_error(
                 "checkpoint compiled schema conflicts with collection catalog",
                 None,
@@ -10790,12 +10790,12 @@ fn restore_checkpoint(
                     })?;
                 let (schema, id, document) = if position < room {
                     let document = RecordCodec::decode(&record, compiled)?;
-                    (document.schema.clone(), document.id.clone(), Some(document))
+                    (document.schema.to_string(), document.id.clone(), Some(document))
                 } else {
                     let id = RecordCodec::trusted_view(&record, compiled)?
                         .external_id()?
                         .to_string();
-                    (compiled.name.clone(), id, None)
+                    (compiled.name.to_string(), id, None)
                 };
                 let next = next_object_ids
                     .get(&object_ref.collection_id())
@@ -10916,10 +10916,10 @@ fn validate_typed_segment_catalog(
                     None,
                 )
             })?;
-        let _schema = state.schemas.get(&compiled.name).ok_or_else(|| {
+        let _schema = state.schemas.get(compiled.name.as_str()).ok_or_else(|| {
             OQLError::storage_error("typed checkpoint segment has no logical schema", None)
         })?;
-        if state.current_schema_versions.get(&compiled.name) != Some(&segment.schema_version())
+        if state.current_schema_versions.get(compiled.name.as_str()) != Some(&segment.schema_version())
             || (segment.authoritative() && segment.column_count() != compiled.fields.len())
         {
             return Err(OQLError::storage_error(
@@ -11121,7 +11121,7 @@ fn document_index_value(document: &Document, path: &str) -> Option<Value> {
     }
     match normalized {
         "id" => return Some(Value::String(document.id.clone())),
-        "schema" => return Some(Value::String(document.schema.clone())),
+        "schema" => return Some(Value::String(document.schema.to_string())),
         "created_at" => return Some(Value::DateTime(document.created_at)),
         "updated_at" => return Some(Value::DateTime(document.updated_at)),
         "version" => return i64::try_from(document.version).ok().map(Value::Integer),
@@ -15206,7 +15206,7 @@ fn derive_reverse_references(
             .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
         let schema = state
             .schemas
-            .get(&compiled.name)
+            .get(compiled.name.as_str())
             .ok_or_else(|| OQLError::storage_error("logical schema is missing", None))?;
         if !schema
             .fields
@@ -15247,7 +15247,7 @@ fn derive_reverse_references(
                         .entry(target)
                         .or_default()
                         .push(ReverseReferenceEntry {
-                            source_schema: compiled.name.clone(),
+                            source_schema: compiled.name.to_string(),
                             source_id: segment.document_ids[row].clone(),
                             field_path: field.name.clone(),
                         });
@@ -15332,7 +15332,7 @@ fn collect_reference_targets(
                 .entry(*object_ref)
                 .or_default()
                 .push(ReverseReferenceEntry {
-                    source_schema: source.schema.clone(),
+                    source_schema: source.schema.to_string(),
                     source_id: source.id.clone(),
                     field_path: path.to_string(),
                 });

@@ -69,7 +69,7 @@ struct DeletePayload {
 impl SerializedDocument {
     pub fn new(document: Document) -> Self {
         Self {
-            schema: document.schema.clone(),
+            schema: document.schema.to_string(),
             id: document.id.clone(),
             document,
             version: 1, // Start with version 1
@@ -78,7 +78,7 @@ impl SerializedDocument {
 
     pub fn with_version(document: Document, version: u64) -> Self {
         Self {
-            schema: document.schema.clone(),
+            schema: document.schema.to_string(),
             id: document.id.clone(),
             document,
             version,
@@ -207,7 +207,7 @@ impl WALFirstStorage {
                 .document_index
                 .write()
                 .map_err(|_| OQLError::generic("Failed to acquire document index lock"))?;
-            let key = (document.schema.clone(), document.id.clone());
+            let key = (document.schema.to_string(), document.id.clone());
             index.insert(key, reservation.objref);
         }
 

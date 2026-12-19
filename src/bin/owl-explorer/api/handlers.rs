@@ -1811,7 +1811,7 @@ pub fn duplicate_document(
         *id_value = format!("{}_copy_{}", id_value, suffix);
     }
 
-    let duplicated = Document::new(source.schema.clone(), fields);
+    let duplicated = Document::new(source.schema.to_string(), fields);
     let schema = store
         .get_schema(&req.schema)
         .map_err(|e| e.to_string())?

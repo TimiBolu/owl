@@ -23,11 +23,126 @@ pub fn timestamp_now() -> DateTime<Utc> {
     to_stored_precision(Utc::now())
 }
 
+/// The name of a document's collection. Rows of one collection share it, so
+/// copying a row bumps a count instead of copying the text. It reads, compares,
+/// hashes and serializes as the text does.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SchemaName(std::sync::Arc<str>);
+
+impl SchemaName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SchemaName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for SchemaName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SchemaName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SchemaName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl std::fmt::Display for SchemaName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, formatter)
+    }
+}
+
+impl From<String> for SchemaName {
+    fn from(name: String) -> Self {
+        Self(name.into())
+    }
+}
+
+impl From<&String> for SchemaName {
+    fn from(name: &String) -> Self {
+        Self(name.as_str().into())
+    }
+}
+
+impl From<&str> for SchemaName {
+    fn from(name: &str) -> Self {
+        Self(name.into())
+    }
+}
+
+impl From<SchemaName> for String {
+    fn from(name: SchemaName) -> Self {
+        name.0.to_string()
+    }
+}
+
+impl PartialEq<str> for SchemaName {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SchemaName {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for SchemaName {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<SchemaName> for String {
+    fn eq(&self, other: &SchemaName) -> bool {
+        self.as_str() == &*other.0
+    }
+}
+
+impl PartialEq<SchemaName> for &str {
+    fn eq(&self, other: &SchemaName) -> bool {
+        *self == &*other.0
+    }
+}
+
+impl PartialEq<SchemaName> for str {
+    fn eq(&self, other: &SchemaName) -> bool {
+        self == &*other.0
+    }
+}
+
+impl Serialize for SchemaName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Core document structure for the OQL database
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub id: DocumentId,
-    pub schema: String,
+    pub schema: SchemaName,
     pub fields: Fields,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -42,7 +157,7 @@ impl Document {
 
         Self {
             id,
-            schema,
+            schema: SchemaName::from(schema),
             fields,
             created_at: now,
             updated_at: now,
@@ -56,7 +171,7 @@ impl Document {
 
         Self {
             id,
-            schema,
+            schema: SchemaName::from(schema),
             fields,
             created_at: now,
             updated_at: now,

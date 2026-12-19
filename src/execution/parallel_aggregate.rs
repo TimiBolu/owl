@@ -307,7 +307,7 @@ impl ParallelAggregateExec {
 
         Document {
             id: "aggregate_result".to_string(),
-            schema: "aggregate".to_string(),
+            schema: "aggregate".into(),
             fields,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

@@ -576,7 +576,7 @@ impl ProjectedRowBatch {
                 .rows()
                 .map(|row| Document {
                     id: row.id().to_owned(),
-                    schema: row.schema().to_owned(),
+                    schema: row.schema().into(),
                     fields: row
                         .fields()
                         .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -596,7 +596,7 @@ impl ProjectedRowBatch {
             .zip(self.versions)
             .map(|(((id, created_at), updated_at), version)| Document {
                 id,
-                schema: self.schema.clone(),
+                schema: self.schema.as_str().into(),
                 fields: crate::document::Fields::with_capacity_and_hasher(self.columns.len(), Default::default()),
                 created_at,
                 updated_at,

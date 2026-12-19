@@ -114,7 +114,7 @@ impl NestedLoopJoinExec {
 
         Document {
             id: format!("{}_{}", left.id, right.id),
-            schema: format!("{}_{}", left.schema, right.schema),
+            schema: format!("{}_{}", left.schema, right.schema).into(),
             fields: merged_fields,
             created_at: left.created_at,
             updated_at: left.updated_at,
@@ -241,7 +241,7 @@ impl HashJoinExec {
 
         Document {
             id: format!("{}_{}", left.id, right.id),
-            schema: format!("{}_{}", left.schema, right.schema),
+            schema: format!("{}_{}", left.schema, right.schema).into(),
             fields: merged_fields,
             created_at: left.created_at,
             updated_at: left.updated_at,

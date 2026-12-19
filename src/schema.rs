@@ -467,7 +467,7 @@ impl DocumentSystemField {
                 .get("id")
                 .cloned()
                 .unwrap_or_else(|| Value::String(document.id.clone())),
-            Self::Schema => Value::String(document.schema.clone()),
+            Self::Schema => Value::String(document.schema.to_string()),
             Self::CreatedAt => Value::DateTime(document.created_at),
             Self::UpdatedAt => Value::DateTime(document.updated_at),
             Self::Version => i64::try_from(document.version)

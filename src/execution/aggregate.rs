@@ -83,7 +83,7 @@ impl GroupByExec {
 
         Document {
             id: format!("group_{}", group_key),
-            schema: "grouped".to_string(),
+            schema: "grouped".into(),
             fields,
             created_at: documents
                 .first()
@@ -349,7 +349,7 @@ impl AggregateExec {
 
         self.result = Some(Document {
             id: "aggregate_result".to_string(),
-            schema: "aggregate".to_string(),
+            schema: "aggregate".into(),
             fields,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

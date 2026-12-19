@@ -1133,7 +1133,7 @@ mod tests {
 
         fn put_document(&self, document: &Document) -> OQLResult<()> {
             self.docs.lock().unwrap().insert(
-                (document.schema.clone(), document.id.clone()),
+                (document.schema.to_string(), document.id.clone()),
                 document.clone(),
             );
             Ok(())

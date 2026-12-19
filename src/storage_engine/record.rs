@@ -37,7 +37,7 @@ pub(crate) struct CompiledField {
 /// Field names live once in this catalog entry, not in each top-level record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CompiledSchema {
-    pub name: String,
+    pub name: crate::document::SchemaName,
     pub collection_id: u16,
     pub version: u32,
     pub fields: Vec<CompiledField>,
@@ -56,7 +56,7 @@ impl CompiledSchema {
 
     pub(crate) fn infer(document: &Document, collection_id: u16) -> OQLResult<Self> {
         Self::from_names(
-            document.schema.clone(),
+            document.schema.to_string(),
             collection_id,
             1,
             document.fields.keys(),
@@ -78,7 +78,7 @@ impl CompiledSchema {
             return Ok(previous.clone());
         }
         Self::from_names(
-            previous.name.clone(),
+            previous.name.to_string(),
             previous.collection_id,
             previous.version.checked_add(1).ok_or_else(|| {
                 OQLError::storage_error("compiled schema version space exhausted", None)
@@ -136,7 +136,7 @@ impl CompiledSchema {
         }
         fields.sort_by_key(|field| field.id);
         Ok(Self {
-            name,
+            name: name.into(),
             collection_id,
             version,
             fields,
@@ -930,7 +930,7 @@ mod tests {
         let now = crate::document::timestamp_now();
         Document {
             id: "event-1".to_string(),
-            schema: "events".to_string(),
+            schema: "events".into(),
             fields: crate::document::Fields::from_iter([
                 ("message".to_string(), Value::String("boom".to_string())),
                 ("count".to_string(), Value::Integer(-42)),

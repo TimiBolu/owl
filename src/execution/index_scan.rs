@@ -115,7 +115,7 @@ impl PhysicalOperatorExec for IndexUnionExec {
             while let Some(chunk) = input.next_batch(crate::execution::DEFAULT_CHUNK_ROWS)? {
                 for document in chunk.into_documents() {
                     by_identity
-                        .entry((document.schema.clone(), document.id.clone()))
+                        .entry((document.schema.to_string(), document.id.clone()))
                         .or_insert(document);
                 }
             }

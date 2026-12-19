@@ -6467,7 +6467,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         Some(&step.field_path),
                     )? {
                         if self.evaluate_condition(&doc, filter)?
-                            && seen.insert((doc.schema.clone(), doc.id.clone()))
+                            && seen.insert((doc.schema.to_string(), doc.id.clone()))
                         {
                             next_documents.push(doc.as_ref().clone());
                         }
@@ -6481,7 +6481,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     Some(&step.field_path),
                 )?;
                 for doc in docs {
-                    let key = (doc.schema.clone(), doc.id.clone());
+                    let key = (doc.schema.to_string(), doc.id.clone());
                     if seen.insert(key) {
                         next_documents.push(doc);
                     }
@@ -6490,7 +6490,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
             current_targets = next_documents
                 .iter()
-                .map(|doc| (doc.schema.clone(), doc.id.clone()))
+                .map(|doc| (doc.schema.to_string(), doc.id.clone()))
                 .collect();
             current_documents = next_documents;
 
@@ -8929,7 +8929,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         place,
                         (
                             operations.to_vec(),
-                            row.schema.clone(),
+                            row.schema.to_string(),
                             name.clone(),
                             key.clone(),
                         ),
@@ -9791,7 +9791,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                                     .collect(),
                                 ..Document::with_id(
                                     document.id.to_string(),
-                                    document.schema.clone(),
+                                    document.schema.to_string(),
                                     crate::document::Fields::default(),
                                 )
                             },
@@ -11524,7 +11524,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let mut fields = crate::document::Fields::default();
                 fields.insert(
                     "_group_schema".to_string(),
-                    Value::String(documents.first().map(|row| row.schema.clone()).unwrap_or_default()),
+                    Value::String(documents.first().map(|row| row.schema.to_string()).unwrap_or_default()),
                 );
                 fields.insert("group_count".to_string(), Value::Integer(documents.len() as i64));
                 let key = StatementScope::keep_group_rows(documents);
@@ -13563,7 +13563,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .filter(|document| {
                     !plan
                         .deleted
-                        .contains(&(document.schema.clone(), document.id.clone()))
+                        .contains(&(document.schema.to_string(), document.id.clone()))
                 })
                 .collect();
             self.store.put_documents(&survivors)?;
@@ -13586,7 +13586,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     fn plan_delete(&self, document: &Document, plan: &mut DeletePlan) -> OQLResult<()> {
         if !plan
             .deleted
-            .insert((document.schema.clone(), document.id.clone()))
+            .insert((document.schema.to_string(), document.id.clone()))
         {
             return Ok(());
         }
@@ -13605,7 +13605,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     Some(field),
                 )?;
                 for referrer in referring {
-                    let key = (referrer.schema.clone(), referrer.id.clone());
+                    let key = (referrer.schema.to_string(), referrer.id.clone());
                     if plan.deleted.contains(&key) {
                         continue;
                     }
@@ -14700,7 +14700,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .first()
                 .map(|d| d.schema.clone())
                 .unwrap_or_default();
-            fields.insert("_group_schema".to_string(), Value::String(group_schema));
+            fields.insert("_group_schema".to_string(), Value::String(group_schema.to_string()));
 
             // The group's source rows stay as they are, shared by every
             // aggregate that reads them, and are found again by this key.
@@ -17219,7 +17219,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let origin = match &wanted {
                 Some((from, paths)) => {
                     let mut kept = crate::document::Fields::with_capacity_and_hasher(paths.len() + 1, Default::default());
-                    kept.insert(ORIGIN_NAME.to_string(), Value::String(from.clone()));
+                    kept.insert(ORIGIN_NAME.to_string(), Value::String(from.to_string()));
                     for path in paths {
                         kept.insert(
                             path.join("."),
@@ -18972,7 +18972,7 @@ impl SourceRow {
         Self {
             document: Document {
                 id: String::new(),
-                schema: String::new(),
+                schema: String::new().into(),
                 fields: crate::document::Fields::default(),
                 created_at: document.created_at,
                 updated_at: document.updated_at,
