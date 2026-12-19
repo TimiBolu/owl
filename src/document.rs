@@ -106,6 +106,10 @@ impl Document {
 
     /// Preserve document identity and metadata while replacing the visible
     /// field set for a query projection.
+    pub fn into_projected_fields(self, fields: crate::document::Fields) -> Self {
+        Self { fields, ..self }
+    }
+
     pub fn with_projected_fields(&self, fields: crate::document::Fields) -> Self {
         Self {
             id: self.id.clone(),

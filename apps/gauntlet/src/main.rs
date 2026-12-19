@@ -71,6 +71,16 @@ enum Command {
         #[arg(long)]
         only: Option<String>,
     },
+    /// Where each query's time and memory go on Owl: parsing, binding,
+    /// running, and turning rows into JSON, with the allocations of a run.
+    Profile {
+        #[arg(long, default_value_t = 2000)]
+        people: usize,
+        #[arg(long)]
+        only: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        samples: usize,
+    },
     /// Check every query and time it on both engines.
     Bench {
         #[arg(long, default_value_t = 2000)]
@@ -283,6 +293,9 @@ fn compacted() -> bool {
 struct Counting;
 
 static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times, and how many bytes in all, memory was asked for. Only ever added to.
+static ALLOCATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ALLOCATED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The most that was held at once since it was last asked for.
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -290,6 +303,8 @@ static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 // beside it does not touch the memory.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALLOCATED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
         let now = LIVE_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed) + layout.size();
         PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::alloc::System.alloc(layout) }
@@ -301,6 +316,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALLOCATED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         let now = LIVE_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
         PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
         LIVE_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
@@ -769,6 +786,79 @@ fn refused_by_check(loaded: &Loaded, oql: &str) -> Option<String> {
         .map(|problem| format!("the check refused it: {}", problem.message))
 }
 
+/// What one run of a query costs on Owl, split into the parts a caller pays for. Medians of
+/// `samples` runs after one untimed run. Memory is counted over the run of `execute_query` alone.
+fn profile(people: usize, only: Option<&str>, samples: usize) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut queries = queries(only)?;
+    // `GAUNTLET_OQL`: one query to a line, run instead of the suite's.
+    if let Ok(text) = std::env::var("GAUNTLET_OQL") {
+        queries = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .enumerate()
+            .map(|(number, line)| Query { name: format!("q{}", number + 1), oql: Some(line.to_string()), sql: String::new() })
+            .collect();
+    }
+    let loaded = load(people)?;
+    let executor = owl_db::QueryExecutor::new_with_real_clock(loaded.owl.store().clone());
+    let nothing = HashMap::new();
+    println!(
+        "{:<28} {:>8} {:>8} {:>9} {:>9} {:>9} {:>8} {:>10} {:>9}",
+        "query", "parse µs", "bind µs", "run ms", "json ms", "all ms", "rows", "allocs", "MB alloc"
+    );
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    for query in &queries {
+        let Some(oql) = query.oql.as_deref() else { continue };
+        let (mut parse, mut bind, mut run, mut all) = (vec![], vec![], vec![], vec![]);
+        let (mut allocations, mut bytes, mut rows) = (vec![], vec![], 0usize);
+        for round in 0..=samples.max(1) {
+            let started = Instant::now();
+            let parsed = owl_db::parse_oql(oql).map_err(|error| anyhow::anyhow!("{error}"))?;
+            let parse_time = started.elapsed().as_secs_f64() * 1e6;
+            let started = Instant::now();
+            let _ = owl_db::bind_parameters(&parsed, &nothing);
+            let bind_time = started.elapsed().as_secs_f64() * 1e6;
+            let (before_count, before_bytes) = (ALLOCATIONS.load(Relaxed), ALLOCATED_BYTES.load(Relaxed));
+            let started = Instant::now();
+            let result = executor.execute_query(&parsed).map_err(|error| anyhow::anyhow!("{error}"))?;
+            let run_time = started.elapsed().as_secs_f64() * 1e3;
+            let (count, size) = (ALLOCATIONS.load(Relaxed) - before_count, ALLOCATED_BYTES.load(Relaxed) - before_bytes);
+            rows = result.len();
+            drop(result);
+            let started = Instant::now();
+            loaded.owl.query(oql)?;
+            let all_time = started.elapsed().as_secs_f64() * 1e3;
+            if round > 0 {
+                parse.push(parse_time);
+                bind.push(bind_time);
+                run.push(run_time);
+                all.push(all_time);
+                allocations.push(count as f64);
+                bytes.push(size as f64);
+            }
+        }
+        let (run, all) = (median(run), median(all));
+        println!(
+            "{:<28} {:>8.1} {:>8.1} {:>9.3} {:>9.3} {:>9.3} {:>8} {:>10.0} {:>9.2}",
+            query.name,
+            median(parse),
+            median(bind),
+            run,
+            (all - run).max(0.0),
+            all,
+            rows,
+            median(allocations),
+            median(bytes) / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
 /// The median of `samples` runs after one untimed run, in milliseconds.
 fn median_ms(samples: usize, mut run: impl FnMut() -> Result<()>) -> Result<f64> {
     run()?;
@@ -944,6 +1034,7 @@ fn main() -> Result<()> {
         }
         Command::Check { people, only } => run(people, only.as_deref(), None),
         Command::Bench { people, only, samples } => run(people, only.as_deref(), Some(samples)),
+        Command::Profile { people, only, samples } => profile(people, only.as_deref(), samples),
         Command::Show { people, rows, queries } => show(people, rows, &queries),
         Command::Columns { people, samples } => columns::run(&load(people)?.owl, samples),
         Command::Export { people, to, only } => export(people, &to, only.as_deref()),

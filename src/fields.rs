@@ -92,6 +92,19 @@ impl Shape {
         }
     }
 
+    /// The shape of fields given these names in this order, or none when a name is repeated.
+    /// It is the shape a row gets by inserting the names one at a time, so the two are shared.
+    pub fn of_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Arc<Shape>> {
+        let mut shape = Self::empty();
+        for name in names {
+            if shape.place(name).is_some() {
+                return None;
+            }
+            shape = shape.with(name);
+        }
+        Some(shape)
+    }
+
     /// This shape with `name` added at the end.
     fn with(self: &Arc<Self>, name: &str) -> Arc<Shape> {
         if let Some(known) = self
@@ -155,6 +168,15 @@ impl Fields {
         Self {
             shape: Shape::empty(),
             values: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Fields of a known shape, one value for each of its names.
+    pub fn from_shape(shape: Arc<Shape>, values: Vec<Value>) -> Self {
+        debug_assert_eq!(shape.names.len(), values.len());
+        Self {
+            shape,
+            values: values.into_iter().map(Some).collect(),
         }
     }
 

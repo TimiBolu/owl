@@ -809,6 +809,42 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }));
                 }
             }
+            // A query that is run in two parts reads the first part's rows
+            // for what the whole of it reads: when every field that is read
+            // is one the schema declares, the rest are not decoded.
+            if whole.is_none()
+                && !matches!(before.last(), Some(Operation::Select(_)))
+                && before.iter().all(|operation| {
+                    matches!(
+                        operation,
+                        Operation::Where(_) | Operation::Sort(_) | Operation::Limit(_) | Operation::Offset(_)
+                    )
+                })
+            {
+                if let (Some(read), Some(schema)) = (self.fields_read_by(query), self.schema_of(&query.collection)?) {
+                    // A name the schema does not declare is not held by any row (a
+                    // row may not hold what the schema does not declare), so it reads
+                    // as absent with the other fields decoded or not.
+                    let stored: Vec<String> = read
+                        .iter()
+                        .filter(|name| schema.fields.contains_key(*name))
+                        .cloned()
+                        .collect();
+                    if !stored.is_empty() && stored.len() < schema.fields.len() {
+                        let mut stored = stored;
+                        stored.sort();
+                        before.push(Operation::Select(SelectBlock {
+                            fields: stored
+                                .into_iter()
+                                .map(|name| crate::parser::SelectField {
+                                    alias: None,
+                                    expression: Expression::FieldAccess(FieldAccess { path: vec![name] }),
+                                })
+                                .collect(),
+                        }));
+                    }
+                }
+            }
             // For `explain()`: the steps as they are taken. Taken out
             // while this query runs, so a query nested in it notes nothing.
             let mut recording = EXPLAIN_STEPS.with(|steps| steps.borrow_mut().take());
@@ -11545,9 +11581,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             // Handle regular projection - return one document per input document
             let mut projected_documents = Vec::with_capacity(documents.len());
+            let planned = Self::plan_select(select_block);
             for document in documents {
-                let projected_fields = self.select_row(&document, select_block)?;
-                projected_documents.push(document.with_projected_fields(projected_fields));
+                let projected_fields = match &planned {
+                    Some(shape) => self.select_row_planned(&document, select_block, shape)?,
+                    None => self.select_row(&document, select_block)?,
+                };
+                projected_documents.push(document.into_projected_fields(projected_fields));
             }
             Ok(projected_documents)
         }
@@ -11596,9 +11636,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let frame = std::rc::Rc::new(WindowFrame::new(rows)?);
             WINDOWS.with(|frames| frames.borrow_mut().push(frame.clone()));
             let _guard = WindowGuard;
+            let planned = Self::plan_select(select_block);
             for (position, row) in frame.rows.iter().enumerate() {
                 frame.position.set(position);
-                projected.push(row.with_projected_fields(self.select_row(row, select_block)?));
+                let fields = match &planned {
+                    Some(shape) => self.select_row_planned(row, select_block, shape)?,
+                    None => self.select_row(row, select_block)?,
+                };
+                projected.push(row.with_projected_fields(fields));
             }
             Ok(())
         };
@@ -12097,6 +12142,53 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
     /// The fields one row takes when a `select` without aggregates shapes
     /// it.
+    /// What a select gives for every row, worked out once: when each entry is one plain value
+    /// under a name of its own, the shape of the rows it makes, so that no row looks the names up
+    /// again.
+    fn plan_select(select_block: &SelectBlock) -> Option<Arc<crate::fields::Shape>> {
+        let mut names = Vec::with_capacity(select_block.fields.len());
+        for field in &select_block.fields {
+            if field.alias.is_none() && Self::is_all_fields(&field.expression) {
+                return None;
+            }
+            if let Expression::FunctionCall { name, .. } = &field.expression {
+                if name == crate::parser::SPREAD_FIELDS {
+                    return None;
+                }
+            }
+            if matches!(&field.expression, Expression::Identifier(marker) if marker == crate::parser::OMITTED_FIELD) {
+                return None;
+            }
+            names.push(match &field.alias {
+                Some(alias) => alias.as_str(),
+                None => match &field.expression {
+                    Expression::FieldAccess(access) => access.path.last().map_or("unknown", String::as_str),
+                    Expression::FunctionCall { name, .. } => name.as_str(),
+                    _ => "computed",
+                },
+            });
+        }
+        // One entry over a plain-value row keeps the plain value; that is left to `select_row`.
+        if names.len() == 1 {
+            return None;
+        }
+        crate::fields::Shape::of_names(names)
+    }
+
+    /// [`Self::select_row`] for a select that [`Self::plan_select`] gave a shape.
+    fn select_row_planned(
+        &self,
+        document: &Document,
+        select_block: &SelectBlock,
+        shape: &Arc<crate::fields::Shape>,
+    ) -> OQLResult<crate::document::Fields> {
+        let mut values = Vec::with_capacity(select_block.fields.len());
+        for select_field in &select_block.fields {
+            values.push(self.evaluate_expression(document, &select_field.expression)?);
+        }
+        Ok(crate::document::Fields::from_shape(shape.clone(), values))
+    }
+
     fn select_row(
         &self,
         document: &Document,
