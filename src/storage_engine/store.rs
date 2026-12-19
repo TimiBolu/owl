@@ -10275,6 +10275,35 @@ fn logical_document(state: &State, object_ref: ObjRef) -> OQLResult<Option<Arc<D
     Ok(sourced_document(state, object_ref)?.map(|(document, _)| document))
 }
 
+/// [`logical_document`] for a caller that wants to own the row: one held
+/// decoded is copied, one in a column segment is decoded straight into
+/// the owned row, and one read from its record is taken from its `Arc`
+/// without a copy when nothing else holds it.
+fn logical_document_owned(state: &State, object_ref: ObjRef) -> OQLResult<Option<Document>> {
+    if let Some(document) = state.object_directory.get(&object_ref) {
+        return Ok(Some(document.as_ref().clone()));
+    }
+    let Some((segment_index, row)) = state.typed_row_locations.get(&object_ref)? else {
+        return Ok(record_document(state, object_ref)?.map(|(document, _)| {
+            Arc::try_unwrap(document).unwrap_or_else(|shared| shared.as_ref().clone())
+        }));
+    };
+    let segment = state.typed_segments.get(segment_index).ok_or_else(|| {
+        OQLError::storage_error("typed row location references a missing segment", None)
+    })?;
+    if segment.object_ref(row)? != object_ref {
+        return Err(OQLError::storage_error(
+            "typed row location conflicts with segment identity",
+            None,
+        ));
+    }
+    let compiled = state
+        .compiled_schemas
+        .get(&(segment.collection_id(), segment.schema_version()))
+        .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
+    Ok(Some(segment.load()?.decode_document(row, compiled)?))
+}
+
 /// Where a document handed out by [`sourced_document`] came from.
 enum DocumentSource {
     /// It was already held decoded.
@@ -13548,9 +13577,8 @@ impl DocumentStore for RustStore {
                 logical_collection_object_refs(&state, schema)?
                     .into_iter()
                     .map(|object_ref| {
-                        logical_document(&state, object_ref).and_then(|document| {
+                        logical_document_owned(&state, object_ref).and_then(|document| {
                             document
-                                .map(|document| document.as_ref().clone())
                                 .ok_or_else(|| {
                                     OQLError::storage_error(
                                         "ordered row points to a missing logical object",
@@ -13572,9 +13600,8 @@ impl DocumentStore for RustStore {
             logical_collection_object_refs(&state, schema)?
                 .iter()
                 .map(|object_ref| {
-                    logical_document(&state, *object_ref).and_then(|document| {
+                    logical_document_owned(&state, *object_ref).and_then(|document| {
                         document
-                            .map(|document| document.as_ref().clone())
                             .ok_or_else(|| {
                                 OQLError::storage_error(
                                     "document identity points to a missing logical object",
@@ -13612,18 +13639,12 @@ impl DocumentStore for RustStore {
         schema: &str,
         fields: &[String],
     ) -> OQLResult<Vec<Document>> {
-        fn project(document: &Document, fields: &[String]) -> Document {
-            let projected = fields
-                .iter()
-                .filter_map(|field| {
-                    document
-                        .fields
-                        .get(field)
-                        .cloned()
-                        .map(|value| (field.clone(), value))
-                })
-                .collect();
-            document.with_projected_fields(projected)
+        fn project(
+            document: &Document,
+            fields: &[String],
+            cache: &mut Option<crate::fields::Projection>,
+        ) -> Document {
+            document.with_projected_fields(document.fields.projected(fields, cache))
         }
 
         let pending = self.pending_operations()?;
@@ -13633,12 +13654,13 @@ impl DocumentStore for RustStore {
                     .state
                     .read()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                let mut cache = None;
                 logical_collection_object_refs(&state, schema)?
                     .into_iter()
                     .map(|object_ref| {
                         logical_document(&state, object_ref).and_then(|document| {
                             document
-                                .map(|document| project(&document, fields))
+                                .map(|document| project(&document, fields, &mut cache))
                                 .ok_or_else(|| {
                                     OQLError::storage_error(
                                         "ordered row points to a missing logical object",
@@ -13662,7 +13684,7 @@ impl DocumentStore for RustStore {
                 .map(|object_ref| {
                     logical_document(&state, *object_ref).and_then(|document| {
                         document
-                            .map(|document| (document.id.clone(), project(&document, fields)))
+                            .map(|document| (document.id.clone(), project(&document, fields, &mut None)))
                             .ok_or_else(|| {
                                 OQLError::storage_error(
                                     "document identity points to a missing logical object",
@@ -13678,7 +13700,7 @@ impl DocumentStore for RustStore {
         for operation in pending {
             match operation {
                 WriteOperation::PutDocument(document) if document.schema == schema => {
-                    by_id.insert(document.id.clone(), project(&document, fields));
+                    by_id.insert(document.id.clone(), project(&document, fields, &mut None));
                 }
                 WriteOperation::DeleteDocument {
                     schema: pending_schema,

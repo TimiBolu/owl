@@ -141,6 +141,14 @@ impl Shape {
     }
 }
 
+/// Where the wanted names sit in rows of one shape, and the shape the cut
+/// down rows have. See [`Fields::projected`].
+pub struct Projection {
+    source: usize,
+    places: Vec<usize>,
+    target: Arc<Shape>,
+}
+
 /// The fields of a row or an object, by name. See the module's description.
 #[derive(Clone)]
 pub struct Fields {
@@ -178,6 +186,38 @@ impl Fields {
             shape,
             values: values.into_iter().map(Some).collect(),
         }
+    }
+
+    /// These fields cut down to `names` (each at most once), in that order,
+    /// leaving out any the fields do not hold. `cache` remembers where the
+    /// names sit for the last shape seen, so that rows of one shape cost one
+    /// pass over the wanted values and no lookups.
+    pub fn projected(&self, names: &[String], cache: &mut Option<Projection>) -> Fields {
+        let fresh = match cache {
+            Some(known) => known.source != self.shape_id(),
+            None => true,
+        };
+        if fresh {
+            let places: Vec<usize> = names.iter().filter_map(|name| self.place(name)).collect();
+            let kept: Vec<&str> = places.iter().map(|place| self.shape.names[*place].as_str()).collect();
+            *cache = Shape::of_names(kept).map(|target| Projection {
+                source: self.shape_id(),
+                places,
+                target,
+            });
+        }
+        if let Some(known) = cache {
+            if known.places.iter().all(|place| matches!(self.values.get(*place), Some(Some(_)))) {
+                return Fields {
+                    shape: known.target.clone(),
+                    values: known.places.iter().map(|place| self.values[*place].clone()).collect(),
+                };
+            }
+        }
+        names
+            .iter()
+            .filter_map(|name| self.get(name).cloned().map(|value| (name.clone(), value)))
+            .collect()
     }
 
     /// As a map built with a hasher is; the hasher is not used.
