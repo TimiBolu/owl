@@ -16547,7 +16547,7 @@ mod tests {
                     id.to_string(),
                     "events".to_string(),
                     crate::document::Fields::from_iter([
-                        ("severity_code".to_string(), Value::String("E".to_string().into())),
+                        ("severity_code".to_string(), Value::String("E".into())),
                         ("sequence_number".to_string(), Value::Integer(7)),
                     ]),
                 );
@@ -16569,7 +16569,7 @@ mod tests {
         assert_eq!(projected.fields.len(), 1);
         assert_eq!(
             projected.fields["severity_code"],
-            Value::String("E".to_string().into())
+            Value::String("E".into())
         );
     }
 
@@ -16686,13 +16686,13 @@ mod tests {
             let first = Document::with_id(
                 "first".to_string(),
                 "events".to_string(),
-                crate::document::Fields::from_iter([("message".to_string(), Value::String("old".to_string().into()))]),
+                crate::document::Fields::from_iter([("message".to_string(), Value::String("old".into()))]),
             );
             let second = Document::with_id(
                 "second".to_string(),
                 "events".to_string(),
                 crate::document::Fields::from_iter([
-                    ("message".to_string(), Value::String("new".to_string().into())),
+                    ("message".to_string(), Value::String("new".into())),
                     ("code".to_string(), Value::Integer(500)),
                 ]),
             );
@@ -17906,7 +17906,7 @@ mod tests {
             current.version = 2;
             current
                 .fields
-                .insert("message".to_string(), Value::String("updated".to_string().into()));
+                .insert("message".to_string(), Value::String("updated".into()));
             store.put_document(&current).unwrap();
             store.wait_for_maintenance().unwrap();
             store
@@ -17947,7 +17947,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .fields["message"],
-            Value::String("updated".to_string().into())
+            Value::String("updated".into())
         );
     }
 
@@ -18656,7 +18656,7 @@ mod tests {
             current.version = 2;
             current
                 .fields
-                .insert("message".to_string(), Value::String("updated".to_string().into()));
+                .insert("message".to_string(), Value::String("updated".into()));
             store.put_document(&current).unwrap();
             assert!(store
                 .delete_document("events", &"deleted".to_string())
@@ -18672,7 +18672,7 @@ mod tests {
         assert_eq!(current.version, 2);
         assert_eq!(
             current.fields["message"],
-            Value::String("updated".to_string().into())
+            Value::String("updated".into())
         );
         assert_eq!(
             reopened

@@ -2704,7 +2704,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Some(plan) => {
                 fields.insert(
                     "path".to_string(),
-                    Value::String("physical pipeline".to_string().into()),
+                    Value::String("physical pipeline".into()),
                 );
                 fields.insert(
                     "uses_index".to_string(),
@@ -2715,7 +2715,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             None => {
                 fields.insert(
                     "path".to_string(),
-                    Value::String("general executor".to_string().into()),
+                    Value::String("general executor".into()),
                 );
                 // The general executor still reads its rows through an
                 // index when its leading filters allow one.
@@ -2835,7 +2835,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             plan.push('\n');
         }
-        fields.insert("path".to_string(), Value::String("general executor".to_string().into()));
+        fields.insert("path".to_string(), Value::String("general executor".into()));
         fields.insert("plan".to_string(), Value::String(plan.trim_end().to_string().into()));
         fields.insert(
             "steps".to_string(),
@@ -19545,21 +19545,21 @@ mod tests {
         vec![
             Document::with_id("user_1".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+                fields.insert("name".to_string(), Value::String("Alice".into()));
                 fields.insert("age".to_string(), Value::Integer(30));
                 fields.insert("active".to_string(), Value::Boolean(true));
                 fields
             }),
             Document::with_id("user_2".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Bob".to_string().into()));
+                fields.insert("name".to_string(), Value::String("Bob".into()));
                 fields.insert("age".to_string(), Value::Integer(25));
                 fields.insert("active".to_string(), Value::Boolean(false));
                 fields
             }),
             Document::with_id("user_3".to_string(), "users".to_string(), {
                 let mut fields = crate::document::Fields::default();
-                fields.insert("name".to_string(), Value::String("Charlie".to_string().into()));
+                fields.insert("name".to_string(), Value::String("Charlie".into()));
                 fields.insert("age".to_string(), Value::Integer(35));
                 fields.insert("active".to_string(), Value::Boolean(true));
                 fields
@@ -19606,7 +19606,7 @@ mod tests {
         assert_eq!(results[0].id, "user_1");
         assert_eq!(
             results[0].get_field("name"),
-            Some(&Value::String("Alice".to_string().into()))
+            Some(&Value::String("Alice".into()))
         );
     }
 
@@ -19677,7 +19677,7 @@ mod tests {
         assert_eq!(results[0].id, "e3");
         assert_eq!(
             results[0].get_field("message"),
-            Some(&Value::String("newer".to_string().into()))
+            Some(&Value::String("newer".into()))
         );
         assert_eq!(results[0].fields.len(), 3);
 
@@ -19807,7 +19807,7 @@ mod tests {
         assert_eq!(execution.documents[0].id, "l3");
         assert_eq!(
             execution.documents[0].get_field("message"),
-            Some(&Value::String("newer".to_string().into()))
+            Some(&Value::String("newer".into()))
         );
         assert!(!execution.documents[0].fields.contains_key("payload"));
 
@@ -19956,8 +19956,8 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                Value::String("older".to_string().into()),
-                Value::String("newer".to_string().into())
+                Value::String("older".into()),
+                Value::String("newer".into())
             ]
         );
         let profile = execution.operator_profile.expect("union profile");
@@ -19986,10 +19986,10 @@ mod tests {
                 "e4".to_string(),
                 "events".to_string(),
                 crate::document::Fields::from_iter([
-                    ("level".to_string(), Value::String("error".to_string().into())),
+                    ("level".to_string(), Value::String("error".into())),
                     (
                         "message".to_string(),
-                        Value::String("transaction-local".to_string().into()),
+                        Value::String("transaction-local".into()),
                     ),
                     ("ts".to_string(), Value::Integer(40)),
                 ]),
@@ -20001,7 +20001,7 @@ mod tests {
         assert_eq!(transactional.documents.len(), 3);
         assert_eq!(
             transactional.documents[2].get_field("message"),
-            Some(&Value::String("transaction-local".to_string().into()))
+            Some(&Value::String("transaction-local".into()))
         );
         executor
             .store
@@ -20078,8 +20078,8 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                Value::String("e2".to_string().into()),
-                Value::String("e3".to_string().into())
+                Value::String("e2".into()),
+                Value::String("e3".into())
             ]
         );
     }
@@ -20230,8 +20230,8 @@ mod tests {
             "event-42".to_string(),
             "events".to_string(),
             crate::document::Fields::from_iter([
-                ("app".to_string(), Value::String("api".to_string().into())),
-                ("message".to_string(), Value::String("failed".to_string().into())),
+                ("app".to_string(), Value::String("api".into())),
+                ("message".to_string(), Value::String("failed".into())),
                 ("timestamp".to_string(), Value::Integer(42)),
             ]),
         );
@@ -20261,7 +20261,7 @@ mod tests {
         assert_eq!(projected.fields.get("id"), Some(&Value::String(source.id.into())));
         assert_eq!(
             projected.fields.get("schema"),
-            Some(&Value::String("events".to_string().into()))
+            Some(&Value::String("events".into()))
         );
         assert_eq!(
             projected.fields.get("created_at"),
@@ -20540,7 +20540,7 @@ mod tests {
         assert_eq!(inserted_doc.schema, "users");
         assert_eq!(
             inserted_doc.get_field("name"),
-            Some(&Value::String("David".to_string().into()))
+            Some(&Value::String("David".into()))
         );
         assert_eq!(inserted_doc.get_field("age"), Some(&Value::Integer(28)));
         assert_eq!(
@@ -20642,7 +20642,7 @@ mod tests {
         assert_eq!(updated_doc.get_field("age"), Some(&Value::Integer(31)));
         assert_eq!(
             updated_doc.get_field("name"),
-            Some(&Value::String("Alice".to_string().into()))
+            Some(&Value::String("Alice".into()))
         );
 
         // Verify document was updated in storage
@@ -20673,7 +20673,7 @@ mod tests {
         assert_eq!(deleted_doc.id, "user_2");
         assert_eq!(
             deleted_doc.get_field("name"),
-            Some(&Value::String("Bob".to_string().into()))
+            Some(&Value::String("Bob".into()))
         );
 
         // Verify document was deleted from storage
@@ -20744,7 +20744,7 @@ mod tests {
         // Check specific values
         let alice_doc = results
             .iter()
-            .find(|d| d.get_field("full_name") == Some(&Value::String("Alice".to_string().into())))
+            .find(|d| d.get_field("full_name") == Some(&Value::String("Alice".into())))
             .unwrap();
         assert_eq!(alice_doc.get_field("years"), Some(&Value::Integer(30)));
     }
@@ -20922,20 +20922,20 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut o1 = crate::document::Fields::default();
-        o1.insert("id".to_string(), Value::String("o1".to_string().into()));
-        o1.insert("user_id".to_string(), Value::String("u1".to_string().into()));
+        o1.insert("id".to_string(), Value::String("o1".into()));
+        o1.insert("user_id".to_string(), Value::String("u1".into()));
         o1.insert("amount".to_string(), Value::Float(320.0));
-        o1.insert("status".to_string(), Value::String("paid".to_string().into()));
+        o1.insert("status".to_string(), Value::String("paid".into()));
         let mut o2 = crate::document::Fields::default();
-        o2.insert("id".to_string(), Value::String("o2".to_string().into()));
-        o2.insert("user_id".to_string(), Value::String("u1".to_string().into()));
+        o2.insert("id".to_string(), Value::String("o2".into()));
+        o2.insert("user_id".to_string(), Value::String("u1".into()));
         o2.insert("amount".to_string(), Value::Float(120.0));
-        o2.insert("status".to_string(), Value::String("pending".to_string().into()));
+        o2.insert("status".to_string(), Value::String("pending".into()));
         let mut o3 = crate::document::Fields::default();
-        o3.insert("id".to_string(), Value::String("o3".to_string().into()));
-        o3.insert("user_id".to_string(), Value::String("u2".to_string().into()));
+        o3.insert("id".to_string(), Value::String("o3".into()));
+        o3.insert("user_id".to_string(), Value::String("u2".into()));
         o3.insert("amount".to_string(), Value::Float(80.0));
-        o3.insert("status".to_string(), Value::String("paid".to_string().into()));
+        o3.insert("status".to_string(), Value::String("paid".into()));
 
         executor
             .store
@@ -20977,7 +20977,7 @@ mod tests {
 
         let u1 = results
             .iter()
-            .find(|d| d.get_field("user_id") == Some(&Value::String("u1".to_string().into())))
+            .find(|d| d.get_field("user_id") == Some(&Value::String("u1".into())))
             .unwrap();
         assert_eq!(u1.get_field("total_orders"), Some(&Value::Integer(2)));
         assert_eq!(u1.get_field("total_amount"), Some(&Value::Float(440.0)));
@@ -20985,7 +20985,7 @@ mod tests {
 
         let u2 = results
             .iter()
-            .find(|d| d.get_field("user_id") == Some(&Value::String("u2".to_string().into())))
+            .find(|d| d.get_field("user_id") == Some(&Value::String("u2".into())))
             .unwrap();
         assert_eq!(u2.get_field("total_orders"), Some(&Value::Integer(1)));
         assert_eq!(u2.get_field("total_amount"), Some(&Value::Float(80.0)));
@@ -21088,21 +21088,21 @@ mod tests {
 
         let infra = results
             .iter()
-            .find(|d| d.get_field("team_id") == Some(&Value::String("team_infra".to_string().into())))
+            .find(|d| d.get_field("team_id") == Some(&Value::String("team_infra".into())))
             .expect("infra group");
         assert_eq!(
             infra.get_field("team_name"),
-            Some(&Value::String("Infra".to_string().into()))
+            Some(&Value::String("Infra".into()))
         );
         assert_eq!(infra.get_field("chunk_count"), Some(&Value::Integer(2)));
 
         let payments = results
             .iter()
-            .find(|d| d.get_field("team_id") == Some(&Value::String("team_payments".to_string().into())))
+            .find(|d| d.get_field("team_id") == Some(&Value::String("team_payments".into())))
             .expect("payments group");
         assert_eq!(
             payments.get_field("team_name"),
-            Some(&Value::String("Payments".to_string().into()))
+            Some(&Value::String("Payments".into()))
         );
         assert_eq!(payments.get_field("chunk_count"), Some(&Value::Integer(1)));
     }
@@ -21112,9 +21112,9 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut u1 = crate::document::Fields::default();
-        u1.insert("id".to_string(), Value::String("u1".to_string().into()));
+        u1.insert("id".to_string(), Value::String("u1".into()));
         let mut u2 = crate::document::Fields::default();
-        u2.insert("id".to_string(), Value::String("u2".to_string().into()));
+        u2.insert("id".to_string(), Value::String("u2".into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21133,11 +21133,11 @@ mod tests {
             .unwrap();
 
         let mut f1 = crate::document::Fields::default();
-        f1.insert("status".to_string(), Value::String("open".to_string().into()));
+        f1.insert("status".to_string(), Value::String("open".into()));
         let mut f2 = crate::document::Fields::default();
-        f2.insert("status".to_string(), Value::String("open".to_string().into()));
+        f2.insert("status".to_string(), Value::String("open".into()));
         let mut f3 = crate::document::Fields::default();
-        f3.insert("status".to_string(), Value::String("closed".to_string().into()));
+        f3.insert("status".to_string(), Value::String("closed".into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21179,9 +21179,9 @@ mod tests {
         let (executor, _temp_dir) = create_test_executor();
 
         let mut c1 = crate::document::Fields::default();
-        c1.insert("id".to_string(), Value::String("c1".to_string().into()));
+        c1.insert("id".to_string(), Value::String("c1".into()));
         let mut c2 = crate::document::Fields::default();
-        c2.insert("id".to_string(), Value::String("c2".to_string().into()));
+        c2.insert("id".to_string(), Value::String("c2".into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21200,11 +21200,11 @@ mod tests {
             .unwrap();
 
         let mut f1 = crate::document::Fields::default();
-        f1.insert("company_id".to_string(), Value::String("c1".to_string().into()));
+        f1.insert("company_id".to_string(), Value::String("c1".into()));
         let mut f2 = crate::document::Fields::default();
-        f2.insert("company_id".to_string(), Value::String("c1".to_string().into()));
+        f2.insert("company_id".to_string(), Value::String("c1".into()));
         let mut f3 = crate::document::Fields::default();
-        f3.insert("company_id".to_string(), Value::String("c2".to_string().into()));
+        f3.insert("company_id".to_string(), Value::String("c2".into()));
         executor
             .store
             .put_document(&Document::with_id(
@@ -21239,11 +21239,11 @@ mod tests {
 
         let r_c1 = results
             .iter()
-            .find(|d| d.get_field("id") == Some(&Value::String("c1".to_string().into())))
+            .find(|d| d.get_field("id") == Some(&Value::String("c1".into())))
             .expect("row c1");
         let r_c2 = results
             .iter()
-            .find(|d| d.get_field("id") == Some(&Value::String("c2".to_string().into())))
+            .find(|d| d.get_field("id") == Some(&Value::String("c2".into())))
             .expect("row c2");
 
         assert_eq!(r_c1.get_field("finding_count"), Some(&Value::Integer(2)));
@@ -21332,7 +21332,7 @@ mod tests {
             .store
             .put_document(&Document::new(
                 "companies".to_string(),
-                crate::document::Fields::from_iter([(String::from("id"), Value::String("c1".to_string().into()))]),
+                crate::document::Fields::from_iter([(String::from("id"), Value::String("c1".into()))]),
             ))
             .unwrap();
 
@@ -21392,7 +21392,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         let top_id = results[0].get_field("id").cloned();
-        assert_eq!(top_id, Some(Value::String("p1".to_string().into())));
+        assert_eq!(top_id, Some(Value::String("p1".into())));
         assert!(results[0].get_field("_score").is_some());
     }
 
@@ -21484,7 +21484,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].get_field("id"),
-            Some(&Value::String("chunk_1".to_string().into()))
+            Some(&Value::String("chunk_1".into()))
         );
     }
 
@@ -21586,7 +21586,7 @@ mod tests {
         assert_eq!(prefiltered.len(), 1);
         assert_eq!(
             prefiltered[0].get_field("id"),
-            Some(&Value::String("chunk_1".to_string().into()))
+            Some(&Value::String("chunk_1".into()))
         );
     }
 
@@ -21661,7 +21661,7 @@ mod tests {
         assert_eq!(prefiltered.len(), 1);
         assert_eq!(
             prefiltered[0].get_field("id"),
-            Some(&Value::String("f1".to_string().into()))
+            Some(&Value::String("f1".into()))
         );
     }
 

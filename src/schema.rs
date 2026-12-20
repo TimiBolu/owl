@@ -806,7 +806,7 @@ mod tests {
         let schema = Schema::new("users".to_string(), fields);
 
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
         doc_fields.insert("age".to_string(), Value::Integer(30));
 
         assert!(schema.validate_document(&doc_fields).is_ok());
@@ -821,7 +821,7 @@ mod tests {
         let schema = Schema::new("users".to_string(), fields);
 
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
         // Missing required 'age' field
 
         let result = schema.validate_document(&doc_fields);
@@ -841,8 +841,8 @@ mod tests {
         let schema = Schema::new("users".to_string(), fields);
 
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
-        doc_fields.insert("age".to_string(), Value::String("thirty".to_string().into())); // Wrong type
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
+        doc_fields.insert("age".to_string(), Value::String("thirty".into())); // Wrong type
 
         let result = schema.validate_document(&doc_fields);
         assert!(result.is_err());
@@ -862,21 +862,21 @@ mod tests {
 
         // Test with optional field present
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
         doc_fields.insert(
             "email".to_string(),
-            Value::String("alice@example.com".to_string().into()),
+            Value::String("alice@example.com".into()),
         );
         assert!(schema.validate_document(&doc_fields).is_ok());
 
         // Test with optional field missing
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
         assert!(schema.validate_document(&doc_fields).is_ok());
 
         // Test with optional field as null
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Alice".into()));
         doc_fields.insert("email".to_string(), Value::Null);
         assert!(schema.validate_document(&doc_fields).is_ok());
     }
@@ -919,26 +919,26 @@ mod tests {
 
         // Test valid reference
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Order 1".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Order 1".into()));
         doc_fields.insert("customer".to_string(), customer.clone());
         assert!(schema.validate_document(&doc_fields).is_ok());
 
         // Test null required reference (should fail)
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Order 1".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Order 1".into()));
         doc_fields.insert("customer".to_string(), Value::Null);
         assert!(schema.validate_document(&doc_fields).is_err());
 
         // Test null optional reference (should pass)
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Order 1".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Order 1".into()));
         doc_fields.insert("customer".to_string(), customer);
         doc_fields.insert("optional_ref".to_string(), Value::Null);
         assert!(schema.validate_document(&doc_fields).is_ok());
 
         // Test empty reference ID (should fail)
         let mut doc_fields = crate::document::Fields::default();
-        doc_fields.insert("name".to_string(), Value::String("Order 1".to_string().into()));
+        doc_fields.insert("name".to_string(), Value::String("Order 1".into()));
         doc_fields.insert(
             "customer".to_string(),
             Value::reference_from_string("".to_string()),

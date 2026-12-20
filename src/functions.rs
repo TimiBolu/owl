@@ -430,7 +430,7 @@ fn string_trim(args: &[Value]) -> OQLResult<Value> {
     }
 
     match &args[0] {
-        Value::String(s) => Ok(Value::String(s.trim().to_string().into())),
+        Value::String(s) => Ok(Value::String(s.trim().into())),
         Value::Null => Ok(Value::Null),
         _ => Err(OQLError::TypeError {
             expected: "string".to_string(),
@@ -638,7 +638,7 @@ fn string_split(args: &[Value]) -> OQLResult<Value> {
     Ok(Value::List(
         string
             .split(delimiter.as_str())
-            .map(|piece| Value::String(piece.to_string().into()))
+            .map(|piece| Value::String(piece.into()))
             .collect(),
     ))
 }
@@ -1491,7 +1491,17 @@ fn datetime_format(args: &[Value]) -> OQLResult<Value> {
         }
     };
 
-    Ok(Value::String(datetime.format(format).to_string().into()))
+    use std::fmt::Write;
+    let mut failed = false;
+    let text = crate::document::Text::build(|out| {
+        failed = write!(out, "{}", datetime.format(format)).is_err();
+    });
+    if failed {
+        return Err(OQLError::Generic {
+            message: format!("format_date() cannot use the format {format:?}"),
+        });
+    }
+    Ok(Value::String(text))
 }
 
 /// Parse date from string
@@ -1941,7 +1951,7 @@ fn utility_type_of(args: &[Value]) -> OQLResult<Value> {
         });
     }
 
-    Ok(Value::String(args[0].type_name().to_string().into()))
+    Ok(Value::String(args[0].type_name().into()))
 }
 
 /// Convert a value to a boolean: `true`/`false` text, zero and non-zero

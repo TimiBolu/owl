@@ -1417,12 +1417,12 @@ mod tests {
         );
 
         let mut profile1 = crate::document::Fields::default();
-        profile1.insert("country".to_string(), Value::String("NG".to_string().into()));
+        profile1.insert("country".to_string(), Value::String("NG".into()));
         let mut d1 = crate::document::Fields::default();
         d1.insert("profile".to_string(), Value::Object(profile1));
 
         let mut profile2 = crate::document::Fields::default();
-        profile2.insert("country".to_string(), Value::String("US".to_string().into()));
+        profile2.insert("country".to_string(), Value::String("US".into()));
         let mut d2 = crate::document::Fields::default();
         d2.insert("profile".to_string(), Value::Object(profile2));
 
@@ -1508,12 +1508,12 @@ mod tests {
             .expect("persist scalar index metadata");
 
         let mut profile1 = crate::document::Fields::default();
-        profile1.insert("country".to_string(), Value::String("NG".to_string().into()));
+        profile1.insert("country".to_string(), Value::String("NG".into()));
         let mut d1 = crate::document::Fields::default();
         d1.insert("profile".to_string(), Value::Object(profile1));
 
         let mut profile2 = crate::document::Fields::default();
-        profile2.insert("country".to_string(), Value::String("US".to_string().into()));
+        profile2.insert("country".to_string(), Value::String("US".into()));
         let mut d2 = crate::document::Fields::default();
         d2.insert("profile".to_string(), Value::Object(profile2));
 

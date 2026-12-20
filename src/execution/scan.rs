@@ -772,11 +772,11 @@ mod batch_tests {
         assert_eq!(documents[0].fields.len(), 1);
         assert_eq!(
             documents[0].fields["message"],
-            Value::String("failure".to_string().into())
+            Value::String("failure".into())
         );
         assert_eq!(
             documents[1].fields["message"],
-            Value::String("timeout".to_string().into())
+            Value::String("timeout".into())
         );
     }
 

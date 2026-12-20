@@ -290,8 +290,8 @@ mod tests {
         assert_eq!(compare_values(&Value::Float(5.5), &Value::Float(10.5)), -1);
         assert_eq!(
             compare_values(
-                &Value::String("a".to_string().into()),
-                &Value::String("b".to_string().into())
+                &Value::String("a".into()),
+                &Value::String("b".into())
             ),
             -1
         );

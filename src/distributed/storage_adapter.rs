@@ -1075,14 +1075,14 @@ mod tests {
         let local_ref_doc = Document::with_id(
             "note_local".to_string(),
             "notes".to_string(),
-            crate::document::Fields::from_iter([("name".to_string(), Value::String("local".to_string().into()))]),
+            crate::document::Fields::from_iter([("name".to_string(), Value::String("local".into()))]),
         );
         local_storage.put_document(&local_ref_doc).unwrap();
 
         let remote_ref_doc = Document::with_id(
             "note_remote".to_string(),
             "notes".to_string(),
-            crate::document::Fields::from_iter([("name".to_string(), Value::String("remote".to_string().into()))]),
+            crate::document::Fields::from_iter([("name".to_string(), Value::String("remote".into()))]),
         );
         network.add_document(remote_shard, remote_ref_doc.clone());
 
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].fields.get("name"),
-            Some(&Value::String("Bob".to_string().into()))
+            Some(&Value::String("Bob".into()))
         );
 
         std::fs::remove_file("test_dist_exec_scan.owl").ok();
@@ -1217,7 +1217,7 @@ mod tests {
             crate::document::Fields::from_iter([
                 // A document's `id` field is its identity.
                 ("id".to_string(), Value::String(remote_company_id.clone().into())),
-                ("name".to_string(), Value::String("Remote Co".to_string().into())),
+                ("name".to_string(), Value::String("Remote Co".into())),
                 ("org".to_string(), Value::Reference(local_org_ref)),
             ]),
         );
@@ -1302,8 +1302,8 @@ mod tests {
             "org_doc_1".to_string(),
             "organizations".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("org_1".to_string().into())),
-                ("name".to_string(), Value::String("North Org".to_string().into())),
+                ("id".to_string(), Value::String("org_1".into())),
+                ("name".to_string(), Value::String("North Org".into())),
             ]),
         );
         local_storage.put_document(&local_org).unwrap();
@@ -1318,8 +1318,8 @@ mod tests {
             remote_company_id,
             "companies".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("c_global".to_string().into())),
-                ("name".to_string(), Value::String("Remote Co".to_string().into())),
+                ("id".to_string(), Value::String("c_global".into())),
+                ("name".to_string(), Value::String("Remote Co".into())),
                 (
                     "org".to_string(),
                     Value::GlobalReference(local_global_org_ref),
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].fields.get("org_name"),
-            Some(&Value::String("North Org".to_string().into()))
+            Some(&Value::String("North Org".into()))
         );
 
         std::fs::remove_file("test_dist_exec_global_refs.owl").ok();
@@ -1386,7 +1386,7 @@ mod tests {
         let org = Document::with_id(
             "org_doc_1".to_string(),
             "organizations".to_string(),
-            crate::document::Fields::from_iter([("id".to_string(), Value::String("org_1".to_string().into()))]),
+            crate::document::Fields::from_iter([("id".to_string(), Value::String("org_1".into()))]),
         );
         local_storage.put_document(&org).unwrap();
 
@@ -1401,8 +1401,8 @@ mod tests {
             "company_local_1".to_string(),
             "companies".to_string(),
             crate::document::Fields::from_iter([
-                ("id".to_string(), Value::String("c1".to_string().into())),
-                ("org".to_string(), Value::String("org_1".to_string().into())),
+                ("id".to_string(), Value::String("c1".into())),
+                ("org".to_string(), Value::String("org_1".into())),
             ]),
         );
         dist_storage.put_document(&company).unwrap();

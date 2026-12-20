@@ -71,23 +71,23 @@ mod tests {
         let mut fields = crate::document::Fields::default();
 
         // Basic fields
-        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        fields.insert("name".to_string(), Value::String("Alice".into()));
         fields.insert("age".to_string(), Value::Integer(30));
 
         // Nested profile object
         let mut profile = crate::document::Fields::default();
         profile.insert(
             "avatar".to_string(),
-            Value::String("avatar.jpg".to_string().into()),
+            Value::String("avatar.jpg".into()),
         );
         profile.insert(
             "bio".to_string(),
-            Value::String("Software engineer".to_string().into()),
+            Value::String("Software engineer".into()),
         );
 
         // Deeply nested preferences
         let mut preferences = crate::document::Fields::default();
-        preferences.insert("theme".to_string(), Value::String("dark".to_string().into()));
+        preferences.insert("theme".to_string(), Value::String("dark".into()));
         preferences.insert("notifications".to_string(), Value::Boolean(true));
 
         // Even deeper nested settings
@@ -105,7 +105,7 @@ mod tests {
     /// Create a test document with minimal fields (simulating old schema)
     fn create_legacy_document() -> Document {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String("Bob".to_string().into()));
+        fields.insert("name".to_string(), Value::String("Bob".into()));
         fields.insert("age".to_string(), Value::Integer(25));
         // No profile field - simulating old schema
 
@@ -122,7 +122,7 @@ mod tests {
             path: vec!["profile".to_string(), "avatar".to_string()],
         };
         let result = executor.get_field_value(&doc, &field_access).unwrap();
-        assert_eq!(result, Value::String("avatar.jpg".to_string().into()));
+        assert_eq!(result, Value::String("avatar.jpg".into()));
 
         // Test deeply nested access
         let deep_access = FieldAccess {

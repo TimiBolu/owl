@@ -246,6 +246,28 @@ impl Text {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Text that `write` puts into a buffer kept for the purpose, so that
+    /// building it costs one allocation, for the text itself, and not one
+    /// for a `String` and another for the shared copy.
+    pub fn build(write: impl FnOnce(&mut String)) -> Text {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+            Ok(mut buffer) => {
+                buffer.clear();
+                write(&mut buffer);
+                Text::from(buffer.as_str())
+            }
+            // Building text while building text: use a buffer of its own.
+            Err(_) => {
+                let mut buffer = String::new();
+                write(&mut buffer);
+                Text::from(buffer)
+            }
+        })
+    }
 }
 
 impl std::ops::Deref for Text {
@@ -583,7 +605,7 @@ mod tests {
     #[test]
     fn test_document_creation() {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        fields.insert("name".to_string(), Value::String("Alice".into()));
         fields.insert("age".to_string(), Value::Integer(30));
 
         let doc = Document::new("users".to_string(), fields);
@@ -591,7 +613,7 @@ mod tests {
         assert_eq!(doc.schema, "users");
         assert_eq!(
             doc.get_field("name"),
-            Some(&Value::String("Alice".to_string().into()))
+            Some(&Value::String("Alice".into()))
         );
         assert_eq!(doc.get_field("age"), Some(&Value::Integer(30)));
         assert!(!doc.id.is_empty());
@@ -600,7 +622,7 @@ mod tests {
     #[test]
     fn test_document_update() {
         let mut fields = crate::document::Fields::default();
-        fields.insert("name".to_string(), Value::String("Alice".to_string().into()));
+        fields.insert("name".to_string(), Value::String("Alice".into()));
 
         let mut doc = Document::new("users".to_string(), fields);
         let original_updated_at = doc.updated_at;
@@ -615,7 +637,7 @@ mod tests {
 
     #[test]
     fn test_value_type_names() {
-        assert_eq!(Value::String("test".to_string().into()).type_name(), "String");
+        assert_eq!(Value::String("test".into()).type_name(), "String");
         assert_eq!(Value::Integer(42).type_name(), "Integer");
         assert_eq!(Value::Float(3.14).type_name(), "Float");
         assert_eq!(Value::Boolean(true).type_name(), "Boolean");

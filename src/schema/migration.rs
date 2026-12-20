@@ -253,13 +253,13 @@ impl MigrationScript {
                     Value::Integer(i) => i.to_string().into(),
                     Value::Float(f) => f.to_string().into(),
                     Value::Boolean(b) => b.to_string().into(),
-                    Value::Null => "null".to_string().into(),
-                    Value::List(_) => "[list]".to_string().into(),
-                    Value::Vector(_) => "[vector]".to_string().into(),
+                    Value::Null => "null".into(),
+                    Value::List(_) => "[list]".into(),
+                    Value::Vector(_) => "[vector]".into(),
                     Value::DateTime(dt) => dt.to_rfc3339().into(),
-                    Value::Reference(_) => "[reference]".to_string().into(),
-                    Value::GlobalReference(_) => "[reference]".to_string().into(),
-                    Value::Object(_) => "[object]".to_string().into(),
+                    Value::Reference(_) => "[reference]".into(),
+                    Value::GlobalReference(_) => "[reference]".into(),
+                    Value::Object(_) => "[object]".into(),
                 };
                 Ok(Value::String(string_val))
             }
@@ -558,19 +558,19 @@ mod tests {
 
         script.add_step(MigrationStep::AddField {
             field_name: "email".to_string(),
-            default_value: Value::String("unknown@example.com".to_string().into()),
+            default_value: Value::String("unknown@example.com".into()),
         });
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string().into()));
+            .insert("name".to_string(), Value::String("Alice".into()));
 
         script.apply_to_document(&mut doc).unwrap();
 
         assert_eq!(doc.fields.len(), 2);
         assert_eq!(
             doc.fields.get("email"),
-            Some(&Value::String("unknown@example.com".to_string().into()))
+            Some(&Value::String("unknown@example.com".into()))
         );
     }
 
@@ -585,10 +585,10 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string().into()));
+            .insert("name".to_string(), Value::String("Alice".into()));
         doc.fields.insert(
             "old_field".to_string(),
-            Value::String("deprecated".to_string().into()),
+            Value::String("deprecated".into()),
         );
 
         script.apply_to_document(&mut doc).unwrap();
@@ -609,10 +609,10 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string().into()));
+            .insert("name".to_string(), Value::String("Alice".into()));
         doc.fields.insert(
             "email".to_string(),
-            Value::String("alice@example.com".to_string().into()),
+            Value::String("alice@example.com".into()),
         );
 
         script.apply_to_document(&mut doc).unwrap();
@@ -620,7 +620,7 @@ mod tests {
         assert!(!doc.fields.contains_key("email"));
         assert_eq!(
             doc.fields.get("email_address"),
-            Some(&Value::String("alice@example.com".to_string().into()))
+            Some(&Value::String("alice@example.com".into()))
         );
     }
 
@@ -641,7 +641,7 @@ mod tests {
 
         assert_eq!(
             doc.fields.get("age"),
-            Some(&Value::String("30".to_string().into()))
+            Some(&Value::String("30".into()))
         );
     }
 
@@ -657,7 +657,7 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("age".to_string(), Value::String("30".to_string().into()));
+            .insert("age".to_string(), Value::String("30".into()));
 
         script.apply_to_document(&mut doc).unwrap();
 
@@ -685,7 +685,7 @@ mod tests {
 
         let mut doc = Document::with_id("user1".to_string(), "users".to_string(), crate::document::Fields::default());
         doc.fields
-            .insert("name".to_string(), Value::String("Alice".to_string().into()));
+            .insert("name".to_string(), Value::String("Alice".into()));
 
         plan.apply_to_document(&mut doc).unwrap();
 
