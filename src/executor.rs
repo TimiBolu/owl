@@ -3856,7 +3856,21 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         return Ok(None);
                     }
                     let position = plan.keys.len();
+                    // `entry_state: .state` names a stored field, or one
+                    // reached through a reference, as `group_by { .state }`
+                    // does: it needs no evaluator.
+                    let direct = match &key.expression {
+                        Expression::FieldAccess(access)
+                            if !access.path.is_empty()
+                                && access.path[0] != "*"
+                                && !(unwound.is_some() && Self::expression_names(&key.expression, &query.collection)) =>
+                        {
+                            plan.input(&schema, &access.path)
+                        }
+                        _ => None,
+                    };
                     let input = match (&unwound, &key.expression) {
+                        _ if direct.is_some() => direct.unwrap(),
                         // `label: .`: the element itself.
                         (Some(_), Expression::FieldAccess(access)) if access.path.is_empty() => RowInput::Itself,
                         // `task_state: tasks.state`: a field of the row the
@@ -4158,14 +4172,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     if needs_row {
                         // The evaluator is shown the element as a row of
                         // its own: its fields, or the value it is.
-                        scratch.fields.clear();
                         match item {
-                            Value::Object(fields) => {
-                                for (name, value) in fields.iter() {
-                                    scratch.fields.set(name, value.clone());
-                                }
-                            }
+                            // Elements of one shape share it, so copying
+                            // the fields is a count and one list of values,
+                            // not a lookup per field.
+                            Value::Object(fields) => scratch.fields.clone_from(fields),
                             value => {
+                                scratch.fields.clear();
                                 scratch.fields.set(SCALAR_ROW_FIELD, value.clone());
                             }
                         }

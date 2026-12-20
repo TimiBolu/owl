@@ -150,12 +150,26 @@ pub struct Projection {
 }
 
 /// The fields of a row or an object, by name. See the module's description.
-#[derive(Clone)]
 pub struct Fields {
     shape: Arc<Shape>,
     /// One for each of the shape's names. `None` where the field was taken
     /// out again.
     values: Vec<Option<Value>>,
+}
+
+impl Clone for Fields {
+    fn clone(&self) -> Self {
+        Self {
+            shape: self.shape.clone(),
+            values: self.values.clone(),
+        }
+    }
+
+    /// Becomes a copy of `source`, reusing the room it already has for values.
+    fn clone_from(&mut self, source: &Self) {
+        self.shape = source.shape.clone();
+        self.values.clone_from(&source.values);
+    }
 }
 
 impl Default for Fields {
