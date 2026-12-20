@@ -4795,9 +4795,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let mut filters = Vec::with_capacity(before.len());
                 for operation in before {
                     match operation {
-                        Operation::Where(block)
-                            if Self::is_pipeline_safe_condition(&block.condition) =>
-                        {
+                        Operation::Where(block) if Self::is_fold_filter(&block.condition) => {
                             filters.push(block.condition.clone())
                         }
                         _ => return None,
@@ -6325,6 +6323,26 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Condition::Or(left, right) => {
                 Self::is_pipeline_safe_condition(left) && Self::is_pipeline_safe_condition(right)
             }
+            _ => false,
+        }
+    }
+
+    /// Whether an aggregate's `where { .. }` can be tested by the fold on
+    /// each row as it passes. The fold tests it with the ordinary condition
+    /// evaluator, so any comparison of a field with a literal does, whatever
+    /// its operator; whether the fields it reads can be had from columns is
+    /// settled later, by `fields_evaluated`.
+    fn is_fold_filter(condition: &Condition) -> bool {
+        match condition {
+            Condition::Comparison {
+                left: Expression::FieldAccess(FieldAccess { path }),
+                right: Expression::Literal(_),
+                ..
+            } => !path.is_empty() && path[0] != "*",
+            Condition::And(left, right) | Condition::Or(left, right) => {
+                Self::is_fold_filter(left) && Self::is_fold_filter(right)
+            }
+            Condition::Not(inner) => Self::is_fold_filter(inner),
             _ => false,
         }
     }
