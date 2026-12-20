@@ -890,7 +890,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let mut grouped = before
                 .iter()
                 .any(|operation| matches!(operation, Operation::GroupBy(_)));
+            let mut taken = 0;
             for (position, operation) in after.iter().enumerate() {
+                if taken > 0 {
+                    taken -= 1;
+                    continue;
+                }
                 let rows_in = documents.len();
                 within_budget(rows_in)?;
                 let step_started = Instant::now();
@@ -1045,6 +1050,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         let rows = self.apply_capture(documents, name, source, *optional, stored)?;
                         self.check_captured_names(&rows, name, Self::written_after(written, name))?;
                         rows
+                    }
+                    // Not while the steps are being recorded: each is shown.
+                    Operation::GroupBy(group) if recording.is_none() => {
+                        match self.fold_group_in_hand(&documents, group, &after[position + 1..])? {
+                            Some((rows, used)) => {
+                                taken = used;
+                                rows
+                            }
+                            None => self.apply_operation(documents, operation, &query.collection)?,
+                        }
                     }
                     _ => self.apply_operation(documents, operation, &query.collection)?,
                 };
@@ -1203,7 +1218,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
         // Apply operations in sequence
         let mut grouped = false;
+        let mut taken = 0;
         for (position, operation) in query.operations.iter().enumerate().skip(filters_applied) {
+            // Operations a fold has already answered.
+            if taken > 0 {
+                taken -= 1;
+                continue;
+            }
             // Grouping an empty collection yields no groups, so there is no
             // group row to project or filter. Without this, an aggregate
             // `select` would see no rows and summarise the whole (empty)
@@ -1222,6 +1243,15 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     sort,
                     Self::rows_kept_after_sort(&query.operations, position),
                 )?,
+                Operation::GroupBy(group) => {
+                    match self.fold_group_in_hand(&temp_docs, group, &query.operations[position + 1..])? {
+                        Some((rows, used)) => {
+                            taken = used;
+                            rows
+                        }
+                        None => self.apply_operation(temp_docs, operation, &query.collection)?,
+                    }
+                }
                 _ => self.apply_operation(temp_docs, operation, &query.collection)?,
             };
             grouped |= matches!(operation, Operation::GroupBy(_));
@@ -14646,6 +14676,174 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 message: format!("Unknown aggregation function: {}", function_name),
             }),
         }
+    }
+
+    /// `group_by { .. }.select { .. }`, with an optional `having` between
+    /// them, over rows in hand, folded in one pass: each row goes straight
+    /// into the running state of its group, so no group row is made and the
+    /// rows of a group are never gathered or read again. It uses the plan
+    /// and accumulators that fold columns, and gives the rows the general
+    /// way gives. The rows the fold made and how many of the operations
+    /// after the `group_by` it took; `None` when the shape is not one it
+    /// knows, so that the general way answers.
+    fn fold_group_in_hand(
+        &self,
+        documents: &[Document],
+        group: &GroupByBlock,
+        rest: &[Operation],
+    ) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+            return Ok(None);
+        }
+        let (having, select, consumed) = match rest {
+            [Operation::Select(select), ..] => (None, select, 1),
+            [Operation::Having(having), Operation::Select(select), ..] => (Some(having), select, 2),
+            _ => return Ok(None),
+        };
+        // Rows in hand have no declared fields: every path is read from the row.
+        let schema = Schema::new("rows".to_string(), HashMap::new());
+        let mut plan = FoldPlan::default();
+        for field in &group.fields {
+            let Some(input) = plan.input(&schema, &field.path) else {
+                return Ok(None);
+            };
+            let position = plan.keys.len();
+            plan.keys.push(input);
+            plan.name_key(field.path.join("_"), position, true);
+            if let Some(last) = field.path.last() {
+                plan.name_key(last.clone(), position, false);
+            }
+        }
+        for key in &group.computed {
+            if Self::expression_contains_aggregate(&key.expression) {
+                return Ok(None);
+            }
+            let position = plan.keys.len();
+            plan.keys.push(RowInput::Expression(key.expression.clone()));
+            plan.name_key(key.name.clone(), position, true);
+        }
+        if plan.keys.is_empty() {
+            return Ok(None);
+        }
+        plan.key_names.retain(|(name, _)| {
+            !matches!(name.as_str(), "group_count" | "_group_schema" | "_group_rows")
+                && DocumentSystemField::from_name(name).is_none()
+        });
+        if let Some(having) = having {
+            let Some(condition) = self.fold_condition(&mut plan, &schema, &having.condition) else {
+                return Ok(None);
+            };
+            plan.having = Some(condition);
+        }
+        for entry in &select.fields {
+            let Some(output) = Self::fold_output(&mut plan, &schema, entry, true) else {
+                return Ok(None);
+            };
+            plan.outputs.push(output);
+        }
+
+        let mut groups: Vec<ColumnGroup> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut memos: Vec<HashMap<ObjRef, usize>> = Vec::new();
+        let mut remembered: Vec<Value> = Vec::new();
+        let mut values: Vec<Value> = Vec::with_capacity(plan.keys.len());
+        fn atom_of(value: &Value) -> Option<KeyAtom<'_>> {
+            KeyAtom::of(Some(ProjectedValueRef::Value(value)))
+        }
+        for document in documents {
+            values.clear();
+            for key in &plan.keys {
+                match self.fold_input(key, document, &[], &mut memos, &mut remembered)? {
+                    Held::Owned(value) => values.push(value),
+                    Held::Remembered(_) => return Ok(None),
+                }
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for value in &values {
+                match atom_of(value) {
+                    Some(atom) => std::hash::Hash::hash(&atom, &mut hasher),
+                    // A list or object as a key: leave it to the general way.
+                    None => return Ok(None),
+                }
+            }
+            let candidates = by_hash.entry(std::hash::Hasher::finish(&hasher)).or_default();
+            let found = candidates.iter().copied().find(|index| {
+                groups[*index]
+                    .atoms
+                    .iter()
+                    .zip(&values)
+                    .all(|(owned, value)| atom_of(value).is_some_and(|atom| atom.same(owned)))
+            });
+            let index = match found {
+                Some(index) => index,
+                None => {
+                    let index = groups.len();
+                    groups.push(ColumnGroup {
+                        key: values.clone(),
+                        atoms: values.iter().filter_map(|value| atom_of(value).map(|atom| atom.owned())).collect(),
+                        accumulators: plan
+                            .aggregates
+                            .iter()
+                            .map(|aggregate| Accumulator::new(aggregate.kind))
+                            .collect(),
+                    });
+                    candidates.push(index);
+                    index
+                }
+            };
+            'aggregates: for (aggregate, accumulator) in
+                plan.aggregates.iter().zip(&mut groups[index].accumulators)
+            {
+                for condition in &aggregate.filters {
+                    if !self.evaluate_condition(document, condition)? {
+                        continue 'aggregates;
+                    }
+                }
+                match &aggregate.input {
+                    RowInput::Rows => accumulator.count += 1,
+                    evaluated => match self.fold_input(evaluated, document, &[], &mut memos, &mut remembered)? {
+                        Held::Owned(value) => accumulator.push(Some(ProjectedValueRef::Value(&value)))?,
+                        Held::Remembered(at) => {
+                            accumulator.push(Some(ProjectedValueRef::Value(&remembered[at])))?
+                        }
+                    },
+                }
+            }
+        }
+
+        // Groups come out in the order the general way gives them.
+        let mut ordered: Vec<(Vec<u8>, ColumnGroup)> = groups
+            .into_iter()
+            .map(|group| {
+                let canonical: Vec<Value> = group.key.iter().map(Self::canonical_key_value).collect();
+                bincode::serialize(&canonical)
+                    .map(|encoded| (encoded, group))
+                    .map_err(|error| OQLError::Generic {
+                        message: format!("Failed to encode group key: {}", error),
+                    })
+            })
+            .collect::<OQLResult<_>>()?;
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut rows = Vec::with_capacity(ordered.len());
+        for (index, (_, group)) in ordered.into_iter().enumerate() {
+            let values: Vec<Value> = group.accumulators.into_iter().map(Accumulator::finish).collect();
+            if let Some(having) = &plan.having {
+                if !self.fold_condition_holds(having, &group.key, &values)? {
+                    continue;
+                }
+            }
+            let mut row = crate::document::Fields::with_capacity_and_hasher(plan.outputs.len(), Default::default());
+            for (name, output) in &plan.outputs {
+                let value = match output {
+                    FoldOutput::Key(position) => group.key[*position].clone(),
+                    FoldOutput::Aggregate(position) => values[*position].clone(),
+                };
+                row.insert(name.clone(), value);
+            }
+            rows.push(Document::with_id(format!("group_{index}"), "group".to_string(), row));
+        }
+        COLUMN_FOLDS_RUN.with(|count| count.set(count.get() + 1));
+        Ok(Some((rows, consumed)))
     }
 
     /// Apply GROUP BY operation to documents
