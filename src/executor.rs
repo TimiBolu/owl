@@ -2184,12 +2184,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // A row that is kept is copied, down to the fields the query reads
         // when it names them all.
         let wanted = self.fields_read_by(query);
+        // Where the fields are is found once for rows of one shape, so that
+        // copying a row looks up no name.
+        let projection = std::cell::RefCell::new(None);
         let keep = |row: &Document| match &wanted {
-            Some(fields) => row.with_projected_fields(
-                fields
-                    .iter()
-                    .filter_map(|field| Some((field.clone(), row.fields.get(field)?.clone())))
-                    .collect(),
+            Some(names) => row.with_projected_fields(
+                row.fields.projected(names, &mut projection.borrow_mut()),
             ),
             None => row.clone(),
         };
