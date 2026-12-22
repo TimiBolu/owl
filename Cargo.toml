@@ -12,7 +12,11 @@ members = [".", "apps/oql-lsp", "apps/loggr", "apps/storefront", "apps/owl-serve
 resolver = "2"
 
 [features]
-default = []
+# `owl-admin` runs on mimalloc. The library never sets an allocator, so a
+# program that embeds it keeps its own; `default-features = false` also
+# leaves mimalloc out of its build.
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 legacy-tests = []
 # The transport that carries the S3 client's requests over HTTP and TLS.
 # Off by default: a build that keeps nothing in S3 does not pay for it.
@@ -163,6 +167,7 @@ harness = false
 # which are a fifth of it. What a pattern matches is the same.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 regex = "1"
+mimalloc = { version = "0.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
