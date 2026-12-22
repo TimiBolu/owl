@@ -1274,17 +1274,20 @@ impl PhysicalPlanner {
                         scan.key_conditions.push(filter.clone());
                     }
                 }
-                // With a filter from above to apply, the scan tests every
-                // one of its conditions on the record it decodes, the
-                // key's own among them. So the record must hold each
-                // field they read. Without the key's field, a record
-                // decoded for a `select` that does not name it failed the
-                // key's own test, and a query of two filters and a select
-                // lost every row.
+                // The scan tests its conditions on the record it decodes,
+                // unless the key alone settles them. It cannot with a filter
+                // from above to apply, nor in a branch of a union moved to
+                // the sort's index, whose key says nothing of the branch's
+                // condition. The record must then hold each field they read:
+                // without it the test fails and the row is lost.
                 let mut required_fields = required_fields;
-                if let (Some(required), false) = (&mut required_fields, filters.is_empty()) {
+                if let Some(required) = &mut required_fields {
+                    let mut tested = std::collections::BTreeSet::new();
                     for condition in &scan.key_conditions {
-                        Self::collect_condition_fields(condition, required);
+                        Self::collect_condition_fields(condition, &mut tested);
+                    }
+                    if !filters.is_empty() || tested.iter().any(|field| !scan.key_fields.contains(field)) {
+                        required.extend(tested);
                     }
                 }
                 scan.pushed_projection = required_fields
@@ -1296,8 +1299,12 @@ impl PhysicalPlanner {
                 scan.pushed_limit = inherited_limit;
             }
             PhysicalOperator::IndexUnion(union) => {
-                let mut fields = required_fields.unwrap_or_default();
-                fields.extend(union.order_fields.iter().cloned());
+                // No set of fields means the whole row, which a set made
+                // here would narrow to the fields the branches name.
+                let fields = required_fields.map(|mut fields| {
+                    fields.extend(union.order_fields.iter().cloned());
+                    fields
+                });
                 let pushed_limit = (!union.order_fields.is_empty())
                     .then_some(inherited_limit)
                     .flatten();
@@ -1305,9 +1312,12 @@ impl PhysicalPlanner {
                 for input in &mut union.inputs {
                     Self::annotate_read_pushdowns(
                         input,
-                        Some(fields.clone()),
+                        fields.clone(),
                         pushed_limit,
-                        Vec::new(),
+                        // With a limit to apply, a filter above the union
+                        // is tested in each branch too, or the limit would
+                        // count rows it then drops.
+                        if pushed_limit.is_some() { filters.clone() } else { Vec::new() },
                     );
                 }
             }
@@ -1325,8 +1335,10 @@ impl PhysicalPlanner {
             FilterCondition::Comparison { left, right, .. } => {
                 for expression in [left, right] {
                     if let Expression::FieldAccess(field) = expression {
-                        if field.path.len() == 1 {
-                            fields.insert(field.path[0].clone());
+                        // A path into an object is read from the field
+                        // that holds the object.
+                        if let Some(root) = field.path.first() {
+                            fields.insert(root.clone());
                         }
                     }
                 }

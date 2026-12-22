@@ -53,6 +53,11 @@ fn a_filter_beside_a_sort_an_index_serves_gives_the_same_rows() {
         ".level > 2",
         ".level == 3 && .kind == \"x\"",
         ".kind == \"none\"",
+        // Either of two, which reads a union of indexes, and a second filter
+        // above it.
+        ".level > 3 || .kind == \"x\"",
+        ".team == 2 || .kind >= \"y\"",
+        ".level > 3 || .kind == \"x\" }.where { .team > 1",
     ];
     let sorts = [
         ".level.desc, .id.asc",
