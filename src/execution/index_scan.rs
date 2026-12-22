@@ -680,11 +680,6 @@ impl IndexScanExec {
                 let Some(literal) = equality else { break };
                 prefix.push(Self::literal_to_value(literal));
             }
-            if prefix.is_empty() {
-                return Err(OQLError::generic(
-                    "composite index scan must constrain its leading field",
-                ));
-            }
             if prefix.len() == definition.fields.len() {
                 let bound = ScalarIndexBound {
                     values: prefix,
@@ -784,17 +779,18 @@ impl IndexScanExec {
             });
         }
 
+        // An index taken for its order alone has no condition on its field.
+        // The range is then the whole index, and every condition is tested
+        // on each row read.
         let field = definition
             .fields
             .first()
             .ok_or_else(|| OQLError::generic("scalar index has no fields"))?;
         let mut range = ScalarIndexRange::default();
-        let mut found = false;
         for (candidate, operator, literal) in comparisons {
             if &candidate != field {
                 continue;
             }
-            found = true;
             let values = vec![Self::literal_to_value(literal)];
             use crate::parser::ComparisonOperator;
             match operator {
@@ -833,11 +829,6 @@ impl IndexScanExec {
                     ));
                 }
             }
-        }
-        if !found {
-            return Err(OQLError::generic(
-                "index conditions do not constrain the indexed field",
-            ));
         }
         Ok(range)
     }
