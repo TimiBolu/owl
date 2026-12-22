@@ -860,7 +860,27 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     .map(|reached| (reached.name.clone(), reached.reads.clone()));
                 recorded.expected = reached_back.as_ref().and_then(|reached| reached.expected);
             }
+            // Sorted, partitioned and shaped without a copy of the rows in
+            // between.
+            let in_place = match (&query.operations[..at], after) {
+                ([Operation::Sort(sort)], [Operation::PartitionBy(partition), Operation::Select(select), ..])
+                    if recording.is_none()
+                        && reached_back.is_none()
+                        && whole.is_none()
+                        && !Self::starts_in_scan_order(written, query)
+                        && COLUMN_AGGREGATION.with(|enabled| enabled.get())
+                        && Self::plan_select(select).is_some()
+                        && !select.fields.iter().any(|field| {
+                            Self::expression_contains_aggregate(&field.expression)
+                        }) =>
+                {
+                    self.select_over_stored(&query.collection, sort, partition, select)?
+                }
+                _ => None,
+            };
+            let mut taken = if in_place.is_some() { 2 } else { 0 };
             let mut documents = match (reached_back, &whole) {
+                _ if in_place.is_some() => in_place.unwrap_or_default(),
                 (Some(reached), _) => reached.rows,
                 (None, Some(_)) => Vec::new(),
                 (None, None) => {
@@ -890,7 +910,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let mut grouped = before
                 .iter()
                 .any(|operation| matches!(operation, Operation::GroupBy(_)));
-            let mut taken = 0;
             for (position, operation) in after.iter().enumerate() {
                 if taken > 0 {
                     taken -= 1;
@@ -11693,19 +11712,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // The rows of one frame are shaped, each with the others in reach,
         // and the frame is let go.
         let shape = |rows: Vec<Document>, projected: &mut Vec<Document>| -> OQLResult<()> {
-            let frame = std::rc::Rc::new(WindowFrame::new(rows)?);
-            WINDOWS.with(|frames| frames.borrow_mut().push(frame.clone()));
-            let _guard = WindowGuard;
-            let planned = Self::plan_select(select_block);
-            for (position, row) in frame.rows.iter().enumerate() {
-                frame.position.set(position);
-                let fields = match &planned {
-                    Some(shape) => self.select_row_planned(row, select_block, shape)?,
-                    None => self.select_row(row, select_block)?,
-                };
-                projected.push(row.with_projected_fields(fields));
-            }
-            Ok(())
+            self.shape_frame(WindowFrame::new(rows)?, select_block, projected)
         };
         let mut documents = documents;
         let mut projected = Vec::with_capacity(documents.len());
@@ -11731,6 +11738,97 @@ impl<S: DocumentStore> QueryExecutor<S> {
             _ => shape(documents, &mut projected)?,
         }
         Ok(projected)
+    }
+
+    /// Shape the rows of one frame, each with the others in reach.
+    fn shape_frame(
+        &self,
+        frame: WindowFrame,
+        select_block: &SelectBlock,
+        projected: &mut Vec<Document>,
+    ) -> OQLResult<()> {
+        let frame = std::rc::Rc::new(frame);
+        WINDOWS.with(|frames| frames.borrow_mut().push(frame.clone()));
+        let _guard = WindowGuard;
+        let planned = Self::plan_select(select_block);
+        for position in 0..frame.rows.len() {
+            let row = &frame.rows[position];
+            frame.position.set(position);
+            let fields = match &planned {
+                Some(shape) => self.select_row_planned(row, select_block, shape)?,
+                None => self.select_row(row, select_block)?,
+            };
+            projected.push(row.with_projected_fields(fields));
+        }
+        Ok(())
+    }
+
+    /// `sort`, `partition_by` and a `select` of plain named entries over a
+    /// whole collection the store holds: the stored rows are passed on where
+    /// they are, their partitions noted beside them, and the only rows made
+    /// are the ones the select gives. `None` when the store does not hold
+    /// the rows.
+    fn select_over_stored(
+        &self,
+        collection: &str,
+        sort: &SortBlock,
+        partition: &GroupByBlock,
+        select_block: &SelectBlock,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        let Some(stored) = self.store.scan_documents_shared(collection)? else {
+            return Ok(None);
+        };
+        within_budget(stored.len())?;
+        self.check_sort_functions(sort)?;
+        let lent: Vec<&Arc<Document>> = stored.iter().collect();
+        let sorted: Vec<Arc<Document>> = self
+            .sorted_positions_of_stored(&lent, sort, None)
+            .into_iter()
+            .map(|position| lent[position].clone())
+            .collect();
+        let mut known: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut numbers = Vec::with_capacity(sorted.len());
+        let mut key = Vec::with_capacity(partition.fields.len() + partition.computed.len());
+        let mut encoded = Vec::new();
+        for document in &sorted {
+            key.clear();
+            for field in &partition.fields {
+                key.push(Self::canonical_key_value(&self.get_field_value(document, field)?));
+            }
+            for computed in &partition.computed {
+                key.push(Self::canonical_key_value(
+                    &self.evaluate_expression(document, &computed.expression)?,
+                ));
+            }
+            encoded.clear();
+            bincode::serialize_into(&mut encoded, &key).map_err(|error| OQLError::Generic {
+                message: format!("Failed to encode partition key: {error}"),
+            })?;
+            let number = match known.get(encoded.as_slice()) {
+                Some(number) => *number,
+                None => {
+                    let next = known.len() as u32;
+                    known.insert(encoded.clone(), next);
+                    next
+                }
+            };
+            numbers.push(number);
+        }
+        let mut projected = Vec::with_capacity(sorted.len());
+        // Numbers are given in the order partitions are first met, so they
+        // only rise when each partition's rows are together.
+        if numbers.is_sorted() {
+            let mut rows = sorted.into_iter();
+            for run in numbers.chunk_by(|left, right| left == right) {
+                let frame = WindowFrame::over_stored(rows.by_ref().take(run.len()).collect(), run);
+                self.shape_frame(frame, select_block, &mut projected)?;
+            }
+        } else {
+            let frame = WindowFrame::over_stored(sorted, &numbers);
+            self.shape_frame(frame, select_block, &mut projected)?;
+        }
+        SELECTS_IN_PLACE_RUN.with(|count| count.set(count.get() + 1));
+        Ok(Some(projected))
     }
 
     /// Whether an expression calls a position function on the rows of the
@@ -18019,7 +18117,7 @@ const WALK_PATH_FIELD: &str = "_path";
 /// The rows a `select` is shaping, for the functions that depend on a row's
 /// position among them: `row_number`, `prev`, `so_far()` and the rest.
 struct WindowFrame {
-    rows: Arc<Vec<Document>>,
+    rows: FrameRows,
     /// The row being shaped.
     position: std::cell::Cell<usize>,
     /// Each partition's rows, as positions in `rows`, in order.
@@ -18035,6 +18133,40 @@ struct WindowFrame {
     together: std::cell::RefCell<HashMap<usize, Arc<Vec<Document>>>>,
     /// What each aggregate gave for each partition, per call.
     totals: std::cell::RefCell<HashMap<(usize, usize), Value>>,
+}
+
+/// The rows a frame reaches: the query's own, or the stored rows where they
+/// are.
+enum FrameRows {
+    Owned(Arc<Vec<Document>>),
+    Shared(Vec<Arc<Document>>),
+}
+
+impl FrameRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.len(),
+            Self::Shared(rows) => rows.len(),
+        }
+    }
+
+    fn get(&self, position: usize) -> Option<&Document> {
+        match self {
+            Self::Owned(rows) => rows.get(position),
+            Self::Shared(rows) => rows.get(position).map(Arc::as_ref),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for FrameRows {
+    type Output = Document;
+
+    fn index(&self, position: usize) -> &Document {
+        match self {
+            Self::Owned(rows) => &rows[position],
+            Self::Shared(rows) => &rows[position],
+        }
+    }
 }
 
 /// Rows given to a function: this query's own, or a collection's as the
@@ -18195,7 +18327,7 @@ impl WindowFrame {
             partitioned: rows
                 .first()
                 .is_some_and(|row| row.fields.contains_key(PARTITION_FIELD)),
-            rows: Arc::new(rows),
+            rows: FrameRows::Owned(Arc::new(rows)),
             position: std::cell::Cell::new(0),
             members,
             place,
@@ -18203,6 +18335,33 @@ impl WindowFrame {
             together: std::cell::RefCell::new(HashMap::new()),
             totals: std::cell::RefCell::new(HashMap::new()),
         })
+    }
+
+    /// A frame over stored rows, `numbers` saying which partition each is
+    /// in, as `partition_by` would have marked it.
+    fn over_stored(rows: Vec<Arc<Document>>, numbers: &[u32]) -> Self {
+        let mut partitions: HashMap<u32, usize> = HashMap::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut place = Vec::with_capacity(rows.len());
+        for (position, number) in numbers.iter().enumerate() {
+            let next = members.len();
+            let partition = *partitions.entry(*number).or_insert(next);
+            if partition == next {
+                members.push(Vec::new());
+            }
+            place.push((partition, members[partition].len()));
+            members[partition].push(position);
+        }
+        Self {
+            partitioned: true,
+            rows: FrameRows::Shared(rows),
+            position: std::cell::Cell::new(0),
+            members,
+            place,
+            running: std::cell::RefCell::new(HashMap::new()),
+            together: std::cell::RefCell::new(HashMap::new()),
+            totals: std::cell::RefCell::new(HashMap::new()),
+        }
     }
 
     /// The frame and partition of `document`, when it is the row a select
@@ -18245,8 +18404,10 @@ impl WindowFrame {
     /// Every row of a partition, in order.
     fn rows_of(&self, partition: usize) -> Arc<Vec<Document>> {
         // A frame of one partition lends its own rows.
-        if self.members.len() == 1 && self.members[partition].len() == self.rows.len() {
-            return self.rows.clone();
+        if let FrameRows::Owned(rows) = &self.rows {
+            if self.members.len() == 1 && self.members[partition].len() == rows.len() {
+                return rows.clone();
+            }
         }
         self.together
             .borrow_mut()
@@ -18488,6 +18649,15 @@ pub fn point_index_entries_read() -> Option<usize> {
 #[doc(hidden)]
 pub fn index_tallies_run() -> u64 {
     INDEX_TALLIES_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static SELECTS_IN_PLACE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many selects this thread has shaped straight from stored rows.
+pub fn selects_in_place_run() -> u64 {
+    SELECTS_IN_PLACE_RUN.with(std::cell::Cell::get)
 }
 
 thread_local! {
