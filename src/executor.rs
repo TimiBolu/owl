@@ -1121,7 +1121,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
         let ranged = self.pattern_ranges(query)?;
         let query = ranged.as_ref().unwrap_or(query);
-        let reordered = Self::storage_filter_first(query);
+        let schema = self.schema_of(&query.collection)?;
+        let reordered = Self::storage_filter_first(query, schema.as_deref());
         let query = reordered.as_ref().unwrap_or(query);
         if let Some(documents) = self.aggregate_from_columns(query, false)? {
             return Ok(documents);
@@ -1968,7 +1969,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             // The filters a tally of a count may have, as in `related_count`.
             if !question.filters.iter().all(|operation| {
                 matches!(operation, Operation::Where(block)
-                    if Self::is_pipeline_safe_condition(&block.condition)
+                    if Self::is_pipeline_safe_condition(&block.condition, None)
                         || !Self::operation_names(operation, collection))
             }) {
                 return Ok(None);
@@ -2770,7 +2771,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 // index when its leading filters allow one.
                 let ranged = self.pattern_ranges(query)?;
                 let sourced = ranged.as_ref().unwrap_or(query);
-                let reordered = Self::storage_filter_first(sourced);
+                let schema = self.schema_of(&sourced.collection)?;
+                let reordered = Self::storage_filter_first(sourced, schema.as_deref());
                 let sourced = reordered.as_ref().unwrap_or(sourced);
                 let index_plan = self
                     .pipeline_prefix(sourced)?
@@ -4536,7 +4538,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let mut parts = Vec::new();
             conjuncts(&block.condition, &mut parts);
             for part in parts {
-                let pushed = Self::is_pipeline_safe_condition(part)
+                let pushed = Self::is_pipeline_safe_condition(part, None)
                     .then(|| {
                         Self::normalize_pipeline_literals(
                             &OQLQuery {
@@ -5409,7 +5411,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// `where { .total > 900 }.where { .customer.country == "NG" }`: the
     /// same rows, but the reference is followed only for rows that passed
     /// the cheap test. `None` when there is nothing to split.
-    fn storage_filter_first(query: &OQLQuery) -> Option<OQLQuery> {
+    fn storage_filter_first(query: &OQLQuery, schema: Option<&Schema>) -> Option<OQLQuery> {
         let Some(Operation::Where(block)) = query.operations.first() else {
             return None;
         };
@@ -5426,7 +5428,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         conjuncts(&block.condition, &mut parts);
         let (pushable, rest): (Vec<&Condition>, Vec<&Condition>) = parts
             .into_iter()
-            .partition(|part| Self::is_pipeline_safe_condition(part));
+            .partition(|part| Self::is_pipeline_safe_condition(part, schema));
         if pushable.is_empty() || rest.is_empty() {
             return None;
         }
@@ -5512,11 +5514,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// grouping, a nested projection) runs here. Returns the rows and how
     /// many leading operations they already satisfy.
     fn pipeline_prefix(&self, query: &OQLQuery) -> OQLResult<Option<(PhysicalPlan, usize)>> {
+        let schema = self.schema_of(&query.collection)?;
         let leading: Vec<Operation> = query
             .operations
             .iter()
             .take_while(|operation| {
-                matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition))
+                matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition, schema.as_deref()))
             })
             .cloned()
             .collect();
@@ -5529,7 +5532,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if self.store.has_pending_writes()? {
             return Ok(None);
         }
-        let Some(schema) = self.schema_of(&query.collection)? else {
+        let Some(schema) = schema else {
             return Ok(None);
         };
 
@@ -5665,7 +5668,28 @@ impl<S: DocumentStore> QueryExecutor<S> {
         } else {
             PhysicalPlanner::new().with_storage_scan_only(self.store.as_ref())
         };
-        Ok(Some(planner.plan(&logical)?))
+        let plan = planner.plan(&logical)?;
+        Ok(Self::can_read(&query, &plan).then_some(plan))
+    }
+
+    /// Whether a plan can be run for this query. A scan tests only a row's
+    /// own fields, so a filter on a field of an object the row holds needs a
+    /// plan that starts from an index.
+    fn can_read(query: &OQLQuery, plan: &PhysicalPlan) -> bool {
+        fn goes_into_an_object(condition: &Condition) -> bool {
+            match condition {
+                Condition::Comparison { left: Expression::FieldAccess(field), .. } => field.path.len() > 1,
+                Condition::Comparison { .. } => false,
+                Condition::And(left, right) | Condition::Or(left, right) => {
+                    goes_into_an_object(left) || goes_into_an_object(right)
+                }
+                Condition::Not(inner) => goes_into_an_object(inner),
+            }
+        }
+        Self::contains_native_index_scan(&plan.root)
+            || !query.operations.iter().any(|operation| {
+                matches!(operation, Operation::Where(block) if goes_into_an_object(&block.condition))
+            })
     }
 
     /// `sort { .a.desc, .b.asc }.limit(n)` when an index supplies `.a` in
@@ -5696,6 +5720,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         };
         let filters = &query.operations[..sort_at];
+        let schema = self.schema_of(&query.collection)?;
         if sort.fields.is_empty()
             || query
                 .operations
@@ -5704,7 +5729,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             || *limit == 0
             || *limit > 10_000
             || !filters.iter().all(|operation| {
-                matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition))
+                matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition, schema.as_deref()))
             })
         {
             return Ok(None);
@@ -5715,7 +5740,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if leading_key.path.len() != 1 || self.store.has_pending_writes()? {
             return Ok(None);
         }
-        let Some(schema) = self.schema_of(&query.collection)? else {
+        let Some(schema) = schema else {
             return Ok(None);
         };
 
@@ -6168,7 +6193,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     fn try_plan_safe_read(&self, query: &OQLQuery) -> OQLResult<Option<PhysicalPlan>> {
-        if !Self::is_pipeline_safe_read(query) {
+        let schema = self.schema_of(&query.collection)?;
+        if !Self::is_pipeline_safe_read(query, schema.as_deref()) {
             return Ok(None);
         }
         // Committed scalar indexes do not contain transaction-local writes.
@@ -6181,7 +6207,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // Requiring a schema gives the logical planner enough information to
         // reject comparisons whose literal type does not match the indexed
         // field. That avoids changing OQL's coercion behavior at this boundary.
-        let Some(schema) = self.schema_of(&query.collection)? else {
+        let Some(schema) = schema else {
             return Ok(None);
         };
         // The general executor defines what a query means. Hand the planner
@@ -6202,7 +6228,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             .with_storage_catalog(self.store.as_ref())?
             .plan(&logical)?;
 
-        Ok(Some(physical))
+        Ok(Self::can_read(query, &physical).then_some(physical))
     }
 
     /// Rewrite numeric literals to the compared field's declared type, or
@@ -6298,7 +6324,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         })
     }
 
-    fn is_pipeline_safe_read(query: &OQLQuery) -> bool {
+    fn is_pipeline_safe_read(query: &OQLQuery, schema: Option<&Schema>) -> bool {
         let mut has_where = false;
         let mut bounded = false;
         for operation in &query.operations {
@@ -6318,7 +6344,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             match operation {
                 Operation::Where(block) => {
                     has_where = true;
-                    if !Self::is_pipeline_safe_condition(&block.condition) {
+                    if !Self::is_pipeline_safe_condition(&block.condition, schema) {
                         return false;
                     }
                 }
@@ -6361,14 +6387,30 @@ impl<S: DocumentStore> QueryExecutor<S> {
         matches!(expression, Expression::FieldAccess(FieldAccess { path }) if path.len() == 1 && path[0] == "*")
     }
 
-    fn is_pipeline_safe_condition(condition: &Condition) -> bool {
+    /// Whether storage can test a condition: comparisons of the row's own
+    /// fields with literals. A longer path is one only when the schema says
+    /// it goes into an object the row holds, which an index can be on. A path
+    /// through a reference reads another row, so it is left to the evaluator;
+    /// without a schema every longer path is.
+    fn is_pipeline_safe_condition(condition: &Condition, schema: Option<&Schema>) -> bool {
         match condition {
             Condition::Comparison {
                 left: Expression::FieldAccess(FieldAccess { path }),
                 operator,
                 right: Expression::Literal(_),
             } => {
-                !path.is_empty()
+                let own_field = match path.as_slice() {
+                    [] => false,
+                    [_] => true,
+                    [root, ..] => {
+                        let mut declared = schema.and_then(|schema| schema.fields.get(root));
+                        while let Some(FieldType::Optional(inner)) = declared {
+                            declared = Some(inner);
+                        }
+                        matches!(declared, Some(FieldType::Object))
+                    }
+                };
+                own_field
                     && path[0] != "*"
                     && matches!(
                         operator,
@@ -6380,10 +6422,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     )
             }
             Condition::And(left, right) => {
-                Self::is_pipeline_safe_condition(left) && Self::is_pipeline_safe_condition(right)
+                Self::is_pipeline_safe_condition(left, schema)
+                    && Self::is_pipeline_safe_condition(right, schema)
             }
             Condition::Or(left, right) => {
-                Self::is_pipeline_safe_condition(left) && Self::is_pipeline_safe_condition(right)
+                Self::is_pipeline_safe_condition(left, schema)
+                    && Self::is_pipeline_safe_condition(right, schema)
             }
             _ => false,
         }
@@ -8964,7 +9008,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let counting = matches!(last, Operation::Count | Operation::Exists);
         if !filters.iter().all(|operation| {
                 matches!(operation, Operation::Where(block)
-                    if Self::is_pipeline_safe_condition(&block.condition)
+                    if Self::is_pipeline_safe_condition(&block.condition, None)
                         || (counting && !Self::operation_names(operation, &row.schema)))
             })
             || !StatementGuard::active()
@@ -9021,7 +9065,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // for every referring row, so it has to be asked for by a fair
         // share of that many rows before it is the cheaper way.
         let evaluated = !filters.iter().all(|operation| {
-            matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition))
+            matches!(operation, Operation::Where(block) if Self::is_pipeline_safe_condition(&block.condition, None))
         });
         let worth_it = if !evaluated {
             ROWS_BEFORE_TALLY
@@ -9114,7 +9158,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 // related rows these are: it is evaluated for each related
                 // row exactly as it would be once they were copied.
                 Operation::Where(block)
-                    if Self::is_pipeline_safe_condition(&block.condition)
+                    if Self::is_pipeline_safe_condition(&block.condition, None)
                         || !Self::operation_names(operation, &row.schema) =>
                 {
                     conditions.push(&block.condition)
@@ -19576,6 +19620,47 @@ mod tests {
     use crate::storage::RustStore;
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    /// A path through a reference read as one storage could test once held
+    /// the whole filter back from the columns, five times slower.
+    #[test]
+    fn only_a_path_into_an_object_of_the_row_is_tested_by_storage() {
+        use crate::schema::ReferenceType;
+        let project = FieldType::Reference(ReferenceType::new("projects".into()));
+        let schema = Schema::new(
+            "tasks".into(),
+            HashMap::from([
+                ("state".into(), FieldType::String),
+                ("project".into(), project.clone()),
+                ("meta".into(), FieldType::Object),
+                ("extra".into(), FieldType::Optional(Box::new(FieldType::Object))),
+                ("parent".into(), FieldType::Optional(Box::new(project))),
+            ]),
+        );
+        let query = |text: &str| parse_oql(text).unwrap();
+        let safe = |filter: &str, schema: Option<&Schema>| {
+            let query = query(&format!("tasks.where {{ {filter} }}"));
+            let Some(Operation::Where(block)) = query.operations.first() else {
+                panic!("no filter in {filter}");
+            };
+            QueryExecutor::<RustStore>::is_pipeline_safe_condition(&block.condition, schema)
+        };
+        for filter in [".state == \"open\"", ".meta.kind == \"a\"", ".extra.depth.n > 1"] {
+            assert!(safe(filter, Some(&schema)), "{filter}");
+        }
+        for filter in [".project.org == \"g00\"", ".parent.state == \"open\"", ".missing.x == 1"] {
+            assert!(!safe(filter, Some(&schema)), "{filter}");
+        }
+        assert!(!safe(".meta.kind == \"a\"", None));
+
+        // The row's own field is tested first, and the reference is followed
+        // only for the rows that pass.
+        let written = query("tasks.where { .project.org == \"g00\" && .state == \"open\" }");
+        let reordered = QueryExecutor::<RustStore>::storage_filter_first(&written, Some(&schema))
+            .expect("the filter is split");
+        let wanted = query("tasks.where { .state == \"open\" }.where { .project.org == \"g00\" }");
+        assert_eq!(reordered.operations, wanted.operations);
+    }
 
     fn create_test_executor() -> (QueryExecutor<RustStore>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
