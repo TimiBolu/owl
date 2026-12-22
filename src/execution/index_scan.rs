@@ -148,6 +148,8 @@ impl PhysicalOperatorExec for IndexUnionExec {
 struct NativeIndexScanState {
     definition: ScalarIndexDefinition,
     range: ScalarIndexRange,
+    /// The ranges still to read once `range` is done, in the scan's order.
+    later: VecDeque<ScalarIndexRange>,
     prefiltered_refs: Option<HashSet<crate::document::ObjRef>>,
     pending: VecDeque<(crate::document::ObjRef, Vec<u8>)>,
     next_page_cursor: Option<ScalarIndexCursor>,
@@ -397,32 +399,43 @@ impl IndexScanExec {
                 .ok_or_else(|| {
                     OQLError::storage_error("planned scalar prefilter index is missing", None)
                 })?;
-            let mut prefilter_range = self.extract_typed_index_range(prefilter_definition)?;
+            let ranges = self.extract_typed_index_ranges(prefilter_definition)?;
             let ordered_covers_filter =
                 Self::conditions_covered_by_fields(&self.key_conditions, &definition.fields);
-            prefilter_range.limit = if ordered_covers_filter {
-                self.limit.map(|limit| limit.saturating_add(1))
-            } else {
+            // A bound on the read is only good where there is one range.
+            let bounded = ordered_covers_filter && ranges.len() == 1;
+            let mut candidates = HashSet::new();
+            let mut cut_short = false;
+            for mut range in ranges {
+                range.limit = if bounded {
+                    self.limit.map(|limit| limit.saturating_add(1))
+                } else {
+                    None
+                };
+                range.after = None;
+                range.direction = ScalarIndexDirection::Ascending;
+                self.metrics.index_pages_requested += 1;
+                let page = storage
+                    .scan_scalar_index(&self.schema, prefilter_name, &range)?
+                    .ok_or_else(|| {
+                        OQLError::storage_error("planned scalar prefilter index is unavailable", None)
+                    })?;
+                cut_short |= page.next_cursor.is_some();
+                candidates.extend(page.object_refs);
+            }
+            self.metrics.prefilter_candidates = candidates.len() as u64;
+            if ordered_covers_filter && cut_short {
                 None
-            };
-            prefilter_range.after = None;
-            prefilter_range.direction = ScalarIndexDirection::Ascending;
-            self.metrics.index_pages_requested += 1;
-            let page = storage
-                .scan_scalar_index(&self.schema, prefilter_name, &prefilter_range)?
-                .ok_or_else(|| {
-                    OQLError::storage_error("planned scalar prefilter index is unavailable", None)
-                })?;
-            self.metrics.prefilter_candidates = page.object_refs.len() as u64;
-            if ordered_covers_filter && page.next_cursor.is_some() {
-                None
             } else {
-                Some(page.object_refs.into_iter().collect::<HashSet<_>>())
+                Some(candidates)
             }
         } else {
             None
         };
-        let mut range = self.extract_typed_index_range(definition)?;
+        let mut ranges = VecDeque::from(self.extract_typed_index_ranges(definition)?);
+        if self.direction == ScalarIndexDirection::Descending {
+            ranges.make_contiguous().reverse();
+        }
         if self.cursor.as_ref().is_some_and(|cursor| {
             cursor.version != 2
                 || cursor.schema != self.schema
@@ -433,8 +446,26 @@ impl IndexScanExec {
                 "index cursor does not belong to the selected index",
             ));
         }
+        for range in &mut ranges {
+            range.direction = self.direction;
+        }
+        // A cursor lies in one range; those before it have been read.
+        if let Some(cursor) = self.cursor.as_ref().filter(|_| ranges.len() > 1) {
+            let key = crate::storage_engine::TypedKey::decode(&cursor.key)?;
+            let holds = |range: &ScalarIndexRange| {
+                range.lower.as_ref().is_some_and(|bound| {
+                    bound.values.iter().zip(&key).all(|(bound, key)| {
+                        std::mem::discriminant(bound) == std::mem::discriminant(key)
+                    })
+                })
+            };
+            if let Some(at) = ranges.iter().position(holds) {
+                ranges.drain(..at);
+            }
+        }
+        let nothing_to_read = ranges.is_empty();
+        let mut range = ranges.pop_front().unwrap_or_default();
         range.after = self.cursor.clone();
-        range.direction = self.direction;
         self.access_path = Some(IndexAccessPath {
             backend: IndexBackendAccess::NativeTyped,
             schema: self.schema.clone(),
@@ -449,11 +480,12 @@ impl IndexScanExec {
         self.native_scan = Some(NativeIndexScanState {
             definition: definition.clone(),
             range,
+            later: ranges,
             prefiltered_refs,
             pending: VecDeque::new(),
             next_page_cursor: None,
             started: false,
-            exhausted: false,
+            exhausted: nothing_to_read,
             rows_emitted: 0,
         });
         Ok(true)
@@ -465,11 +497,14 @@ impl IndexScanExec {
         row_goal: usize,
     ) -> OQLResult<()> {
         if state.started {
-            let Some(cursor) = state.next_page_cursor.take() else {
+            if let Some(cursor) = state.next_page_cursor.take() {
+                state.range.after = Some(cursor);
+            } else if let Some(next) = state.later.pop_front() {
+                state.range = next;
+            } else {
                 state.exhausted = true;
                 return Ok(());
-            };
-            state.range.after = Some(cursor);
+            }
         }
 
         // Only as many entries as are wanted, until one is turned away: a
@@ -511,7 +546,7 @@ impl IndexScanExec {
             .pending
             .extend(page.object_refs.into_iter().zip(page.encoded_keys));
         state.next_page_cursor = page.next_cursor;
-        if state.pending.is_empty() && state.next_page_cursor.is_none() {
+        if state.pending.is_empty() && state.next_page_cursor.is_none() && state.later.is_empty() {
             state.exhausted = true;
         }
         Ok(())
@@ -638,7 +673,9 @@ impl IndexScanExec {
                     access_path.rows_loaded = state.rows_emitted;
                 }
                 if self.limit.is_some_and(|limit| state.rows_emitted >= limit) {
-                    let has_more = !state.pending.is_empty() || state.next_page_cursor.is_some();
+                    let has_more = !state.pending.is_empty()
+                        || state.next_page_cursor.is_some()
+                        || !state.later.is_empty();
                     self.next_cursor = has_more.then(|| ScalarIndexCursor {
                         version: 2,
                         schema: self.schema.clone(),
@@ -653,6 +690,168 @@ impl IndexScanExec {
         }
 
         Ok((!output.is_empty()).then_some(output))
+    }
+
+    /// The ranges of an index that hold every row the conditions can pass,
+    /// in ascending key order.
+    ///
+    /// A field of an object has no declared type, and a key sorts by its
+    /// type before its value. `2` matches integers and floats, and a date
+    /// written as text matches that text and the instant it names, so each
+    /// kind has a range of its own. The ranges may hold rows that fail the
+    /// conditions; every condition is tested on what is read.
+    fn extract_typed_index_ranges(
+        &self,
+        definition: &ScalarIndexDefinition,
+    ) -> OQLResult<Vec<ScalarIndexRange>> {
+        use crate::document::Value;
+        use crate::parser::{ComparisonOperator, Literal};
+
+        let mut comparisons = Vec::new();
+        for condition in &self.key_conditions {
+            Self::collect_comparisons(condition, &mut comparisons);
+        }
+        let mut prefix = Vec::new();
+        let mut mixed = None;
+        for (position, field) in definition.fields.iter().enumerate() {
+            let on_field = comparisons
+                .iter()
+                .filter(|(name, _, _)| name == field)
+                .collect::<Vec<_>>();
+            if on_field.iter().any(|(_, _, literal)| Self::of_several_kinds(field, literal)) {
+                mixed = Some((position, on_field));
+                break;
+            }
+            let equality = on_field
+                .iter()
+                .find(|(_, operator, _)| matches!(operator, ComparisonOperator::Equal));
+            let Some((_, _, literal)) = equality else { break };
+            prefix.push(Self::literal_to_value(literal));
+        }
+        let Some((position, on_field)) = mixed else {
+            return Ok(vec![self.extract_typed_index_range(definition)?]);
+        };
+        let has_suffix = position + 1 < definition.fields.len();
+        let with = |value: Value| {
+            let mut values = prefix.clone();
+            values.push(value);
+            values
+        };
+        let between = |low: Value, high: Value| ScalarIndexRange {
+            lower: Some(ScalarIndexBound { values: with(low), inclusive: true, prefix_end: false }),
+            upper: Some(ScalarIndexBound { values: with(high), inclusive: !has_suffix, prefix_end: has_suffix }),
+            ..ScalarIndexRange::default()
+        };
+        let whole_prefix = || ScalarIndexRange {
+            lower: (!prefix.is_empty()).then(|| ScalarIndexBound {
+                values: prefix.clone(),
+                inclusive: true,
+                prefix_end: false,
+            }),
+            upper: (!prefix.is_empty()).then(|| ScalarIndexBound {
+                values: prefix.clone(),
+                inclusive: false,
+                prefix_end: true,
+            }),
+            ..ScalarIndexRange::default()
+        };
+        let number = |literal: &Literal| matches!(literal, Literal::Integer(_) | Literal::Float(_));
+        let numbers = on_field.iter().any(|(_, _, literal)| number(literal));
+        let dates = on_field.iter().any(|(_, _, literal)| matches!(literal, Literal::String(_)));
+        // An instant matches text by what it reads as, which no range of
+        // text holds; so does a field asked for two unrelated kinds.
+        if numbers == dates {
+            return Ok(vec![whole_prefix()]);
+        }
+
+        let below = |operator: &ComparisonOperator| {
+            matches!(operator, ComparisonOperator::Equal | ComparisonOperator::LessThan | ComparisonOperator::LessEqual)
+        };
+        let above = |operator: &ComparisonOperator| {
+            matches!(operator, ComparisonOperator::Equal | ComparisonOperator::GreaterThan | ComparisonOperator::GreaterEqual)
+        };
+        let mut ranges = Vec::new();
+        if numbers {
+            let (mut low, mut high) = (i64::MIN, i64::MAX);
+            let (mut float_low, mut float_high) = (f64::NEG_INFINITY, f64::INFINITY);
+            let (mut any_integer, mut any_float) = (true, true);
+            for (_, operator, literal) in on_field.iter().copied() {
+                let equal = matches!(operator, ComparisonOperator::Equal);
+                let (down, up, float) = match literal {
+                    Literal::Integer(value) => {
+                        let float = *value as f64;
+                        any_float &= !equal || float as i64 == *value;
+                        (*value, *value, float)
+                    }
+                    Literal::Float(value) => {
+                        any_integer &= !equal || value.fract() == 0.0;
+                        (value.floor() as i64, value.ceil() as i64, *value)
+                    }
+                    _ => continue,
+                };
+                if above(operator) {
+                    low = low.max(down);
+                    float_low = float_low.max(float);
+                }
+                if below(operator) {
+                    high = high.min(up);
+                    float_high = float_high.min(float);
+                }
+            }
+            if any_integer && low <= high {
+                ranges.push(between(Value::Integer(low), Value::Integer(high)));
+            }
+            if any_float && float_low <= float_high {
+                ranges.push(between(Value::Float(float_low), Value::Float(float_high)));
+            }
+        } else {
+            let (mut first, mut last) = (chrono::DateTime::<chrono::Utc>::MIN_UTC, chrono::DateTime::<chrono::Utc>::MAX_UTC);
+            let (mut text_low, mut text_high): (&str, Option<&str>) = ("", None);
+            for (_, operator, literal) in on_field.iter().copied() {
+                let Literal::String(text) = literal else { continue };
+                if above(operator) {
+                    text_low = text_low.max(text.as_str());
+                }
+                if below(operator) {
+                    text_high = Some(text_high.map_or(text.as_str(), |high| high.min(text.as_str())));
+                }
+                let Some(instant) = crate::value_semantics::parse_timestamp(text) else { continue };
+                if above(operator) {
+                    first = first.max(instant);
+                }
+                if below(operator) {
+                    last = last.min(instant);
+                }
+            }
+            // Instants sort before text.
+            if first <= last {
+                ranges.push(between(Value::DateTime(first), Value::DateTime(last)));
+            }
+            let lower = Value::String(text_low.to_string().into());
+            match text_high {
+                Some(high) if high < text_low => {}
+                Some(high) => ranges.push(between(lower, Value::String(high.to_string().into()))),
+                None => ranges.push(ScalarIndexRange {
+                    lower: Some(ScalarIndexBound { values: with(lower), inclusive: true, prefix_end: false }),
+                    upper: whole_prefix().upper,
+                    ..ScalarIndexRange::default()
+                }),
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// Whether rows of more than one type can equal or order against this
+    /// literal in this field. Only a field of an object, which is named by a
+    /// path, holds more than the one type a schema declares.
+    fn of_several_kinds(field: &str, literal: &crate::parser::Literal) -> bool {
+        use crate::parser::Literal;
+        field.contains('.')
+            && match literal {
+                Literal::Integer(_) | Literal::Float(_) | Literal::Timestamp(_) => true,
+                Literal::String(text) => crate::value_semantics::parse_timestamp(text).is_some(),
+                Literal::Boolean(_) | Literal::Null => false,
+            }
     }
 
     fn extract_typed_index_range(
@@ -917,9 +1116,10 @@ impl IndexScanExec {
             .map_while(|field| {
                 comparisons
                     .iter()
-                    .find(|(candidate, operator, _)| {
+                    .find(|(candidate, operator, literal)| {
                         candidate == field
                             && matches!(operator, crate::parser::ComparisonOperator::Equal)
+                            && !Self::of_several_kinds(field, literal)
                     })
                     .map(|(_, _, literal)| (field.as_str(), *literal))
             })

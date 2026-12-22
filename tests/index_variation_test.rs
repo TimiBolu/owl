@@ -28,15 +28,15 @@ const INDEXES: &[&str] = &[
     "index(.team)",
     "index(.seen)",
     "index(.meta.country)",
+    "index(.meta.n)",
+    "index(.meta.n, .level)",
+    "index(.meta.country, .meta.n)",
+    "index(.kind, .meta.n)",
     "index(.level, .team)",
     "index(.kind, .level)",
     "index(.team, .kind)",
     "index(.team, .score)",
 ];
-
-/// An index on a field of an object that holds values of more than one
-/// kind, which does not yet give the answers a scan gives.
-const MIXED: &str = "index(.meta.n)";
 
 const TEAMS: &[&str] = &["north", "south", "east", "west"];
 const KINDS: &[&str] = &["x", "y", "z"];
@@ -58,11 +58,14 @@ fn fields(rng: &mut StdRng) -> String {
         _ => meta.push(format!("country: \"{}\"", pick(rng, COUNTRIES))),
     }
     // What an object holds has no declared type.
-    match rng.gen_range(0..12) {
+    match rng.gen_range(0..16) {
         0 => {}
         1 => meta.push("n: null".to_string()),
         2 => meta.push(format!("n: \"{}\"", rng.gen_range(0..5))),
         3 => meta.push(format!("n: {}.5", rng.gen_range(0..5))),
+        4 => meta.push(format!("n: {}.0", rng.gen_range(0..5))),
+        5 => meta.push(format!("n: {}", rng.gen_bool(0.5))),
+        6 => meta.push(format!("n: \"2026-03-{:02}\"", rng.gen_range(1..9))),
         _ => meta.push(format!("n: {}", rng.gen_range(0..5))),
     }
     let seen = if rng.gen_bool(0.15) {
@@ -95,7 +98,9 @@ fn comparison(rng: &mut StdRng) -> String {
         9 => (".seen", format!("\"2026-03-{:02}T00:00:00Z\"", rng.gen_range(1..9))),
         10 => (".id", format!("\"p{:03}\"", rng.gen_range(0..90))),
         // A literal of another type than the field's.
-        _ => match rng.gen_range(0..3) {
+        _ => match rng.gen_range(0..5) {
+            3 => (".meta.n", format!("{}.5", rng.gen_range(0..5))),
+            4 => (".meta.n", format!("\"2026-03-{:02}\"", rng.gen_range(1..9))),
             0 => (".level", "2.5".to_string()),
             1 => (".score", "2".to_string()),
             _ => (".meta.n", "\"2\"".to_string()),
@@ -383,10 +388,4 @@ fn check(indexes: &[&str], seeds: u64) {
 #[test]
 fn an_index_never_changes_an_answer() {
     check(INDEXES, 20);
-}
-
-#[test]
-#[ignore = "known: an index on a field of mixed kinds misses rows"]
-fn an_index_on_a_field_of_mixed_kinds_never_changes_an_answer() {
-    check(&[INDEXES, &[MIXED]].concat(), 20);
 }

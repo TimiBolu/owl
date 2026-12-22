@@ -1190,8 +1190,20 @@ impl PhysicalPlanner {
                 FilterCondition::Comparison {
                     left: Expression::FieldAccess(field),
                     operator: ComparisonOperator::Equal,
-                    right: Expression::Literal(_),
-                } => !field.path.is_empty() && field.path.join(".") == field_name,
+                    right: Expression::Literal(literal),
+                } => {
+                    // A number or a date asked of a field of an object is
+                    // read from a range for each type that can equal it, so
+                    // what follows in the key is not in one order.
+                    use crate::parser::Literal;
+                    let one_range = field.path.len() == 1
+                        || match literal {
+                            Literal::Boolean(_) | Literal::Null => true,
+                            Literal::String(text) => crate::value_semantics::parse_timestamp(text).is_none(),
+                            _ => false,
+                        };
+                    one_range && !field.path.is_empty() && field.path.join(".") == field_name
+                }
                 FilterCondition::And(left, right) => {
                     has_equality(left, field_name) || has_equality(right, field_name)
                 }
