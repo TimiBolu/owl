@@ -5,7 +5,8 @@ use crate::simulation::filesystem::{FileHandle, FileSystem};
 use crate::storage::{ScalarIndexDefinition, VectorIndexDefinition};
 use crate::storage_engine::btree::OrderedIndexBase;
 use crate::storage_engine::{
-    CompiledSchema, TypedSegment, TypedSegmentDescriptor, TypedSegmentIdentity,
+    BodyReader, CompiledSchema, SegmentBlocks, TypedSegment, TypedSegmentDescriptor,
+    TypedSegmentIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -301,8 +302,6 @@ impl<'a> ImageSegments<'a> {
     /// Which rows the segment holds, by reference and by id, from the part
     /// of it that says so: its columns are neither read nor decoded.
     fn identity(&self, number: usize) -> OQLResult<TypedSegmentIdentity> {
-        // What a segment's header takes, before the part that names its rows.
-        const TYPED_HEADER_LEN: usize = 64;
         let descriptor = self.descriptor(number)?;
         let bytes = match self.held.get(number) {
             Some(segment) => segment
@@ -672,6 +671,12 @@ impl TypedLocatorLeaf {
     }
 }
 
+/// What a segment's header takes, before the part that names its rows.
+const TYPED_HEADER_LEN: usize = 64;
+/// A segment's ids are read a piece at a time this many times before they
+/// are all read at once.
+const PIECES_BEFORE_WHOLE: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TypedSegmentFileDescriptor {
     pub offset: usize,
@@ -684,7 +689,17 @@ pub(crate) struct TypedSegmentHandle {
     decoded: Arc<Mutex<Option<Arc<TypedSegment>>>>,
     file: Option<Arc<dyn FileHandle>>,
     offset: usize,
+    /// How to read a segment written in blocks a piece at a time.
+    blocks: std::sync::OnceLock<SegmentBlocks>,
+    /// The blocks decoded for single rows, while the whole segment is not.
+    decoded_blocks: std::sync::OnceLock<Box<[DecodedSlot]>>,
+    blocks_decoded: std::sync::atomic::AtomicUsize,
+    /// How often its ids have been asked for a piece at a time.
+    pieces_asked: std::sync::atomic::AtomicUsize,
 }
+
+/// Holds a decoded segment, or a block of one, until it is let go.
+type DecodedSlot = Arc<Mutex<Option<Arc<TypedSegment>>>>;
 
 impl TypedSegmentHandle {
     pub(crate) fn resident(segment: TypedSegment) -> Self {
@@ -706,6 +721,10 @@ impl TypedSegmentHandle {
             decoded: Arc::new(Mutex::new(Some(Arc::new(segment)))),
             file: None,
             offset: 0,
+            blocks: Default::default(),
+            decoded_blocks: Default::default(),
+            blocks_decoded: Default::default(),
+            pieces_asked: Default::default(),
         }
     }
 
@@ -715,7 +734,6 @@ impl TypedSegmentHandle {
         audit: bool,
     ) -> OQLResult<Self> {
         let identity = if audit {
-            const TYPED_HEADER_LEN: usize = 64;
             let identity_bytes = read_exact_at(
                 file.as_ref(),
                 location.offset + TYPED_HEADER_LEN,
@@ -734,6 +752,10 @@ impl TypedSegmentHandle {
             decoded: Arc::new(Mutex::new(None)),
             file: Some(file),
             offset: location.offset,
+            blocks: Default::default(),
+            decoded_blocks: Default::default(),
+            blocks_decoded: Default::default(),
+            pieces_asked: Default::default(),
         })
     }
 
@@ -781,7 +803,7 @@ impl TypedSegmentHandle {
     pub(crate) fn identity_bytes(&self) -> usize {
         self.identity.lock().map_or(0, |identity| {
             usize::from(identity.is_some()) * self.descriptor.lookup_len
-        })
+        }) + self.blocks.get().map_or(0, SegmentBlocks::held_bytes)
     }
 
     pub(crate) fn is_loaded(&self) -> OQLResult<bool> {
@@ -792,6 +814,11 @@ impl TypedSegmentHandle {
     }
 
     pub(crate) fn object_ref(&self, row: usize) -> OQLResult<ObjRef> {
+        if let Some(object_ref) =
+            self.paged(|blocks, read| blocks.object_ref(row, read))?
+        {
+            return Ok(object_ref);
+        }
         if let Some(object_ref) = self.with_identity(|identity| identity.object_ref(row))? {
             return Ok(object_ref);
         }
@@ -803,6 +830,9 @@ impl TypedSegmentHandle {
     }
 
     pub(crate) fn document_id(&self, row: usize) -> OQLResult<String> {
+        if let Some(id) = self.paged(|blocks, read| blocks.document_id(row, read))? {
+            return Ok(id);
+        }
         if let Some(id) =
             self.with_identity(|identity| Ok(identity.document_id(row)?.to_owned()))?
         {
@@ -816,6 +846,9 @@ impl TypedSegmentHandle {
     }
 
     pub(crate) fn find_document_id(&self, id: &str) -> OQLResult<Option<usize>> {
+        if let Some(row) = self.paged(|blocks, read| blocks.find_document_id(id, read))? {
+            return Ok(row);
+        }
         if let Some(row) = self.with_identity(|identity| identity.find_document_id(id))? {
             return Ok(row);
         }
@@ -844,7 +877,8 @@ impl TypedSegmentHandle {
                 return Ok(version);
             }
         }
-        self.load()?
+        let (segment, row) = self.row(row)?;
+        segment
             .document_versions
             .get(row)
             .copied()
@@ -857,7 +891,8 @@ impl TypedSegmentHandle {
                 return Ok(created_at);
             }
         }
-        self.load()?
+        let (segment, row) = self.row(row)?;
+        segment
             .created_at
             .get(row)
             .copied()
@@ -870,7 +905,8 @@ impl TypedSegmentHandle {
                 return Ok(updated_at);
             }
         }
-        self.load()?
+        let (segment, row) = self.row(row)?;
+        segment
             .updated_at
             .get(row)
             .copied()
@@ -894,7 +930,6 @@ impl TypedSegmentHandle {
             .lock()
             .map_err(|_| OQLError::generic("typed identity cache lock poisoned"))?;
         if identity.is_none() {
-            const TYPED_HEADER_LEN: usize = 64;
             let file = self.file.as_ref().expect("file-backed typed segment");
             let bytes = read_exact_at(
                 file.as_ref(),
@@ -907,6 +942,95 @@ impl TypedSegmentHandle {
             )?);
         }
         use_identity(identity.as_ref().expect("typed identity initialized")).map(Some)
+    }
+
+    /// Ask a segment written in blocks for a piece of its lookup prefix.
+    /// `None` for any other segment, and for one whose whole prefix is
+    /// already in memory, which answers faster. `None` too once it has
+    /// been asked often enough that reading the whole prefix is cheaper,
+    /// as it is for whatever goes through every row.
+    fn paged<T>(
+        &self,
+        ask: impl FnOnce(&SegmentBlocks, &BodyReader<'_>) -> OQLResult<T>,
+    ) -> OQLResult<Option<T>> {
+        let Some(file) = self.file.as_ref() else {
+            return Ok(None);
+        };
+        if !SegmentBlocks::written_in(&self.descriptor)
+            || self
+                .identity
+                .lock()
+                .map_err(|_| OQLError::generic("typed identity cache lock poisoned"))?
+                .is_some()
+            || self
+                .pieces_asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                >= PIECES_BEFORE_WHOLE
+        {
+            return Ok(None);
+        }
+        let read = |at: usize, length: usize| {
+            read_exact_at(file.as_ref(), self.offset + TYPED_HEADER_LEN + at, length)
+        };
+        ask(self.open_blocks(&read)?, &read).map(Some)
+    }
+
+    fn open_blocks(&self, read: &BodyReader<'_>) -> OQLResult<&SegmentBlocks> {
+        if let Some(blocks) = self.blocks.get() {
+            return Ok(blocks);
+        }
+        let blocks = SegmentBlocks::open(self.descriptor, read)?;
+        Ok(self.blocks.get_or_init(|| blocks))
+    }
+
+    /// The rows to read `row` from, and its place among them: the whole
+    /// segment when it is decoded, and otherwise only the block that holds
+    /// the row. Once most blocks have been asked for, the whole segment is
+    /// decoded.
+    pub(crate) fn row(&self, row: usize) -> OQLResult<(Arc<TypedSegment>, usize)> {
+        use std::sync::atomic::Ordering;
+        if row >= self.descriptor.row_count {
+            return Err(OQLError::storage_error("typed row is out of bounds", None));
+        }
+        if let Some(segment) = self
+            .decoded
+            .lock()
+            .map_err(|_| OQLError::generic("typed segment cache lock poisoned"))?
+            .as_ref()
+        {
+            return Ok((segment.clone(), row));
+        }
+        let Some(file) = self
+            .file
+            .as_ref()
+            .filter(|_| SegmentBlocks::written_in(&self.descriptor))
+        else {
+            return Ok((self.load()?, row));
+        };
+        let count = SegmentBlocks::count(&self.descriptor);
+        let (number, within) = SegmentBlocks::place(row);
+        let slot = &self
+            .decoded_blocks
+            .get_or_init(|| (0..count).map(|_| Default::default()).collect())[number];
+        let mut held = slot
+            .lock()
+            .map_err(|_| OQLError::generic("typed block cache lock poisoned"))?;
+        if let Some(block) = held.as_ref() {
+            return Ok((block.clone(), within));
+        }
+        if self.blocks_decoded.fetch_add(1, Ordering::Relaxed) >= count / 2 {
+            drop(held);
+            return Ok((self.load()?, row));
+        }
+        let read = |at: usize, length: usize| {
+            read_exact_at(file.as_ref(), self.offset + TYPED_HEADER_LEN + at, length)
+        };
+        let (block, bytes) = self.open_blocks(&read)?.block(number, &read)?;
+        let block = Arc::new(block);
+        *held = Some(block.clone());
+        drop(held);
+        segments_loaded().note(Arc::downgrade(slot), bytes);
+        Ok((block, within))
     }
 
     pub(crate) fn load(&self) -> OQLResult<Arc<TypedSegment>> {
@@ -925,6 +1049,13 @@ impl TypedSegmentHandle {
         *decoded = Some(segment.clone());
         // Let go of this one's lock before another segment's is taken.
         drop(decoded);
+        for slot in self.decoded_blocks.get().into_iter().flatten() {
+            if let Ok(mut block) = slot.try_lock() {
+                *block = None;
+            }
+        }
+        self.blocks_decoded
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         segments_loaded().note(Arc::downgrade(&self.decoded), self.descriptor.encoded_len);
         Ok(segment)
     }
@@ -4264,7 +4395,6 @@ fn discover_typed_segments(
     start: usize,
     len: usize,
 ) -> OQLResult<Vec<TypedSegmentFileDescriptor>> {
-    const TYPED_HEADER_LEN: usize = 64;
     let end = start
         .checked_add(len)
         .ok_or_else(|| OQLError::storage_error("typed segment region overflow", None))?;

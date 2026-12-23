@@ -8560,7 +8560,8 @@ fn passed_over_document(state: &State, passed: &PassedOver) -> OQLResult<(ObjRef
                 .compiled_schemas
                 .get(&(handle.collection_id(), handle.schema_version()))
                 .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-            Ok((handle.object_ref(*row)?, handle.load()?.decode_document(*row, compiled)?))
+            let (segment, at) = handle.row(*row)?;
+            Ok((handle.object_ref(*row)?, segment.decode_document(at, compiled)?))
         }
         PassedOver::Record(object_ref) => {
             let record = match &state.checkpoint_records {
@@ -10301,7 +10302,8 @@ fn logical_document_owned(state: &State, object_ref: ObjRef) -> OQLResult<Option
         .compiled_schemas
         .get(&(segment.collection_id(), segment.schema_version()))
         .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-    Ok(Some(segment.load()?.decode_document(row, compiled)?))
+    let (rows, at) = segment.row(row)?;
+    Ok(Some(rows.decode_document(at, compiled)?))
 }
 
 /// Where a document handed out by [`sourced_document`] came from.
@@ -10407,7 +10409,8 @@ fn segment_row_reading(
         .compiled_schemas
         .get(&(segment.collection_id(), segment.schema_version()))
         .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-    Ok(Some(segment.load()?.decode_document_reading(row, compiled, Some(wanted))?))
+    let (rows, at) = segment.row(row)?;
+    Ok(Some(rows.decode_document_reading(at, compiled, Some(wanted))?))
 }
 
 fn sourced_document(
@@ -10434,8 +10437,9 @@ fn sourced_document(
         .compiled_schemas
         .get(&(segment.collection_id(), segment.schema_version()))
         .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
+    let (rows, at) = segment.row(row)?;
     Ok(Some((
-        Arc::new(segment.load()?.decode_document(row, compiled)?),
+        Arc::new(rows.decode_document(at, compiled)?),
         DocumentSource::Segment,
     )))
 }
@@ -10497,9 +10501,11 @@ fn typed_row_remains_checkpoint_authoritative(
     Ok(segment.authoritative()
         && state.current_schema_versions.get(compiled.name.as_str()) == Some(&segment.schema_version())
         && state.schemas.get(compiled.name.as_str()).is_some_and(|schema| {
+            // Every block has the segment's columns, so any says whether
+            // they match.
             segment
-                .load()
-                .is_ok_and(|segment| segment.matches_schema(compiled, schema))
+                .row(0)
+                .is_ok_and(|(rows, _)| rows.matches_schema(compiled, schema))
         }))
 }
 

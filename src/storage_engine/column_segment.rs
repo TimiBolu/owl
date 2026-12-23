@@ -9,7 +9,15 @@ const MAGIC: [u8; 4] = *b"OWLC";
 const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
-const VERSION: u16 = 4;
+const VERSION_V4: u16 = 4;
+const VERSION: u16 = 5;
+/// From version 5, the rows of a segment are written in blocks of this many,
+/// each decoded on its own. A multiple of eight, so that a block's bitmaps
+/// are whole bytes of the segment's.
+const BLOCK_ROWS: usize = 256;
+/// The lookup prefix is checksummed in pieces of this size, so that one row's
+/// id can be read without the others.
+const PAGE_BYTES: usize = 4096;
 const HEADER_LEN: usize = 64;
 const COLUMN_HEADER_LEN: usize = 48;
 const MAX_ROWS: usize = 65_536;
@@ -116,7 +124,7 @@ impl TypedSegment {
             return Err(storage_error("invalid typed segment header"));
         }
         let version = get_u16(header, 4)?;
-        if !matches!(version, VERSION_V1 | VERSION_V2 | VERSION_V3 | VERSION)
+        if !matches!(version, VERSION_V1 | VERSION_V2 | VERSION_V3 | VERSION_V4 | VERSION)
             || get_u16(header, 6)? as usize != HEADER_LEN
         {
             return Err(storage_error("unsupported typed segment format"));
@@ -139,7 +147,7 @@ impl TypedSegment {
             .and_then(|length| length.checked_add((row_count + 1) * 4))
             .and_then(|length| length.checked_add(ids_len))
             .ok_or_else(|| storage_error("typed segment metadata length overflow"))?;
-        let lookup_len = if version >= VERSION {
+        let lookup_len = if version >= VERSION_V4 {
             let encoded_lookup_len = get_u32(header, 44)? as usize;
             let expected_lookup_len = row_count
                 .checked_mul(8)
@@ -351,18 +359,38 @@ impl TypedSegment {
         }
         body.extend_from_slice(&ids);
         let lookup_len = body.len();
-        for version in &self.document_versions {
-            body.extend_from_slice(&version.to_le_bytes());
+
+        let mut blocks = Vec::new();
+        let mut table = Vec::new();
+        for start in (0..row_count).step_by(BLOCK_ROWS) {
+            let end = (start + BLOCK_ROWS).min(row_count);
+            let block_start = blocks.len();
+            for version in &self.document_versions[start..end] {
+                blocks.extend_from_slice(&version.to_le_bytes());
+            }
+            for timestamp in &self.created_at[start..end] {
+                encode_timestamp(*timestamp, &mut blocks);
+            }
+            for timestamp in &self.updated_at[start..end] {
+                encode_timestamp(*timestamp, &mut blocks);
+            }
+            for column in &self.columns {
+                encode_column(&column.slice(start, end)?, end - start, &mut blocks)?;
+            }
+            let block = &blocks[block_start..];
+            table.extend_from_slice(&as_u32(block.len(), "typed segment block")?.to_le_bytes());
+            table.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
         }
-        for timestamp in &self.created_at {
-            encode_timestamp(*timestamp, &mut body);
+        let mut directory = Vec::new();
+        for page in body.chunks(PAGE_BYTES) {
+            directory.extend_from_slice(&crc32fast::hash(page).to_le_bytes());
         }
-        for timestamp in &self.updated_at {
-            encode_timestamp(*timestamp, &mut body);
-        }
-        for column in &self.columns {
-            encode_column(column, row_count, &mut body)?;
-        }
+        directory.extend_from_slice(&table);
+        let directory_checksum = crc32fast::hash(&directory);
+        body.extend_from_slice(&directory);
+        body.extend_from_slice(&directory_checksum.to_le_bytes());
+        body.extend_from_slice(&blocks);
+
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(&MAGIC);
         put_u16(&mut header, 4, VERSION);
@@ -411,6 +439,9 @@ impl TypedSegment {
             ));
         }
         let fixed = descriptor.identity_len;
+        if descriptor.format_version >= VERSION {
+            return Self::decode_blocked(descriptor, body);
+        }
         if fixed > body.len() {
             return Err(storage_error("typed segment metadata is truncated"));
         }
@@ -420,7 +451,7 @@ impl TypedSegment {
             .map(ObjRef::new)
             .collect();
         let (offsets, id_bytes, document_versions, created_at, updated_at) =
-            if descriptor.format_version >= VERSION {
+            if descriptor.format_version >= VERSION_V4 {
                 let offsets = read_u32_array(body, &mut cursor, row_count + 1)?;
                 let id_bytes = take(body, &mut cursor, ids_len)?;
                 let document_versions = read_u64_array(body, &mut cursor, row_count)?;
@@ -438,7 +469,7 @@ impl TypedSegment {
         let document_ids = decode_strings(&offsets, id_bytes, row_count)?;
         let mut columns = Vec::with_capacity(column_count);
         for _ in 0..column_count {
-            columns.push(decode_column(body, &mut cursor, row_count)?);
+            columns.push(decode_column(body, &mut cursor, row_count, true)?);
         }
         if cursor != body.len() {
             return Err(storage_error("typed segment has trailing bytes"));
@@ -456,6 +487,76 @@ impl TypedSegment {
         };
         segment.validate()?;
         Ok(segment)
+    }
+
+    /// The rest of [`Self::decode`] for a segment written in blocks, whose
+    /// whole body has been checked against its checksum.
+    fn decode_blocked(descriptor: TypedSegmentDescriptor, body: &[u8]) -> OQLResult<Self> {
+        let rows = descriptor.row_count;
+        let mut cursor = 0;
+        let object_refs = read_u64_array(body, &mut cursor, rows)?
+            .into_iter()
+            .map(ObjRef::new)
+            .collect();
+        let offsets = read_u32_array(body, &mut cursor, rows + 1)?;
+        let ids_len = descriptor
+            .lookup_len
+            .checked_sub(cursor)
+            .ok_or_else(|| storage_error("typed segment lookup length is invalid"))?;
+        let document_ids = decode_strings(&offsets, take(body, &mut cursor, ids_len)?, rows)?;
+        let directory = take(body, &mut cursor, directory_len(&descriptor))?;
+        let lengths = block_table(&descriptor, directory)?;
+        let mut segment = Self {
+            authoritative: descriptor.authoritative,
+            collection_id: descriptor.collection_id,
+            schema_version: descriptor.schema_version,
+            object_refs,
+            document_ids,
+            document_versions: Vec::with_capacity(rows),
+            created_at: Vec::with_capacity(rows),
+            updated_at: Vec::with_capacity(rows),
+            columns: Vec::new(),
+        };
+        for (block, (length, _)) in lengths.into_iter().enumerate() {
+            let in_block = BLOCK_ROWS.min(rows - block * BLOCK_ROWS);
+            let bytes = take(body, &mut cursor, length)?;
+            segment.append_block(bytes, in_block, descriptor.column_count)?;
+        }
+        if cursor != body.len() {
+            return Err(storage_error("typed segment has trailing bytes"));
+        }
+        segment.validate()?;
+        Ok(segment)
+    }
+
+    /// Add the versions, times and cells of one block of `rows` rows.
+    fn append_block(&mut self, bytes: &[u8], rows: usize, column_count: usize) -> OQLResult<()> {
+        let mut cursor = 0;
+        let first = self.document_versions.is_empty();
+        self.document_versions
+            .extend(read_u64_array(bytes, &mut cursor, rows)?);
+        self.created_at
+            .extend(read_datetime_array(bytes, &mut cursor, rows)?);
+        self.updated_at
+            .extend(read_datetime_array(bytes, &mut cursor, rows)?);
+        for number in 0..column_count {
+            // The block these bytes are in has been checked whole.
+            let column = decode_column(bytes, &mut cursor, rows, false)?;
+            if first {
+                let mut column = column;
+                column.reserve(self.document_versions.capacity());
+                self.columns.push(column);
+            } else {
+                self.columns
+                    .get_mut(number)
+                    .ok_or_else(|| storage_error("typed segment blocks disagree on their columns"))?
+                    .append(column)?;
+            }
+        }
+        if cursor != bytes.len() {
+            return Err(storage_error("typed segment block has trailing bytes"));
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -522,7 +623,7 @@ impl TypedSegment {
     /// Whether a segment with this header is encoded the way segments are
     /// written now, and so can be copied into a new checkpoint as it is.
     pub(crate) fn written_as_now(descriptor: &TypedSegmentDescriptor) -> bool {
-        descriptor.format_version == VERSION
+        descriptor.format_version >= VERSION_V4
     }
 
     /// [`Self::decode_document`], building only the fields in `wanted`.
@@ -606,7 +707,7 @@ impl TypedSegmentIdentity {
         if row >= self.descriptor.row_count {
             return Err(storage_error("typed identity row is out of bounds"));
         }
-        let offsets_start = if self.descriptor.format_version >= VERSION {
+        let offsets_start = if self.descriptor.format_version >= VERSION_V4 {
             self.descriptor.row_count * 8
         } else {
             self.descriptor.row_count * 40
@@ -673,7 +774,7 @@ impl TypedSegmentIdentity {
     }
 
     pub(crate) fn has_row_metadata(&self) -> bool {
-        self.descriptor.format_version < VERSION
+        self.descriptor.format_version < VERSION_V4
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -882,6 +983,301 @@ impl ColumnBuilder {
             integer_min: None,
             integer_max: None,
         }))
+    }
+}
+
+impl TypedColumn {
+    /// The rows `start..end` as a column of their own. `start` is a multiple
+    /// of eight. The bounds on its integers stay those of the whole column.
+    fn slice(&self, start: usize, end: usize) -> OQLResult<Self> {
+        let bitmap = |bits: &[u8]| {
+            let mut bits = bits[start / 8..end.div_ceil(8)].to_vec();
+            if !(end - start).is_multiple_of(8) {
+                if let Some(last) = bits.last_mut() {
+                    *last &= (1 << ((end - start) % 8)) - 1;
+                }
+            }
+            bits
+        };
+        let values = match &self.values {
+            ColumnValues::Strings { offsets, bytes } => {
+                let from = offsets[start];
+                ColumnValues::Strings {
+                    offsets: offsets[start..=end].iter().map(|offset| offset - from).collect(),
+                    bytes: bytes[from as usize..offsets[end] as usize].to_vec(),
+                }
+            }
+            ColumnValues::Integers(values) => ColumnValues::Integers(values[start..end].to_vec()),
+            ColumnValues::Floats(values) => ColumnValues::Floats(values[start..end].to_vec()),
+            ColumnValues::Booleans(values) => ColumnValues::Booleans(values[start..end].to_vec()),
+            ColumnValues::DateTimes(values) => ColumnValues::DateTimes(values[start..end].to_vec()),
+            ColumnValues::References(values) => {
+                ColumnValues::References(values[start..end].to_vec())
+            }
+            ColumnValues::Vectors { .. } => {
+                return Err(storage_error(
+                    "a vector column is made in memory to be searched and is not written to a segment",
+                ))
+            }
+        };
+        Ok(Self {
+            field_id: self.field_id,
+            presence: bitmap(&self.presence),
+            nulls: bitmap(&self.nulls),
+            values,
+            integer_min: self.integer_min,
+            integer_max: self.integer_max,
+        })
+    }
+
+    /// Make room for `rows` rows in all, short of the text of strings.
+    fn reserve(&mut self, rows: usize) {
+        let more = rows.saturating_sub(self.values.len());
+        self.presence.reserve(more.div_ceil(8));
+        self.nulls.reserve(more.div_ceil(8));
+        match &mut self.values {
+            ColumnValues::Strings { offsets, bytes } => {
+                offsets.reserve(more);
+                let held = self.presence.len() * 8;
+                if held > 0 {
+                    bytes.reserve(bytes.len() * more / held);
+                }
+            }
+            ColumnValues::Integers(values) => values.reserve(more),
+            ColumnValues::Floats(values) => values.reserve(more),
+            ColumnValues::Booleans(values) => values.reserve(more),
+            ColumnValues::DateTimes(values) => values.reserve(more),
+            ColumnValues::References(values) => values.reserve(more),
+            ColumnValues::Vectors { .. } => {}
+        }
+    }
+
+    /// Put the rows of `next` after these, which are a multiple of eight.
+    fn append(&mut self, next: Self) -> OQLResult<()> {
+        let disagree = || storage_error("typed segment blocks disagree on their columns");
+        if self.field_id != next.field_id || !self.values.len().is_multiple_of(8) {
+            return Err(disagree());
+        }
+        self.presence.extend(next.presence);
+        self.nulls.extend(next.nulls);
+        match (&mut self.values, next.values) {
+            (
+                ColumnValues::Strings { offsets, bytes },
+                ColumnValues::Strings {
+                    offsets: next_offsets,
+                    bytes: next_bytes,
+                },
+            ) => {
+                let from = as_u32(bytes.len(), "typed string column")?;
+                as_u32(bytes.len() + next_bytes.len(), "typed string column")?;
+                offsets.extend(next_offsets.iter().skip(1).map(|offset| offset + from));
+                bytes.extend(next_bytes);
+            }
+            (ColumnValues::Integers(values), ColumnValues::Integers(next)) => values.extend(next),
+            (ColumnValues::Floats(values), ColumnValues::Floats(next)) => values.extend(next),
+            (ColumnValues::Booleans(values), ColumnValues::Booleans(next)) => values.extend(next),
+            (ColumnValues::DateTimes(values), ColumnValues::DateTimes(next)) => values.extend(next),
+            (ColumnValues::References(values), ColumnValues::References(next)) => {
+                values.extend(next)
+            }
+            _ => return Err(disagree()),
+        }
+        Ok(())
+    }
+}
+
+fn directory_len(descriptor: &TypedSegmentDescriptor) -> usize {
+    descriptor.lookup_len.div_ceil(PAGE_BYTES) * 4
+        + descriptor.row_count.div_ceil(BLOCK_ROWS) * 8
+        + 4
+}
+
+/// The length and checksum of each block, from a segment's directory.
+fn block_table(
+    descriptor: &TypedSegmentDescriptor,
+    directory: &[u8],
+) -> OQLResult<Vec<(usize, u32)>> {
+    let listed = directory.len() - 4;
+    if directory.len() != directory_len(descriptor)
+        || crc32fast::hash(&directory[..listed]) != get_u32(directory, listed)?
+    {
+        return Err(storage_error("typed segment block directory is invalid"));
+    }
+    let pages = descriptor.lookup_len.div_ceil(PAGE_BYTES) * 4;
+    directory[pages..listed]
+        .chunks_exact(8)
+        .map(|entry| Ok((get_u32(entry, 0)? as usize, get_u32(entry, 4)?)))
+        .collect()
+}
+
+/// Reads this many bytes at this place in a segment's body.
+pub(crate) type BodyReader<'a> = dyn Fn(usize, usize) -> OQLResult<Vec<u8>> + 'a;
+
+/// A segment written in blocks, read a piece at a time: one row costs a few
+/// pages of ids and the block that holds it, however long the segment.
+pub(crate) struct SegmentBlocks {
+    descriptor: TypedSegmentDescriptor,
+    /// Where each block starts in the body, its length and its checksum.
+    blocks: Vec<(usize, usize, u32)>,
+    page_checksums: Vec<u32>,
+    /// Pages of the lookup prefix read so far.
+    pages: Vec<std::sync::OnceLock<Box<[u8]>>>,
+}
+
+impl SegmentBlocks {
+    /// Whether a segment with this header is written in blocks.
+    pub(crate) fn written_in(descriptor: &TypedSegmentDescriptor) -> bool {
+        descriptor.format_version >= VERSION
+    }
+
+    pub(crate) fn count(descriptor: &TypedSegmentDescriptor) -> usize {
+        descriptor.row_count.div_ceil(BLOCK_ROWS)
+    }
+
+    /// The block that holds `row`, and the row's place in it.
+    pub(crate) fn place(row: usize) -> (usize, usize) {
+        (row / BLOCK_ROWS, row % BLOCK_ROWS)
+    }
+
+    pub(crate) fn open(
+        descriptor: TypedSegmentDescriptor,
+        read: &BodyReader<'_>,
+    ) -> OQLResult<Self> {
+        let directory = read(descriptor.lookup_len, directory_len(&descriptor))?;
+        let table = block_table(&descriptor, &directory)?;
+        let mut at = descriptor.lookup_len + directory.len();
+        let blocks = table
+            .into_iter()
+            .map(|(length, checksum)| {
+                let start = at;
+                at += length;
+                (start, length, checksum)
+            })
+            .collect();
+        if at != descriptor.encoded_len - HEADER_LEN {
+            return Err(storage_error("typed segment block directory is invalid"));
+        }
+        let page_count = descriptor.lookup_len.div_ceil(PAGE_BYTES);
+        let page_checksums = directory[..page_count * 4]
+            .chunks_exact(4)
+            .map(|checksum| get_u32(checksum, 0))
+            .collect::<OQLResult<_>>()?;
+        Ok(Self {
+            descriptor,
+            blocks,
+            page_checksums,
+            pages: (0..page_count).map(|_| Default::default()).collect(),
+        })
+    }
+
+    /// The bytes `start..end` of the lookup prefix.
+    fn lookup(&self, start: usize, end: usize, read: &BodyReader<'_>) -> OQLResult<Vec<u8>> {
+        if start > end || end > self.descriptor.lookup_len {
+            return Err(storage_error("typed identity ID offset is invalid"));
+        }
+        let mut bytes = Vec::with_capacity(end - start);
+        let mut at = start;
+        while at < end {
+            let number = at / PAGE_BYTES;
+            let first = number * PAGE_BYTES;
+            let page = match self.pages[number].get() {
+                Some(page) => page,
+                None => {
+                    let page = read(first, PAGE_BYTES.min(self.descriptor.lookup_len - first))?;
+                    if crc32fast::hash(&page) != self.page_checksums[number] {
+                        return Err(storage_error("typed segment lookup checksum mismatch"));
+                    }
+                    self.pages[number].get_or_init(|| page.into_boxed_slice())
+                }
+            };
+            let until = (end - first).min(page.len());
+            bytes.extend_from_slice(&page[at - first..until]);
+            at = first + until;
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes of the lookup prefix held in memory.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .filter_map(|page| page.get())
+            .map(|page| page.len())
+            .sum()
+    }
+
+    pub(crate) fn object_ref(&self, row: usize, read: &BodyReader<'_>) -> OQLResult<ObjRef> {
+        if row >= self.descriptor.row_count {
+            return Err(storage_error("typed identity row is out of bounds"));
+        }
+        Ok(ObjRef::new(get_u64(&self.lookup(row * 8, row * 8 + 8, read)?, 0)?))
+    }
+
+    pub(crate) fn document_id(&self, row: usize, read: &BodyReader<'_>) -> OQLResult<String> {
+        if row >= self.descriptor.row_count {
+            return Err(storage_error("typed identity row is out of bounds"));
+        }
+        let offsets = self.descriptor.row_count * 8;
+        let ids = offsets + (self.descriptor.row_count + 1) * 4;
+        let bounds = self.lookup(offsets + row * 4, offsets + row * 4 + 8, read)?;
+        let start = get_u32(&bounds, 0)? as usize;
+        let end = get_u32(&bounds, 4)? as usize;
+        String::from_utf8(self.lookup(ids + start, ids + end, read)?)
+            .map_err(|_| storage_error("typed identity document ID is not UTF-8"))
+    }
+
+    pub(crate) fn find_document_id(
+        &self,
+        id: &str,
+        read: &BodyReader<'_>,
+    ) -> OQLResult<Option<usize>> {
+        let mut low = 0;
+        let mut high = self.descriptor.row_count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.document_id(middle, read)?.as_str().cmp(id) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Ok(Some(middle)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// One block's rows, as a segment of its own, and its size on disk.
+    pub(crate) fn block(
+        &self,
+        number: usize,
+        read: &BodyReader<'_>,
+    ) -> OQLResult<(TypedSegment, usize)> {
+        let &(start, length, checksum) = self
+            .blocks
+            .get(number)
+            .ok_or_else(|| storage_error("typed segment row index is out of bounds"))?;
+        let bytes = read(start, length)?;
+        if crc32fast::hash(&bytes) != checksum {
+            return Err(storage_error("typed segment block checksum mismatch"));
+        }
+        let first = number * BLOCK_ROWS;
+        let rows = BLOCK_ROWS.min(self.descriptor.row_count - first);
+        let mut segment = TypedSegment {
+            authoritative: self.descriptor.authoritative,
+            collection_id: self.descriptor.collection_id,
+            schema_version: self.descriptor.schema_version,
+            object_refs: Vec::with_capacity(rows),
+            document_ids: Vec::with_capacity(rows),
+            document_versions: Vec::with_capacity(rows),
+            created_at: Vec::with_capacity(rows),
+            updated_at: Vec::with_capacity(rows),
+            columns: Vec::new(),
+        };
+        for row in first..first + rows {
+            segment.object_refs.push(self.object_ref(row, read)?);
+            segment.document_ids.push(self.document_id(row, read)?);
+        }
+        segment.append_block(&bytes, rows, self.descriptor.column_count)?;
+        segment.validate()?;
+        Ok((segment, length))
     }
 }
 
@@ -1154,7 +1550,12 @@ fn encode_column(column: &TypedColumn, rows: usize, body: &mut Vec<u8>) -> OQLRe
     Ok(())
 }
 
-fn decode_column(body: &[u8], cursor: &mut usize, rows: usize) -> OQLResult<TypedColumn> {
+fn decode_column(
+    body: &[u8],
+    cursor: &mut usize,
+    rows: usize,
+    check: bool,
+) -> OQLResult<TypedColumn> {
     let header = take(body, cursor, COLUMN_HEADER_LEN)?;
     let field_id = get_u16(header, 0)?;
     let kind = header[2];
@@ -1176,8 +1577,10 @@ fn decode_column(body: &[u8], cursor: &mut usize, rows: usize) -> OQLResult<Type
     let nulls = take(body, cursor, null_len)?.to_vec();
     let encoded_values = take(body, cursor, value_len)?;
     let encoded_auxiliary = take(body, cursor, auxiliary_len)?;
-    let checksum = checksum_parts(&[&presence, &nulls, encoded_values, encoded_auxiliary]);
-    if checksum != get_u32(header, 44)? {
+    if check
+        && checksum_parts(&[&presence, &nulls, encoded_values, encoded_auxiliary])
+            != get_u32(header, 44)?
+    {
         return Err(storage_error("typed segment column checksum is invalid"));
     }
     let expected_values = encoded_value_len(kind, rows)?;
@@ -1793,5 +2196,150 @@ mod tests {
             decoded.decode_document(1_337, &compiled).unwrap(),
             *rows[1_337].1
         );
+    }
+
+    /// A segment as version 4 wrote it: one run of each column, no blocks.
+    fn encode_v4(segment: &TypedSegment) -> Vec<u8> {
+        let blocked = segment.encode().unwrap();
+        let rows = segment.row_count();
+        let lookup_len = TypedSegment::descriptor(&blocked).unwrap().lookup_len;
+        let mut body = blocked[HEADER_LEN..HEADER_LEN + lookup_len].to_vec();
+        for version in &segment.document_versions {
+            body.extend_from_slice(&version.to_le_bytes());
+        }
+        for timestamp in segment.created_at.iter().chain(&segment.updated_at) {
+            encode_timestamp(*timestamp, &mut body);
+        }
+        for column in &segment.columns {
+            encode_column(column, rows, &mut body).unwrap();
+        }
+        let mut encoded = blocked[..HEADER_LEN].to_vec();
+        put_u16(&mut encoded, 4, VERSION_V4);
+        put_u64(&mut encoded, 24, body.len() as u64);
+        put_u32(&mut encoded, 32, crc32fast::hash(&body));
+        encoded.extend(body);
+        encoded
+    }
+
+    /// Rows of the fixture's schema, with values missing and null at
+    /// intervals that do not line up with blocks or bytes.
+    fn many_rows(count: u64) -> (CompiledSchema, Schema, Vec<(ObjRef, Arc<Document>)>) {
+        let (compiled, schema, fixture_rows) = fixture();
+        let rows = (0..count)
+            .map(|index| {
+                let mut document = (*fixture_rows[0].1).clone();
+                document.id = format!("row-{index:06}");
+                document.version = index + 1;
+                document
+                    .fields
+                    .insert("sequence".into(), Value::Integer(index as i64 - 100));
+                document.fields.insert(
+                    "message".into(),
+                    Value::String(format!("message {}", "x".repeat(index as usize % 7)).into()),
+                );
+                if index % 3 == 0 {
+                    document.fields.remove("optional");
+                } else if index % 5 == 0 {
+                    document
+                        .fields
+                        .insert("optional".into(), Value::String("set".into()));
+                }
+                (ObjRef::from_parts(7, index as u32 + 1, 1), Arc::new(document))
+            })
+            .collect();
+        (compiled, schema, rows)
+    }
+
+    fn open_blocks(encoded: &[u8]) -> OQLResult<SegmentBlocks> {
+        let read = |at: usize, length: usize| Ok(encoded[HEADER_LEN + at..][..length].to_vec());
+        SegmentBlocks::open(TypedSegment::descriptor(encoded)?, &read)
+    }
+
+    #[test]
+    fn a_row_read_from_its_block_is_the_row_the_whole_segment_holds() {
+        for count in [1, 255, 256, 257, 1_000, 2_048] {
+            let (compiled, schema, rows) = many_rows(count);
+            let segment = TypedSegment::build(&compiled, &schema, &rows).unwrap();
+            let encoded = segment.encode().unwrap();
+            assert_eq!(TypedSegment::decode(&encoded).unwrap(), segment, "{count} rows");
+            let blocks = open_blocks(&encoded).unwrap();
+            let read = |at: usize, length: usize| Ok(encoded[HEADER_LEN + at..][..length].to_vec());
+            for (row, (object_ref, document)) in rows.iter().enumerate() {
+                assert_eq!(blocks.object_ref(row, &read).unwrap(), *object_ref);
+                assert_eq!(blocks.document_id(row, &read).unwrap(), document.id);
+                assert_eq!(blocks.find_document_id(&document.id, &read).unwrap(), Some(row));
+            }
+            assert_eq!(blocks.find_document_id("absent", &read).unwrap(), None);
+            for number in 0..count.div_ceil(BLOCK_ROWS as u64) as usize {
+                let (block, _) = blocks.block(number, &read).unwrap();
+                for within in 0..block.row_count() {
+                    let row = number * BLOCK_ROWS + within;
+                    assert_eq!(
+                        block.decode_document(within, &compiled).unwrap(),
+                        *rows[row].1,
+                        "{count} rows, row {row}"
+                    );
+                }
+            }
+            assert!(blocks.object_ref(rows.len(), &read).is_err());
+        }
+    }
+
+    #[test]
+    fn a_segment_written_before_blocks_is_still_read() {
+        let (compiled, schema, rows) = many_rows(700);
+        let segment = TypedSegment::build(&compiled, &schema, &rows).unwrap();
+        let encoded = encode_v4(&segment);
+        let descriptor = TypedSegment::descriptor(&encoded).unwrap();
+        assert!(!SegmentBlocks::written_in(&descriptor));
+        assert!(TypedSegment::written_as_now(&descriptor));
+        assert_eq!(TypedSegment::decode(&encoded).unwrap(), segment);
+        let lookup = &encoded[HEADER_LEN..HEADER_LEN + descriptor.lookup_len];
+        let identity = TypedSegment::decode_identity(descriptor, Arc::from(lookup)).unwrap();
+        assert_eq!(identity.find_document_id("row-000650").unwrap(), Some(650));
+    }
+
+    #[test]
+    fn a_damaged_piece_of_a_blocked_segment_is_refused() {
+        let (compiled, schema, rows) = many_rows(600);
+        let encoded = TypedSegment::build(&compiled, &schema, &rows)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let descriptor = TypedSegment::descriptor(&encoded).unwrap();
+        let prefix = HEADER_LEN + descriptor.lookup_len;
+        // The ids, the directory and the last block.
+        for offset in [prefix - 1, prefix + 1, encoded.len() - 1] {
+            let mut damaged = encoded.clone();
+            damaged[offset] ^= 0x5a;
+            assert!(TypedSegment::decode(&damaged).is_err(), "offset={offset}");
+            let read = |at: usize, length: usize| Ok(damaged[HEADER_LEN + at..][..length].to_vec());
+            let piecemeal = open_blocks(&damaged).and_then(|blocks| {
+                blocks.document_id(599, &read)?;
+                blocks.block(2, &read).map(|_| ())
+            });
+            assert!(piecemeal.is_err(), "offset={offset}");
+        }
+        let mut newer = encoded.clone();
+        put_u16(&mut newer, 4, VERSION + 1);
+        assert!(TypedSegment::descriptor(&newer).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn time_whole_decodes() {
+        let (compiled, schema, rows) = many_rows(65_536);
+        let segment = TypedSegment::build(&compiled, &schema, &rows).unwrap();
+        for (name, encoded) in [("v4", encode_v4(&segment)), ("v5", segment.encode().unwrap())] {
+            let mut times = (0..15)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(TypedSegment::decode(&encoded).unwrap());
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect::<Vec<_>>();
+            times.sort_by(f64::total_cmp);
+            println!("{name}: {} bytes, {:.2} ms", encoded.len(), times[7]);
+        }
     }
 }
