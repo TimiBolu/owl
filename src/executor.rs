@@ -2774,16 +2774,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let schema = self.schema_of(&sourced.collection)?;
                 let reordered = Self::storage_filter_first(sourced, schema.as_deref());
                 let sourced = reordered.as_ref().unwrap_or(sourced);
+                let by_id = Self::reads_by_id(sourced);
                 let index_plan = self
                     .pipeline_prefix(sourced)?
-                    .filter(|(plan, _)| Self::contains_native_index_scan(&plan.root));
+                    .filter(|(plan, _)| !by_id && Self::contains_native_index_scan(&plan.root));
                 fields.insert(
                     "uses_index".to_string(),
-                    Value::Boolean(index_plan.is_some()),
+                    Value::Boolean(by_id || index_plan.is_some()),
                 );
                 fields.insert(
                     "plan".to_string(),
                     Value::String(match index_plan {
+                        None if by_id => format!(
+                            "read one row of {} by its id, then apply {} operation(s) in order: {}",
+                            query.collection,
+                            query.operations.len(),
+                            Self::steps_in_words(&query.operations)
+                        ).into(),
                         Some((plan, applied)) => format!(
                             "read {} through an index for its first {} filter(s), then apply the \
                              remaining operations in order\n{}",
@@ -3778,7 +3785,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         query: &OQLQuery,
         with_row_evaluation: bool,
     ) -> OQLResult<Option<Vec<Document>>> {
-        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) || Self::reads_by_id(query) {
             return Ok(None);
         }
         let leading = query
@@ -5458,7 +5465,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// satisfy; what follows the filters still runs. `None` when the shape
     /// does not apply.
     fn first_rows_by_id(&self, query: &OQLQuery) -> OQLResult<Option<(Vec<Document>, usize)>> {
-        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) || Self::reads_by_id(query) {
             return Ok(None);
         }
         let leading = query
@@ -5702,6 +5709,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// on the last `.a` value are settled by it, and so are the rows the
     /// index gave together for any other value.
     fn tie_broken_top_k(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
+        if Self::reads_by_id(query) {
+            return Ok(None);
+        }
         // `sort {..}.select {..}.limit(n)` takes the same rows as with the
         // limit before the select.
         let limited = Self::limit_before_select(query);
@@ -6193,6 +6203,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     fn try_plan_safe_read(&self, query: &OQLQuery) -> OQLResult<Option<PhysicalPlan>> {
+        if Self::reads_by_id(query) {
+            return Ok(None);
+        }
         let schema = self.schema_of(&query.collection)?;
         if !Self::is_pipeline_safe_read(query, schema.as_deref()) {
             return Ok(None);
@@ -6477,14 +6490,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(documents)
     }
 
-    fn prefilter_documents_for_query(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
-        let Some(Operation::Where(where_block)) = query.operations.first() else {
-            return Ok(None);
-        };
-
-        // `.id == "x"` anywhere in the leading conjunction identifies at
-        // most one document, which is stored under that id.
-        fn identified<'a>(condition: &'a Condition) -> Option<&'a Literal> {
+    /// The literal a leading filter requires `.id` to equal. `.id == "x"`
+    /// anywhere in a leading conjunction identifies at most one document,
+    /// which is stored under that id.
+    fn identified_id(query: &OQLQuery) -> Option<&Literal> {
+        fn identified(condition: &Condition) -> Option<&Literal> {
             match condition {
                 Condition::And(left, right) => identified(left).or_else(|| identified(right)),
                 Condition::Comparison {
@@ -6500,7 +6510,31 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 _ => None,
             }
         }
-        if let Some(id) = identified(&where_block.condition) {
+        query
+            .operations
+            .iter()
+            .map_while(|operation| match operation {
+                Operation::Where(block) => Some(&block.condition),
+                _ => None,
+            })
+            .find_map(identified)
+    }
+
+    /// Whether the query reads at most one row, by its id. No scan, column
+    /// or index is to be read for one; the general executor fetches the row.
+    fn reads_by_id(query: &OQLQuery) -> bool {
+        matches!(
+            Self::identified_id(query),
+            Some(Literal::String(_) | Literal::Integer(_))
+        )
+    }
+
+    fn prefilter_documents_for_query(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
+        let Some(Operation::Where(where_block)) = query.operations.first() else {
+            return Ok(None);
+        };
+
+        if let Some(id) = Self::identified_id(query) {
             let id = match id {
                 Literal::String(id) => id.clone(),
                 Literal::Integer(id) => id.to_string(),
