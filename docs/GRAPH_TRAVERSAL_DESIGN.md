@@ -1,6 +1,6 @@
 # Walking the graph by row references
 
-Status: step 1 implemented, steps 2 to 4 proposed. The problem was measured on
+Status: steps 1 and 2 implemented, 3 and 4 proposed. The problem was measured on
 `0731aed`, 2026-12-24.
 
 ## Problem
@@ -145,6 +145,22 @@ samples each:
 | `g19` budget down the tree | 0.21 ms | 0.17 ms | 0.08 ms |
 | `g06` subtree headcount | 0.55 ms | 0.48 ms | 0.20 ms |
 | `g09` two levels of reports | 0.15 ms | 0.12 ms | 0.06 ms |
+
+### Step 2, as built
+
+`count()`, `exists()`, `max(._depth)` or `min(._depth)` directly after a walk
+is answered from the rows reached, with none of them read. Gauntlet with 2,000
+people, three runs of 101 samples each, against step 1:
+
+| Query | Step 1 | Step 2 | SQLite |
+|---|---:|---:|---:|
+| `g09` two levels of reports | 0.12 ms | 0.09 ms | 0.05 ms |
+| `g06` subtree headcount | 0.49 ms | 0.42 ms | 0.19 ms |
+
+Grouping by id over depth, `g20`, was left to the general route. Timed inside
+the walk, `g20` takes 0.64 ms, of which the steps are 0.18 ms and fetching and
+building its 167 rows 0.09 ms, so a route of its own would save little. More
+of its time is outside the walk than in it.
 
 **Checks.** For every step: gauntlet and storefront against SQLite, the seeded
 checker, and a new test that runs each walk both ways over random graphs with

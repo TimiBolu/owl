@@ -4,7 +4,7 @@
 //! over graphs with cycles, after deletes and updates, and before and after
 //! a checkpoint.
 
-use owl_db::executor::{set_walk_by_reference, walks_by_reference_run};
+use owl_db::executor::{set_walk_by_reference, walks_answered_run, walks_by_reference_run};
 use owl_db::storage::RustStore;
 use owl_db::{execute_oql_file, parse_oql, parse_oql_file, Document, QueryExecutor};
 use std::path::Path;
@@ -57,6 +57,7 @@ fn shown(rows: &[Document]) -> Vec<String> {
 }
 
 fn compare(executor: &QueryExecutor<RustStore>, when: &str) {
+    compare_asked(executor, when);
     // Every query but the last goes by reference; a walk that quietly took
     // the other route would compare that route with itself.
     for (number, text) in QUERIES.iter().enumerate() {
@@ -82,6 +83,33 @@ impl Numbers {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % most as u64) as usize
+    }
+}
+
+/// Questions about how many rows a walk reaches, or how deep it goes, with
+/// whether each is answered without reading the rows.
+const ASKED: &[(&str, bool)] = &[
+    ("nodes.sort { .id.asc }.select { id, n: .walk(.nodes).count(), e: .walk(.parent).exists() }", true),
+    ("nodes.sort { .id.asc }.select { id, hi: .walk(.nodes).max(._depth), lo: .walk(.nodes).min(._depth) }", true),
+    ("nodes.sort { .id.asc }.select { id, n: .walk(.nodes, 2).count(), up: .walk(.parent).max(._depth) }", true),
+    ("nodes.sort { .id.asc }.select { id, n: .walk(.links.to, 3).count() }", true),
+    ("nodes.sort { .id.asc }.limit(8).select { id, n: .routes(.links.to, 4).count() }", true),
+    ("nodes.walk(.parent).count()", true),
+    ("nodes.where { .parent == null }.walk(.nodes).max(._depth)", true),
+    ("nodes.sort { .id.asc }.walk(.links.to).exists()", true),
+    // Anything that reads the rows reads them.
+    ("nodes.sort { .id.asc }.select { id, names: .walk(.parent).name.count() }", false),
+    ("nodes.walk(.parent).max(.name)", false),
+];
+
+fn compare_asked(executor: &QueryExecutor<RustStore>, when: &str) {
+    for (text, answered) in ASKED {
+        set_walk_by_reference(false);
+        let reference = shown(&run(executor, text));
+        set_walk_by_reference(true);
+        let before = walks_answered_run();
+        assert_eq!(shown(&run(executor, text)), reference, "{when}: {text}");
+        assert_eq!(walks_answered_run() > before, *answered, "{when}: {text}");
     }
 }
 

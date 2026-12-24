@@ -918,6 +918,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let rows_in = documents.len();
                 within_budget(rows_in)?;
                 let step_started = Instant::now();
+                if origin.is_none() && recording.is_none() {
+                    if let Some(answer) = self.walk_answered(&documents, &after[position..])? {
+                        documents = answer;
+                        taken = 1;
+                        continue;
+                    }
+                }
                 if grouped
                     && documents.is_empty()
                     && matches!(operation, Operation::Select(_) | Operation::Having(_))
@@ -1253,6 +1260,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 && documents.is_empty()
                 && matches!(operation, Operation::Select(_) | Operation::Having(_))
             {
+                continue;
+            }
+            if let Some(answer) = self.walk_answered(&documents, &query.operations[position..])? {
+                documents = answer;
+                taken = 1;
                 continue;
             }
             let temp_docs = std::mem::take(&mut documents);
@@ -9685,7 +9697,17 @@ impl<S: DocumentStore> QueryExecutor<S> {
         scope_document: &Document,
         collection_scope: &str,
     ) -> OQLResult<Vec<Document>> {
+        let mut answered = false;
         for (position, operation) in operations.iter().enumerate() {
+            // The count or depth a walk was asked for along with it.
+            if std::mem::take(&mut answered) {
+                continue;
+            }
+            if let Some(answer) = self.walk_answered(&documents, &operations[position..])? {
+                documents = answer;
+                answered = true;
+                continue;
+            }
             // With no rows there is nothing for the enclosing row's values
             // to be compared with, so the operation is used as written.
             let materialized = if (documents.is_empty()
@@ -15161,14 +15183,19 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
     /// Apply COUNT operation to documents
     fn apply_count_operation(&self, documents: Vec<Document>) -> OQLResult<Vec<Document>> {
-        let count = documents.len() as i64;
+        Ok(Self::count_result(documents.len()))
+    }
+
+    /// The row `count()` leaves.
+    fn count_result(rows: usize) -> Vec<Document> {
+        let count = rows as i64;
         let mut fields = crate::document::Fields::default();
         fields.insert("count".to_string(), Value::Integer(count));
 
         let result_doc =
             Document::with_id("count_result".to_string(), "aggregate".to_string(), fields);
 
-        Ok(vec![result_doc])
+        vec![result_doc]
     }
 
     /// A terminal aggregate such as `orders.sum(.amount)`.
@@ -15353,6 +15380,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 wanted.as_deref(),
                 every,
                 paths,
+                None,
             )? {
                 WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
                 return Ok(reached);
@@ -15495,6 +15523,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         wanted: Option<&[String]>,
         every: bool,
         paths: bool,
+        answer: Option<&Operation>,
     ) -> OQLResult<Option<Vec<Document>>> {
         let Some(first) = documents.first() else {
             return Ok(None);
@@ -15629,6 +15658,28 @@ impl<S: DocumentStore> QueryExecutor<S> {
             frontier = next;
         }
 
+        // A question about how many rows were reached, or how deep, is
+        // answered without reading any of them.
+        if let Some(asked) = answer {
+            let depth = match asked {
+                Operation::Count => return Ok(Some(Self::count_result(reached.len()))),
+                Operation::Min(_) => depths.first(),
+                _ => depths.last(),
+            };
+            // Rows are reached in order of depth, so one row holding the
+            // end asked about answers as all of them would.
+            let deepest = depth.map(|depth| {
+                let fields = crate::document::Fields::from_iter([(
+                    WALK_DEPTH_FIELD.to_string(),
+                    Value::Integer(*depth),
+                )]);
+                Document::with_id(String::new(), end, fields)
+            });
+            return self
+                .apply_operation(deepest.into_iter().collect(), asked, &first.schema)
+                .map(Some);
+        }
+
         // Each row is read once, however many routes reach it.
         let mut places = HashMap::with_capacity(reached.len());
         let mut unique = Vec::new();
@@ -15661,6 +15712,40 @@ impl<S: DocumentStore> QueryExecutor<S> {
             result.push(document);
         }
         Ok(Some(result))
+    }
+
+    /// What `walk` then `count()`, `exists()`, `max(._depth)` or
+    /// `min(._depth)` gives, when the walk can go by reference: the two
+    /// operations answered at once, with no row of the walk read.
+    fn walk_answered(
+        &self,
+        documents: &[Document],
+        operations: &[Operation],
+    ) -> OQLResult<Option<Vec<Document>>> {
+        let [Operation::Walk { path, depth, every, paths: false }, asked, ..] = operations else {
+            return Ok(None);
+        };
+        let answerable = match asked {
+            Operation::Count | Operation::Exists => true,
+            Operation::Min(field) | Operation::Max(field) => {
+                matches!(field.path.as_slice(), [name] if name == WALK_DEPTH_FIELD)
+            }
+            _ => false,
+        };
+        if !answerable || !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        let limit = match depth {
+            Some(depth) => self.evaluate_row_count("walk", depth)?,
+            None => u64::MAX,
+        };
+        let answer =
+            self.walk_by_reference(documents, &path.path, limit, None, *every, false, Some(asked))?;
+        if answer.is_some() {
+            WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
+            WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+        }
+        Ok(answer)
     }
 
     /// `name in collection`: every row, once for each member of the
@@ -18767,6 +18852,7 @@ thread_local! {
 thread_local! {
     static WALK_BY_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static WALKS_BY_REFERENCE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WALKS_ANSWERED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Turn walking by reference on or off for this thread. It is an
@@ -18774,6 +18860,13 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_walk_by_reference(enabled: bool) {
     WALK_BY_REFERENCE.with(|flag| flag.set(enabled));
+}
+
+/// How many walks this thread has answered a count or depth of without
+/// reading their rows.
+#[doc(hidden)]
+pub fn walks_answered_run() -> u64 {
+    WALKS_ANSWERED_RUN.with(std::cell::Cell::get)
 }
 
 /// How many walks this thread has taken by reference.
