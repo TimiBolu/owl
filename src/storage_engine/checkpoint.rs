@@ -833,6 +833,35 @@ impl TypedSegmentHandle {
             .ok_or_else(|| OQLError::storage_error("typed row is out of bounds", None))
     }
 
+    /// Add the references of a run of rows to `into`, finding where they
+    /// are held once for the run and not once for each row.
+    pub(crate) fn object_refs(
+        &self,
+        rows: std::ops::Range<usize>,
+        into: &mut Vec<ObjRef>,
+    ) -> OQLResult<()> {
+        let paged = self.paged(|blocks, read| blocks.object_refs(rows.clone(), read, into))?;
+        if paged.is_some() {
+            return Ok(());
+        }
+        let identified = self.with_identity(|identity| {
+            for row in rows.clone() {
+                into.push(identity.object_ref(row)?);
+            }
+            Ok(())
+        })?;
+        if identified.is_some() {
+            return Ok(());
+        }
+        let segment = self.load()?;
+        let held = segment
+            .object_refs
+            .get(rows)
+            .ok_or_else(|| OQLError::storage_error("typed row is out of bounds", None))?;
+        into.extend_from_slice(held);
+        Ok(())
+    }
+
     pub(crate) fn document_id(&self, row: usize) -> OQLResult<String> {
         if let Some(id) = self.paged(|blocks, read| blocks.document_id(row, read))? {
             return Ok(id);

@@ -9878,20 +9878,20 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // will be read, are copied down to those fields.
         if let (Some(wanted), Some(Value::List(items))) = (wanted, document.get_field(segment)) {
             *single = false;
+            let mut projection = None;
+            // Every element is a row of one name, made once.
+            let schema = crate::document::SchemaName::from(segment.as_str());
+            let now = crate::document::timestamp_now();
             for item in items {
                 match item {
-                    Value::Object(fields) => next.push(SourceRow::embedded(Document::with_id(
-                        next.len().to_string(),
-                        segment.to_string(),
-                        wanted
-                            .iter()
-                            .filter_map(|name| {
-                                fields
-                                    .get_key_value(name)
-                                    .map(|(name, value)| (name.clone(), value.clone()))
-                            })
-                            .collect(),
-                    ))),
+                    Value::Object(fields) => next.push(SourceRow::embedded(Document {
+                        id: next.len().to_string(),
+                        schema: schema.clone(),
+                        fields: fields.projected(wanted, &mut projection),
+                        created_at: now,
+                        updated_at: now,
+                        version: 1,
+                    })),
                     other => self.push_source_rows(other.clone(), segment, next)?,
                 }
             }
@@ -9933,25 +9933,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         Some(source),
                         field,
                     )?;
+                    let mut projection = None;
                     next.extend(related.iter().map(|document| {
                         SourceRow::stored(match wanted {
                             None => document.as_ref().clone(),
-                            Some(wanted) => Document {
-                                fields: wanted
-                                    .iter()
-                                    .filter_map(|name| {
-                                        document
-                                            .fields
-                                            .get_key_value(name)
-                                            .map(|(name, value)| (name.clone(), value.clone()))
-                                    })
-                                    .collect(),
-                                ..Document::with_id(
-                                    document.id.to_string(),
-                                    document.schema.to_string(),
-                                    crate::document::Fields::default(),
-                                )
-                            },
+                            Some(wanted) => document.with_projected_fields(
+                                document.fields.projected(wanted, &mut projection),
+                            ),
                         })
                     }));
                 }

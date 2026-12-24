@@ -10203,6 +10203,16 @@ impl KeptHints<'_> {
 }
 
 fn logical_collection_object_refs(state: &State, schema: &str) -> OQLResult<Vec<ObjRef>> {
+    first_collection_object_refs(state, schema, usize::MAX)
+}
+
+/// The rows of a collection in order of id, from the first. At least `most`
+/// of them are listed, or else all of them.
+fn first_collection_object_refs(
+    state: &State,
+    schema: &str,
+    most: usize,
+) -> OQLResult<Vec<ObjRef>> {
     if !state.typed_id_fences.contains_key(schema)
         && state.overflow_id_counts.get(schema).copied().unwrap_or(0) == 0
     {
@@ -10255,16 +10265,18 @@ fn logical_collection_object_refs(state: &State, schema: &str) -> OQLResult<Vec<
             return Ok(listed);
         }
     }
-    if let Some(listed) = segment_rows_with_a_few_newer(state, schema)? {
+    if let Some(listed) = segment_rows_with_a_few_newer(state, schema, most)? {
         #[cfg(test)]
-        assert_eq!(
-            listed,
-            logical_collection_identities(state, schema)?
+        {
+            let all = logical_collection_identities(state, schema)?
                 .into_iter()
                 .map(|(_, object_ref)| object_ref)
-                .collect::<Vec<_>>(),
-            "the two ways of listing a collection disagree"
-        );
+                .collect::<Vec<_>>();
+            assert!(
+                all.starts_with(&listed) && listed.len() >= most.min(all.len()),
+                "the two ways of listing a collection disagree"
+            );
+        }
         return Ok(listed);
     }
     Ok(logical_collection_identities(state, schema)?
@@ -10278,7 +10290,16 @@ fn logical_collection_object_refs(state: &State, schema: &str) -> OQLResult<Vec<
 /// rows in id order, so an id is read only to find where a newer row
 /// goes, not for every row, unless the newer rows are many. `None` when
 /// the collection also has rows the checkpoint keeps as records.
-fn segment_rows_with_a_few_newer(state: &State, schema: &str) -> OQLResult<Option<Vec<ObjRef>>> {
+///
+/// Listing may stop once it has `most` rows: what comes back is then the
+/// first of the collection, at least that many of them, and otherwise all.
+fn segment_rows_with_a_few_newer(
+    state: &State,
+    schema: &str,
+    most: usize,
+) -> OQLResult<Option<Vec<ObjRef>>> {
+    /// Rows whose references are read together.
+    const RUN: usize = 1_024;
     let Some(fences) = state.typed_id_fences.get(schema) else {
         return Ok(None);
     };
@@ -10302,8 +10323,12 @@ fn segment_rows_with_a_few_newer(state: &State, schema: &str) -> OQLResult<Optio
     // it is cheaper to read every id once.
     let few = newer_rows.saturating_mul(16) <= in_segments;
     let mut newer = newer.into_iter().flatten().peekable();
-    let mut listed = Vec::with_capacity(in_segments + newer_rows);
+    let mut listed = Vec::with_capacity((in_segments + newer_rows).min(most.saturating_add(RUN)));
+    let mut run = Vec::new();
     for (fence, segment) in segments {
+        if listed.len() >= most {
+            return Ok(Some(listed));
+        }
         if !few {
             for row in 0..segment.row_count() {
                 let object_ref = segment.object_ref(row)?;
@@ -10327,15 +10352,23 @@ fn segment_rows_with_a_few_newer(state: &State, schema: &str) -> OQLResult<Optio
         }
         let rows = segment.row_count();
         let mut from = 0usize;
-        let take = |listed: &mut Vec<ObjRef>, rows: std::ops::Range<usize>| -> OQLResult<()> {
-            for row in rows {
-                let object_ref = segment.object_ref(row)?;
-                if state
-                    .typed_row_locations
-                    .still_at(&object_ref, (fence.segment_index, row))?
-                {
-                    listed.push(object_ref);
+        // Adds the segment's own rows from `rows`, stopping short only
+        // once enough are listed.
+        let mut take = |listed: &mut Vec<ObjRef>, rows: std::ops::Range<usize>| -> OQLResult<()> {
+            let mut at = rows.start;
+            while at < rows.end && listed.len() < most {
+                let end = rows.end.min(at + RUN.min(most - listed.len()));
+                run.clear();
+                segment.object_refs(at..end, &mut run)?;
+                for (row, object_ref) in (at..end).zip(&run) {
+                    if state
+                        .typed_row_locations
+                        .still_at(object_ref, (fence.segment_index, row))?
+                    {
+                        listed.push(*object_ref);
+                    }
                 }
+                at = end;
             }
             Ok(())
         };
@@ -10358,10 +10391,16 @@ fn segment_rows_with_a_few_newer(state: &State, schema: &str) -> OQLResult<Optio
             }
             take(&mut listed, from..low)?;
             from = low;
+            if listed.len() >= most {
+                return Ok(Some(listed));
+            }
             listed.push(**object_ref);
             newer.next();
         }
         take(&mut listed, from..rows)?;
+    }
+    if listed.len() >= most {
+        return Ok(Some(listed));
     }
     listed.extend(newer.map(|(_, object_ref)| *object_ref));
     Ok(Some(listed))
@@ -13859,36 +13898,39 @@ impl DocumentStore for RustStore {
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         // A collection's rows are listed in order of id, so the first that
         // pass are the ones with the smallest ids.
-        let rows = logical_collection_object_refs(&state, schema)?;
+        // Only as many ids are listed as are likely to be needed. When the
+        // filters pass too few of them, more are listed.
+        let mut most = limit.max(64);
+        let mut read = 0usize;
+        let mut projection = None;
         let mut documents = Vec::with_capacity(limit.min(1024));
-        for object_ref in &rows {
-            if documents.len() >= limit {
+        loop {
+            let rows = first_collection_object_refs(&state, schema, most)?;
+            for object_ref in rows.iter().skip(read) {
+                if documents.len() >= limit {
+                    break;
+                }
+                let Some(document) = logical_document(&state, *object_ref)? else {
+                    continue;
+                };
+                if !filters
+                    .iter()
+                    .all(|filter| decoded_scan_predicate_matches(&document, filter))
+                {
+                    continue;
+                }
+                documents.push(match fields {
+                    Some(fields) => document.with_projected_fields(
+                        document.fields.projected(fields, &mut projection),
+                    ),
+                    None => document.as_ref().clone(),
+                });
+            }
+            if documents.len() >= limit || rows.len() < most {
                 break;
             }
-            let Some(document) = logical_document(&state, *object_ref)? else {
-                continue;
-            };
-            if !filters
-                .iter()
-                .all(|filter| decoded_scan_predicate_matches(&document, filter))
-            {
-                continue;
-            }
-            documents.push(match fields {
-                Some(fields) => document.with_projected_fields(
-                    fields
-                        .iter()
-                        .filter_map(|field| {
-                            document
-                                .fields
-                                .get(field)
-                                .cloned()
-                                .map(|value| (field.clone(), value))
-                        })
-                        .collect(),
-                ),
-                None => document.as_ref().clone(),
-            });
+            read = rows.len();
+            most = most.saturating_mul(8);
         }
         Ok(Some(documents))
     }
@@ -14096,6 +14138,7 @@ impl DocumentStore for RustStore {
             // had never been checkpointed.
             let hold = !state.tight();
             let mut decoded = Vec::new();
+            let mut projection = None;
             for object_ref in &object_refs {
                 let from_segment = match &wanted {
                     Some(wanted) if !hold => segment_row_reading(&state, *object_ref, wanted)?,
@@ -14121,19 +14164,9 @@ impl DocumentStore for RustStore {
                     continue;
                 }
                 documents.push(match fields {
-                    Some(fields) => {
-                        let projected = fields
-                            .iter()
-                            .filter_map(|field| {
-                                document
-                                    .fields
-                                    .get(field)
-                                    .cloned()
-                                    .map(|value| (field.clone(), value))
-                            })
-                            .collect();
-                        document.with_projected_fields(projected)
-                    }
+                    Some(fields) => document.with_projected_fields(
+                        document.fields.projected(fields, &mut projection),
+                    ),
                     None => document.as_ref().clone(),
                 });
             }

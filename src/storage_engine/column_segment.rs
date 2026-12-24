@@ -1324,6 +1324,22 @@ impl SegmentBlocks {
         Ok(ObjRef::new(get_u64(&self.lookup(row * 8, row * 8 + 8, read)?, 0)?))
     }
 
+    pub(crate) fn object_refs(
+        &self,
+        rows: std::ops::Range<usize>,
+        read: &BodyReader<'_>,
+        into: &mut Vec<ObjRef>,
+    ) -> OQLResult<()> {
+        if rows.start > rows.end || rows.end > self.descriptor.row_count {
+            return Err(storage_error("typed identity row is out of bounds"));
+        }
+        let bytes = self.lookup(rows.start * 8, rows.end * 8, read)?;
+        for at in 0..rows.len() {
+            into.push(ObjRef::new(get_u64(&bytes, at * 8)?));
+        }
+        Ok(())
+    }
+
     pub(crate) fn document_id(&self, row: usize, read: &BodyReader<'_>) -> OQLResult<String> {
         if row >= self.descriptor.row_count {
             return Err(storage_error("typed identity row is out of bounds"));
