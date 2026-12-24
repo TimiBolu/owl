@@ -8,6 +8,8 @@ license = "MIT"
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+# What the server and `owl-admin` run on, so that they are what is timed.
+mimalloc = "0.1"
 owl_db = { path = "../.." }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"

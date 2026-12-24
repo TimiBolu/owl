@@ -8,6 +8,8 @@ license = "MIT"
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+# What the server and `owl-admin` run on, so that they are what is timed.
+mimalloc = "0.1"
 owl_db = { path = "../.." }
 # SQLite is the comparison baseline. It is compiled in, so the benchmark
 # does not depend on whatever version the machine happens to have.

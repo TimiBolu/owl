@@ -4,7 +4,7 @@
 use crate::data::Dataset;
 use anyhow::{anyhow, Context, Result};
 use owl_db::storage::RustStore;
-use owl_db::{execute_oql_file, parse_oql, parse_oql_file, QueryExecutor, Value};
+use owl_db::{execute_oql_file, parse_oql_cached, parse_oql_file, QueryExecutor, Value};
 use rusqlite::types::ValueRef;
 use serde_json::{json, Map, Value as Json};
 use std::path::Path;
@@ -47,7 +47,7 @@ impl Owl {
 
     /// Run one statement and return its rows.
     pub fn query(&self, source: &str) -> Result<Vec<Json>> {
-        let query = parse_oql(source).map_err(|error| anyhow!("{error}"))?;
+        let query = parse_oql_cached(source).map_err(|error| anyhow!("{error}"))?;
         let rows = self
             .executor
             .execute_query(&query)
@@ -309,7 +309,7 @@ impl Sqlite {
     }
 
     pub fn query(&self, source: &str) -> Result<Vec<Json>> {
-        let mut statement = self.connection.prepare(source)?;
+        let mut statement = self.connection.prepare_cached(source)?;
         let names: Vec<String> = statement
             .column_names()
             .into_iter()

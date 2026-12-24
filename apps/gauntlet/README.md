@@ -202,58 +202,59 @@ pick queries by name.
 
 2,000 people, 74,612 rows, run on 2026-12-24 on an 8-core Linux machine
 (i7-1185G7, 30 GiB). Times are the median of 21 runs in milliseconds, with every
-row in memory; the ratio is Owl over SQLite, so below 1 is faster. All 44 queries
-return the same rows: 17 are faster on Owl, 26 are within five times, and 1 is
-beyond. Summed over the 44, Owl takes 450 ms and SQLite 473 ms, and two queries,
-`g12` and `g13`, are nearly half of Owl's total. A second run gave totals of 432
-and 462 ms; queries with a ratio near 1 or 5 changed side between the two.
+row in memory; the ratio is Owl over SQLite, so below 1 is faster. Owl runs on
+mimalloc, as its server does, keeps its parsed queries by their text, and SQLite
+keeps its prepared statements. All 44 queries return the same rows: 22 are faster
+on Owl and 22 are within five times. Summed over the 44, Owl takes 309 ms and
+SQLite 474 ms, and two queries, `g12` and `g13`, are nearly half of Owl's total.
+A second run gave totals of 353 and 558 ms.
 
 | Query | Owl | SQLite | Ratio |
 |---|---:|---:|---:|
-| `g01_distinct_per_group` | 11.0 | 2.7 | 4.0x |
-| `g02_salary_spread` | 2.4 | 2.6 | 0.9x |
-| `g03_unit_medians` | 2.7 | 3.2 | 0.9x |
-| `g04_owners_or_managers` | 0.28 | 0.38 | 0.7x |
-| `g05_owner_and_manager` | 0.35 | 0.29 | 1.2x |
-| `g06_subtree_headcount` | 1.3 | 0.26 | 5.0x |
-| `g07_management_chain` | 0.04 | 0.23 | 0.2x |
-| `g08_transitive_blockers` | 0.05 | 1.8 | 0.0x |
-| `g09_two_levels_of_reports` | 0.26 | 0.07 | 3.8x |
-| `g10_running_total` | 1.3 | 5.7 | 0.2x |
-| `g11_salary_rank` | 2.3 | 3.8 | 0.6x |
-| `g12_sessions` | 117.2 | 113.5 | 1.0x |
-| `g13_longest_gap` | 95.2 | 88.0 | 1.1x |
-| `g14_unwind_with_parent` | 19.0 | 74.7 | 0.3x |
-| `g15_share_of_unit` | 6.3 | 3.3 | 1.9x |
-| `g16_pay_spread` | 1.3 | 0.38 | 3.4x |
-| `g17_pairs_at_one_level` | 0.78 | 0.32 | 2.5x |
-| `g18_moving_window` | 2.0 | 1.3 | 1.5x |
-| `g19_budget_down_the_tree` | 0.42 | 0.10 | 4.3x |
-| `g20_routes_to_blockers` | 1.8 | 0.29 | 6.1x |
-| `h01_org_rollup` | 8.3 | 7.8 | 1.1x |
-| `h02_unit_tree` | 0.20 | 0.32 | 0.6x |
-| `h03_deep_forward_filter` | 10.9 | 3.9 | 2.8x |
-| `h04_colleagues` | 1.0 | 0.33 | 3.2x |
-| `h05_cross_tenant` | 2.0 | 3.6 | 0.6x |
-| `h06_overallocated` | 2.2 | 1.6 | 1.4x |
-| `h07_no_local_assignee` | 2.0 | 0.88 | 2.2x |
-| `h08_above_unit_average` | 1.8 | 8.7 | 0.2x |
-| `h09_outearned_managers` | 0.26 | 0.10 | 2.5x |
-| `h10_states_by_org` | 4.2 | 11.6 | 0.4x |
-| `h11_monthly_flow` | 26.3 | 22.9 | 1.2x |
-| `h12_top_earners_per_unit` | 2.2 | 1.1 | 2.0x |
-| `h13_late_limit` | 1.7 | 0.51 | 3.4x |
-| `h14_skewed_tenant` | 3.4 | 2.1 | 1.6x |
-| `h15_heavy_worklogs` | 23.0 | 6.9 | 3.3x |
-| `h16_worklog_by_author` | 27.8 | 53.9 | 0.5x |
-| `h17_label_histogram` | 8.8 | 10.4 | 0.8x |
-| `h18_distinct_assignees` | 6.4 | 3.7 | 1.7x |
-| `h19_deep_offset` | 7.3 | 7.5 | 1.0x |
-| `h20_blocked_two_hops` | 22.6 | 10.2 | 2.2x |
-| `h21_rollup_fixed_depth` | 0.24 | 0.13 | 1.8x |
-| `h22_null_logic` | 0.74 | 1.3 | 0.6x |
-| `h23_or_across_relationships` | 0.33 | 1.1 | 0.3x |
-| `h24_everything_at_once` | 20.4 | 9.3 | 2.2x |
+| `g01_distinct_per_group` | 4.1 | 2.9 | 1.4x |
+| `g02_salary_spread` | 1.0 | 2.7 | 0.4x |
+| `g03_unit_medians` | 1.6 | 3.1 | 0.5x |
+| `g04_owners_or_managers` | 0.19 | 0.36 | 0.5x |
+| `g05_owner_and_manager` | 0.34 | 0.27 | 1.2x |
+| `g06_subtree_headcount` | 0.74 | 0.19 | 3.8x |
+| `g07_management_chain` | 0.020 | 0.22 | 0.1x |
+| `g08_transitive_blockers` | 0.029 | 1.7 | 0.0x |
+| `g09_two_levels_of_reports` | 0.19 | 0.055 | 3.4x |
+| `g10_running_total` | 0.78 | 5.5 | 0.1x |
+| `g11_salary_rank` | 1.8 | 3.5 | 0.5x |
+| `g12_sessions` | 69.4 | 116.9 | 0.6x |
+| `g13_longest_gap` | 65.1 | 88.4 | 0.7x |
+| `g14_unwind_with_parent` | 18.0 | 75.8 | 0.2x |
+| `g15_share_of_unit` | 3.4 | 3.2 | 1.1x |
+| `g16_pay_spread` | 0.82 | 0.39 | 2.1x |
+| `g17_pairs_at_one_level` | 0.46 | 0.24 | 1.9x |
+| `g18_moving_window` | 1.3 | 1.0 | 1.3x |
+| `g19_budget_down_the_tree` | 0.20 | 0.074 | 2.7x |
+| `g20_routes_to_blockers` | 1.2 | 0.25 | 4.8x |
+| `h01_org_rollup` | 6.2 | 8.0 | 0.8x |
+| `h02_unit_tree` | 0.092 | 0.25 | 0.4x |
+| `h03_deep_forward_filter` | 7.8 | 4.0 | 2.0x |
+| `h04_colleagues` | 0.73 | 0.31 | 2.3x |
+| `h05_cross_tenant` | 2.0 | 3.7 | 0.5x |
+| `h06_overallocated` | 1.9 | 1.6 | 1.2x |
+| `h07_no_local_assignee` | 1.4 | 0.90 | 1.6x |
+| `h08_above_unit_average` | 1.1 | 8.7 | 0.1x |
+| `h09_outearned_managers` | 0.18 | 0.084 | 2.2x |
+| `h10_states_by_org` | 3.7 | 11.0 | 0.3x |
+| `h11_monthly_flow` | 21.0 | 22.0 | 1.0x |
+| `h12_top_earners_per_unit` | 1.0 | 0.97 | 1.1x |
+| `h13_late_limit` | 0.84 | 0.46 | 1.8x |
+| `h14_skewed_tenant` | 2.5 | 2.0 | 1.3x |
+| `h15_heavy_worklogs` | 18.1 | 6.6 | 2.8x |
+| `h16_worklog_by_author` | 24.6 | 53.9 | 0.5x |
+| `h17_label_histogram` | 6.0 | 10.2 | 0.6x |
+| `h18_distinct_assignees` | 3.7 | 3.8 | 1.0x |
+| `h19_deep_offset` | 5.6 | 7.5 | 0.7x |
+| `h20_blocked_two_hops` | 15.2 | 10.3 | 1.5x |
+| `h21_rollup_fixed_depth` | 0.16 | 0.083 | 2.0x |
+| `h22_null_logic` | 0.75 | 1.3 | 0.6x |
+| `h23_or_across_relationships` | 0.31 | 1.1 | 0.3x |
+| `h24_everything_at_once` | 13.4 | 9.0 | 1.5x |
 
 ### With a memory budget
 
@@ -415,8 +416,8 @@ checked.
 ## What the results say
 
 Owl gets every answer right, including the ones SQL needs four nested
-subqueries or a recursive CTE for. In the run above, seventeen queries are faster
-than SQLite, twenty-six are within five times, and one is further behind. On a busy machine
+subqueries or a recursive CTE for. In the run above, twenty-two queries are faster
+than SQLite, twenty-two are within five times, and none is further behind. On a busy machine
 the ratios move by a point or more between runs, and should not be trusted.
 
 The first run of this suite had sixteen queries more than five times slower,

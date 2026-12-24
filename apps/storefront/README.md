@@ -49,6 +49,13 @@ times ad-hoc OQL against a loaded dataset.
 - **Indexes.** The same secondary indexes on both sides, and an index for
   every relationship.
 - **Statistics.** SQLite runs `ANALYZE` after loading.
+- **Allocator.** Owl runs on mimalloc, as its server and `owl-admin` do.
+  SQLite uses the system's C allocator.
+- **Parsing.** Owl keeps parsed queries by their text, and SQLite keeps its
+  prepared statements.
+- **Disk.** The databases are made under `target/bench`, not in the system's
+  temporary directory, which is often held in memory. `OWL_BENCH_DIR` names
+  another place.
 - **Result handling.** Both sides convert every row to JSON inside the timed
   region.
 - **Loading.** Both sides are handed values, not text: SQLite through
@@ -64,30 +71,30 @@ milliseconds, on a database just loaded.
 
 | Query | Owl | SQLite | Owl ÷ SQLite |
 |---|---:|---:|---:|
-| q01 one order with customer and items | 0.043 | 0.026 | 1.7× |
-| q02 twenty most recent paid orders | 0.105 | 0.051 | 2.1× |
-| q03 large orders from one country | 15.56 | 12.32 | 1.3× |
-| q04 customers by lifetime spend | 35.15 | 119 | 0.3× |
-| q05 three latest orders per gold customer | 1.09 | 1.26 | 0.9× |
-| q06 orders and revenue by status | 9.84 | 81.97 | 0.1× |
-| q07 paid revenue by month | 35.63 | 31.11 | 1.1× |
-| q08 paid revenue by customer country | 21.16 | 68.68 | 0.3× |
-| q09 best-selling products from line items | 97.24 | 754 | 0.1× |
-| q10 paid customers with no ticket | 3.57 | 7.49 | 0.5× |
-| q11 orders above their customer's average | 429 | 907 | 0.5× |
-| q12 category tree with statistics | 0.386 | 0.541 | 0.7× |
-| q13 customers per country | 1.80 | 2.44 | 0.7× |
-| q14 countries buying in one month | 3.38 | 6.53 | 0.5× |
-| q15 payments by method in a quarter | 2.69 | 10.73 | 0.3× |
-| q16 best-reviewed products | 12.90 | 30.60 | 0.4× |
+| q01 one order with customer and items | 0.011 | 0.010 | 1.1× |
+| q02 twenty most recent paid orders | 0.031 | 0.019 | 1.6× |
+| q03 large orders from one country | 9.26 | 10.81 | 0.9× |
+| q04 customers by lifetime spend | 25.01 | 117 | 0.2× |
+| q05 three latest orders per gold customer | 0.827 | 1.03 | 0.8× |
+| q06 orders and revenue by status | 10.37 | 81.38 | 0.1× |
+| q07 paid revenue by month | 37.43 | 29.43 | 1.3× |
+| q08 paid revenue by customer country | 16.08 | 65.51 | 0.2× |
+| q09 best-selling products from line items | 62.91 | 722 | 0.1× |
+| q10 paid customers with no ticket | 2.68 | 7.57 | 0.4× |
+| q11 orders above their customer's average | 308 | 1032 | 0.3× |
+| q12 category tree with statistics | 0.304 | 0.552 | 0.6× |
+| q13 customers per country | 1.96 | 2.58 | 0.8× |
+| q14 countries buying in one month | 3.89 | 7.18 | 0.5× |
+| q15 payments by method in a quarter | 2.77 | 11.87 | 0.2× |
+| q16 best-reviewed products | 11.62 | 33.15 | 0.4× |
 
-Loading took 7.0 s for Owl (35,486 rows/s, 63 MiB on disk) and 3.6 s for
-SQLite (69,366 rows/s, 56 MiB); a second run took 6.4 s and 3.3 s.
+Loading took 5.3 s for Owl (46,559 rows/s, 63 MiB on disk) and 5.9 s for
+SQLite (42,228 rows/s, 56 MiB); a second run took 6.2 s and 6.4 s.
 
-Owl is faster than SQLite on twelve queries. SQLite is faster on four: q01
-(1.6×), q02 (2.1×), q03 (1.3×) and q07 (1.1×). All sixteen return the same rows
-as SQLite. These times do not show the first run after reopening a database,
-where q01 and q02 are slower than later runs
+Owl is faster than SQLite on thirteen queries. SQLite is faster on three: q01
+(1.2×), q02 (1.6×) and q07 (1.3×). All sixteen return the same rows as SQLite.
+These times do not show the first run after reopening a database, where q01 and
+q02 are slower than later runs
 ([measurements](../../docs/NESTED_COLUMNS_DESIGN.md#results)).
 
 ## How far it scales on this machine
@@ -184,8 +191,8 @@ general executor, which defines what every query means. The conformance
 suite runs each shape both ways and requires identical rows.
 
 What is still behind: q01 and q02 take well under a millisecond, where fixed
-work such as parsing, planning and shaping rows counts for most; q03 and q07
-filter or fold many rows through the general evaluator.
+work such as planning and shaping rows counts for most; q07 folds many rows
+through the general evaluator.
 
 ## What this work already fixed
 

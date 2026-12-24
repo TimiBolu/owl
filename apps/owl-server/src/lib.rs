@@ -62,7 +62,7 @@ use owl_db::error::OQLError;
 use owl_db::storage::RustStore;
 use owl_db::assist::{self, Problem};
 use owl_db::{
-    bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_file, Budget, DocumentStore, QueryExecutor, Value,
+    bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_cached, parse_oql_file, Budget, DocumentStore, QueryExecutor, Value,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
@@ -1255,7 +1255,7 @@ fn lesser<T: Ord>(ours: Option<T>, theirs: Option<T>) -> Option<T> {
 
 /// A statement's text with its parameters given values.
 fn bound_statement(text: &str, params: &Map<String, Json>) -> Result<owl_db::OQLQuery, Failure> {
-    let parsed = parse_oql(text).map_err(|error| Failure::parse(text, error.to_string()))?;
+    let parsed = parse_oql_cached(text).map_err(|error| Failure::parse(text, error.to_string()))?;
     let params = params
         .iter()
         .map(|(name, value)| Ok((name.clone(), from_json(value)?)))

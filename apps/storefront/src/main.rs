@@ -41,6 +41,9 @@ const QUERIES: [(&str, &str, &str); 16] = queries![
     "q16_best_reviewed",
 ];
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(about = "A commerce workload for Owl, checked and timed against SQLite")]
 struct Arguments {
@@ -165,7 +168,7 @@ struct Loaded {
 
 fn load(orders: usize) -> Result<Loaded> {
     let data = data::generate(orders);
-    let directory = tempfile::TempDir::new()?;
+    let directory = storefront::scratch()?;
     let owl_directory = directory.path().join("owl");
     let sqlite_directory = directory.path().join("sqlite");
     std::fs::create_dir_all(&owl_directory)?;
@@ -379,7 +382,7 @@ fn resident_mib() -> f64 {
 }
 
 fn memory(orders: usize) -> Result<()> {
-    let directory = tempfile::TempDir::new()?;
+    let directory = storefront::scratch()?;
     let path = directory.path().join("storefront.owl");
     let stage = |name: &str, owl: Option<&Owl>| -> Result<()> {
         let residency = match owl {

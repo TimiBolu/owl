@@ -21,6 +21,7 @@ pub mod parser;
 pub mod planner;
 pub mod schema;
 pub mod simulation;
+pub mod statement_cache;
 pub mod storage;
 pub mod storage_engine;
 pub mod streaming;
@@ -69,6 +70,7 @@ pub use monitoring::{
     Alert, AlertSeverity, DashboardData, MonitoringConfig, MonitoringSystem, QueryMetrics,
     QueryStats as MonitoringQueryStats, SystemMetrics, TraceSpan,
 };
+pub use statement_cache::parse_oql_cached;
 pub use parser::{
     bind_parameters, execute_oql_file, execute_oql_file_quietly, parse_oql, parse_oql_file, parse_oql_statement,
     query_parameters,

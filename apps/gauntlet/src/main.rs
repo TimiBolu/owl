@@ -299,29 +299,44 @@ static ALLOCATED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// The most that was held at once since it was last asked for.
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-// SAFETY: every call is passed straight to the system allocator; the count
-// beside it does not touch the memory.
+/// Set for the commands that report memory. A count is an atomic write on
+/// every allocation, which SQLite's C allocator would not pay, so the timed
+/// comparison leaves it off.
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn counting() -> bool {
+    COUNTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// SAFETY: every call is passed straight to mimalloc; the count beside it
+// does not touch the memory.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        let now = LIVE_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed) + layout.size();
-        PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.alloc(layout) }
+        if counting() {
+            ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+            let now = LIVE_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed) + layout.size();
+            PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
-        LIVE_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.dealloc(pointer, layout) }
+        if counting() {
+            LIVE_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { mimalloc::MiMalloc.dealloc(pointer, layout) }
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-        let now = LIVE_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
-        PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-        LIVE_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.realloc(pointer, layout, size) }
+        if counting() {
+            ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            let now = LIVE_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+            PEAK_BYTES.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { mimalloc::MiMalloc.realloc(pointer, layout, size) }
     }
 }
 
@@ -336,7 +351,7 @@ fn resident_megabytes() -> f64 {
 fn memory(people: usize, only: Option<&str>) -> Result<()> {
     let queries = queries(only)?;
     let start = resident_megabytes();
-    let directory = tempfile::TempDir::new()?;
+    let directory = storefront::scratch()?;
     let path = directory.path().join("gauntlet.owl");
     let owl = Owl::open_with(&path, include_str!("../schema.oql"))?;
     let mut rows = 0usize;
@@ -413,7 +428,7 @@ fn memory(people: usize, only: Option<&str>) -> Result<()> {
     );
     // The same data in SQLite, with the indexes its schema declares.
     {
-        let other = tempfile::TempDir::new()?;
+        let other = storefront::scratch()?;
         let mut sqlite = Sqlite::open_with(&other.path().join("gauntlet.sqlite"), include_str!("../schema.sql"))?;
         for table in &data::generate(people) {
             load_sqlite(&mut sqlite, table)?;
@@ -535,7 +550,7 @@ fn scale(
         println!("{what:<34} {seconds:>8.2} s {now:>7.0} MB held {peak:>7.0} MB at most   {note}");
     };
 
-    let temporary = tempfile::TempDir::new()?;
+    let temporary = storefront::scratch()?;
     let directory = at.unwrap_or_else(|| temporary.path().to_path_buf());
     std::fs::create_dir_all(&directory)?;
     let path = directory.join("gauntlet.owl");
@@ -754,7 +769,7 @@ fn scale(
 
 fn load(people: usize) -> Result<Loaded> {
     let tables = data::generate(people);
-    let directory = tempfile::TempDir::new()?;
+    let directory = storefront::scratch()?;
     let owl = Owl::open_with(&directory.path().join("gauntlet.owl"), include_str!("../schema.oql"))?;
     let mut sqlite = Sqlite::open_with(
         &directory.path().join("gauntlet.sqlite"),
@@ -1056,7 +1071,13 @@ fn export(people: usize, to: &std::path::Path, only: Option<&str>) -> Result<()>
 }
 
 fn main() -> Result<()> {
-    match Arguments::parse().command {
+    let command = Arguments::parse().command;
+    let reports_memory = matches!(
+        command,
+        Command::Memory { .. } | Command::Scale { .. } | Command::Profile { .. }
+    );
+    COUNTING.store(reports_memory, std::sync::atomic::Ordering::Relaxed);
+    match command {
         Command::Scope { people, count, seed, verbose } => scope(people, count, seed, verbose),
         Command::Ask { people, prompt, answers, feedback } => {
             ask::run(&load(people)?, prompt.as_deref(), answers.as_deref(), feedback.as_deref())
