@@ -206,6 +206,8 @@ impl<'a> ProjectedValueRef<'a> {
             TypedCell::Reference(value) => Some(Self::Reference(value)),
             // A vector column is made to be searched, never projected.
             TypedCell::Vector(_) => None,
+            // A blob is read by decoding its row, never projected.
+            TypedCell::Blob(_) => None,
         }
     }
 
@@ -300,6 +302,9 @@ impl<'a> Column<'a> {
             ColumnValues::References(values) => ColumnData::References(values),
             ColumnValues::Vectors { dimension, values } => {
                 ColumnData::Vectors { dimension: *dimension, values }
+            }
+            ColumnValues::Blobs { .. } => {
+                unreachable!("a column given out is built from one field of one kind")
             }
         }
     }

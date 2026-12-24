@@ -1,6 +1,6 @@
 # Column segments for rows with nested fields
 
-Status: step 1 implemented, steps 2 to 5 proposed. Measured on `0c69d3a`,
+Status: steps 1 and 2 implemented, steps 3 to 5 proposed. Measured on `0c69d3a`,
 2026-12-23.
 
 ## Problem
@@ -125,7 +125,21 @@ nothing, and `referenced_schema` returns nothing for a list of objects.
 
 The test: after every phase of `index_variation_test` (writes, checkpoint,
 compaction, reopen), the reverse index equals the one worked out from all the
-rows.
+rows (`audit_reverse_references`). Its `mentors` and `stints` fields hold
+references in a list and in the objects of a list.
+
+## Left for step 3
+
+Nothing writes a blob column yet. `build_with_blobs` is the way to make one.
+Before compaction may use it:
+
+- `derive_reverse_references` and `add_carried_segment_indexes` must follow the
+  rule above.
+- `ProjectedValueRef::from_typed` gives nothing for a blob, and `Column::data`
+  does not expect one. Neither may be handed a segment's blob column.
+- A reference flag is kept when rows are copied from segment to segment, so it
+  can say a column holds a reference after the last row with one is gone. That
+  costs a decode, nothing else.
 
 ## Places that change
 

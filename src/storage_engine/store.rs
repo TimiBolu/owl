@@ -3437,6 +3437,74 @@ impl RustStore {
         Ok(report)
     }
 
+    /// Hold the reverse-reference index to one worked out from every row,
+    /// each decoded whole, and give the number of its entries. The audit
+    /// [`Self::verify_integrity`] makes reads only the reference columns of
+    /// a column segment; this looks inside every value. For tests.
+    #[doc(hidden)]
+    pub fn audit_reverse_references(&self) -> OQLResult<usize> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let target_of = |key: &[u8]| -> OQLResult<ObjRef> {
+            key.get(..8)
+                .map(|bytes| ObjRef::new(u64::from_be_bytes(bytes.try_into().unwrap())))
+                .ok_or_else(|| {
+                    OQLError::storage_error("reverse-reference index key is truncated", None)
+                })
+        };
+        // An entry to or from a row that is gone says nothing.
+        let live = |object_ref| logical_object_identity(&state, object_ref);
+        let mut expected = std::collections::BTreeSet::new();
+        for name in state.collection_ids.keys() {
+            for source in logical_collection_object_refs(&state, name)? {
+                let Some(document) = logical_document(&state, source)? else {
+                    continue;
+                };
+                for key in document_reverse_keys(&document) {
+                    if live(target_of(&key)?)?.is_some() {
+                        expected.insert((key, source.packed()));
+                    }
+                }
+            }
+        }
+        let mut found = std::collections::BTreeSet::new();
+        for (key, postings) in state
+            .reverse_reference_index
+            .snapshot()
+            .map_err(|error| OQLError::storage_error(&error, None))?
+        {
+            if live(target_of(&key)?)?.is_none() {
+                continue;
+            }
+            for source in postings {
+                if live(source)?.is_some() {
+                    found.insert((key.clone(), source.packed()));
+                }
+            }
+        }
+        if expected != found {
+            let describe = |(key, source): &(Vec<u8>, u64)| {
+                format!(
+                    "{} from {:?} to {:?}",
+                    String::from_utf8_lossy(&key[8..]),
+                    live(ObjRef::new(*source)).ok().flatten(),
+                    target_of(key).ok().and_then(|target| live(target).ok().flatten()),
+                )
+            };
+            return Err(OQLError::storage_error(
+                &format!(
+                    "reverse-reference index conflicts with the rows: missing {:?}, extra {:?}",
+                    expected.difference(&found).take(3).map(describe).collect::<Vec<_>>(),
+                    found.difference(&expected).take(3).map(describe).collect::<Vec<_>>(),
+                ),
+                None,
+            ));
+        }
+        Ok(found.len())
+    }
+
     /// What the store holds in memory, part by part: a name, how many
     /// entries, and roughly how many bytes. The bytes are estimates from
     /// the sizes of what is held, not a count of allocations.

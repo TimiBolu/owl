@@ -1,3 +1,4 @@
+use super::record::{decode_dynamic, encode_dynamic};
 use super::{CompiledSchema, ObjRef};
 use crate::document::{Document, Value};
 use crate::error::{OQLError, OQLResult};
@@ -10,7 +11,9 @@ const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
 const VERSION_V4: u16 = 4;
-const VERSION: u16 = 5;
+const VERSION_V5: u16 = 5;
+/// A segment with a blob column. One without is written as version 5.
+const VERSION_V6: u16 = 6;
 /// From version 5, the rows of a segment are written in blocks of this many,
 /// each decoded on its own. A multiple of eight, so that a block's bitmaps
 /// are whole bytes of the segment's.
@@ -30,9 +33,13 @@ const KIND_DATETIME: u8 = 5;
 const KIND_REFERENCE: u8 = 6;
 /// In memory only: see [`ColumnValues::Vectors`].
 const KIND_VECTOR: u8 = 7;
+/// A value of any shape, in the encoding records use.
+const KIND_BLOB: u8 = 8;
 const FLAG_INTEGER_STATS: u8 = 1;
 const FLAG_VALUES_LZ4: u8 = 1 << 1;
 const FLAG_AUXILIARY_LZ4: u8 = 1 << 2;
+/// On a blob column: some value in it holds a reference.
+const FLAG_HOLDS_REFERENCES: u8 = 1 << 3;
 const COMPRESSION_MIN_BYTES: usize = 256;
 const MAX_TYPED_COLUMN_BYTES: usize = 1 << 30;
 
@@ -103,6 +110,14 @@ pub(crate) enum ColumnValues {
     /// rows held in memory, to be searched; a segment on disk does not
     /// hold one, and a vector there stays in its row's record.
     Vectors { dimension: usize, values: Vec<f32> },
+    /// One encoded value per row, for a field with no column form of its
+    /// own: an object, a list, a vector or a point. `references` is true
+    /// when a value may hold one, which the schema does not always say.
+    Blobs {
+        offsets: Vec<u32>,
+        bytes: Vec<u8>,
+        references: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,6 +131,7 @@ pub(crate) enum TypedCell<'a> {
     Boolean(bool),
     DateTime(DateTime<Utc>),
     Reference(ObjRef),
+    Blob(&'a [u8]),
 }
 
 impl TypedSegment {
@@ -124,7 +140,7 @@ impl TypedSegment {
             return Err(storage_error("invalid typed segment header"));
         }
         let version = get_u16(header, 4)?;
-        if !matches!(version, VERSION_V1 | VERSION_V2 | VERSION_V3 | VERSION_V4 | VERSION)
+        if !matches!(version, VERSION_V1 | VERSION_V2 | VERSION_V3 | VERSION_V4 | VERSION_V5 | VERSION_V6)
             || get_u16(header, 6)? as usize != HEADER_LEN
         {
             return Err(storage_error("unsupported typed segment format"));
@@ -207,6 +223,27 @@ impl TypedSegment {
         schema: &Schema,
         rows: &[SegmentRow<'_>],
     ) -> OQLResult<Self> {
+        Self::build_columns(compiled, schema, rows, false)
+    }
+
+    /// [`Self::build_from`], with a blob column for each field that has no
+    /// column form, so that the segment holds the whole of its rows.
+    /// Nothing that writes a checkpoint asks for this yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn build_with_blobs(
+        compiled: &CompiledSchema,
+        schema: &Schema,
+        rows: &[SegmentRow<'_>],
+    ) -> OQLResult<Self> {
+        Self::build_columns(compiled, schema, rows, true)
+    }
+
+    fn build_columns(
+        compiled: &CompiledSchema,
+        schema: &Schema,
+        rows: &[SegmentRow<'_>],
+        blobs: bool,
+    ) -> OQLResult<Self> {
         if rows.len() > MAX_ROWS {
             return Err(storage_error("typed segment exceeds its row limit"));
         }
@@ -263,7 +300,7 @@ impl TypedSegment {
             let Some(field_type) = schema.fields.get(&field.name) else {
                 continue;
             };
-            let Some(kind) = column_kind(field_type) else {
+            let Some(kind) = column_kind(field_type).or(blobs.then_some(KIND_BLOB)) else {
                 continue;
             };
             // Distributed references need a wider physical representation than
@@ -393,7 +430,11 @@ impl TypedSegment {
 
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(&MAGIC);
-        put_u16(&mut header, 4, VERSION);
+        let blobs = self
+            .columns
+            .iter()
+            .any(|column| column.values.kind() == KIND_BLOB);
+        put_u16(&mut header, 4, if blobs { VERSION_V6 } else { VERSION_V5 });
         put_u16(&mut header, 6, HEADER_LEN as u16);
         put_u16(&mut header, 8, self.collection_id);
         put_u16(
@@ -439,7 +480,7 @@ impl TypedSegment {
             ));
         }
         let fixed = descriptor.identity_len;
-        if descriptor.format_version >= VERSION {
+        if descriptor.format_version >= VERSION_V5 {
             return Self::decode_blocked(descriptor, body);
         }
         if fixed > body.len() {
@@ -661,6 +702,14 @@ impl TypedSegment {
                 TypedCell::DateTime(value) => Value::DateTime(value),
                 TypedCell::Reference(value) => Value::Reference(value),
                 TypedCell::Vector(numbers) => Value::Vector(numbers.to_vec()),
+                TypedCell::Blob(bytes) => {
+                    let mut cursor = 0;
+                    let value = decode_dynamic(bytes, &mut cursor, 0)?;
+                    if cursor != bytes.len() {
+                        return Err(storage_error("typed blob value has trailing bytes"));
+                    }
+                    value
+                }
             };
             fields.insert(field.name.clone(), value);
         }
@@ -687,7 +736,7 @@ impl TypedSegment {
                 .iter()
                 .find(|field| field.id == column.field_id)
                 .and_then(|field| schema.fields.get(&field.name))
-                .and_then(column_kind)
+                .map(|field_type| column_kind(field_type).unwrap_or(KIND_BLOB))
                 == Some(column.values.kind())
         })
     }
@@ -857,6 +906,9 @@ impl TypedColumn {
             ColumnValues::Vectors { dimension, values } => {
                 Ok(TypedCell::Vector(&values[row * dimension..(row + 1) * dimension]))
             }
+            ColumnValues::Blobs { offsets, bytes, .. } => Ok(TypedCell::Blob(
+                &bytes[offsets[row] as usize..offsets[row + 1] as usize],
+            )),
         }
     }
 }
@@ -879,6 +931,7 @@ impl TypedColumn {
                 ColumnValues::References(_) => rows * std::mem::size_of::<ObjRef>(),
                 ColumnValues::Integers(_) | ColumnValues::Floats(_) => rows * 8,
                 ColumnValues::Vectors { values, .. } => values.len() * 4,
+                ColumnValues::Blobs { offsets, bytes, .. } => offsets.len() * 4 + bytes.len(),
             }
     }
 
@@ -1019,6 +1072,18 @@ impl TypedColumn {
                     "a vector column is made in memory to be searched and is not written to a segment",
                 ))
             }
+            ColumnValues::Blobs {
+                offsets,
+                bytes,
+                references,
+            } => {
+                let from = offsets[start];
+                ColumnValues::Blobs {
+                    offsets: offsets[start..=end].iter().map(|offset| offset - from).collect(),
+                    bytes: bytes[from as usize..offsets[end] as usize].to_vec(),
+                    references: *references,
+                }
+            }
         };
         Ok(Self {
             field_id: self.field_id,
@@ -1036,7 +1101,8 @@ impl TypedColumn {
         self.presence.reserve(more.div_ceil(8));
         self.nulls.reserve(more.div_ceil(8));
         match &mut self.values {
-            ColumnValues::Strings { offsets, bytes } => {
+            ColumnValues::Strings { offsets, bytes }
+            | ColumnValues::Blobs { offsets, bytes, .. } => {
                 offsets.reserve(more);
                 let held = self.presence.len() * 8;
                 if held > 0 {
@@ -1072,6 +1138,24 @@ impl TypedColumn {
                 as_u32(bytes.len() + next_bytes.len(), "typed string column")?;
                 offsets.extend(next_offsets.iter().skip(1).map(|offset| offset + from));
                 bytes.extend(next_bytes);
+            }
+            (
+                ColumnValues::Blobs {
+                    offsets,
+                    bytes,
+                    references,
+                },
+                ColumnValues::Blobs {
+                    offsets: next_offsets,
+                    bytes: next_bytes,
+                    references: next_references,
+                },
+            ) => {
+                let from = as_u32(bytes.len(), "typed blob column")?;
+                as_u32(bytes.len() + next_bytes.len(), "typed blob column")?;
+                offsets.extend(next_offsets.iter().skip(1).map(|offset| offset + from));
+                bytes.extend(next_bytes);
+                *references |= next_references;
             }
             (ColumnValues::Integers(values), ColumnValues::Integers(next)) => values.extend(next),
             (ColumnValues::Floats(values), ColumnValues::Floats(next)) => values.extend(next),
@@ -1127,7 +1211,7 @@ pub(crate) struct SegmentBlocks {
 impl SegmentBlocks {
     /// Whether a segment with this header is written in blocks.
     pub(crate) fn written_in(descriptor: &TypedSegmentDescriptor) -> bool {
-        descriptor.format_version >= VERSION
+        descriptor.format_version >= VERSION_V5
     }
 
     pub(crate) fn count(descriptor: &TypedSegmentDescriptor) -> usize {
@@ -1291,6 +1375,7 @@ impl ColumnValues {
             Self::DateTimes(_) => KIND_DATETIME,
             Self::References(_) => KIND_REFERENCE,
             Self::Vectors { .. } => KIND_VECTOR,
+            Self::Blobs { .. } => KIND_BLOB,
         }
     }
 
@@ -1301,6 +1386,9 @@ impl ColumnValues {
                     && offsets.windows(2).all(|range| {
                         std::str::from_utf8(&bytes[range[0] as usize..range[1] as usize]).is_ok()
                     })
+            }
+            Self::Blobs { offsets, bytes, .. } => {
+                validate_offsets(offsets, bytes.len(), rows).is_ok()
             }
             Self::Integers(values) => values.len() == rows,
             Self::Floats(values) => values.len() == rows,
@@ -1320,7 +1408,9 @@ impl ColumnValues {
 
     fn len(&self) -> usize {
         match self {
-            Self::Strings { offsets, .. } => offsets.len().saturating_sub(1),
+            Self::Strings { offsets, .. } | Self::Blobs { offsets, .. } => {
+                offsets.len().saturating_sub(1)
+            }
             Self::Integers(values) => values.len(),
             Self::Floats(values) => values.len(),
             Self::Booleans(values) => values.len(),
@@ -1373,6 +1463,15 @@ fn build_column(
                     cell => {
                         set_bit(&mut presence, index);
                         push_cell(&mut values, cell)?;
+                        // A cell is copied without decoding it, so the
+                        // new column may hold what the old one did.
+                        if let (
+                            ColumnValues::Blobs { references, .. },
+                            ColumnValues::Blobs { references: held, .. },
+                        ) = (&mut values, &column.values)
+                        {
+                            *references |= *held;
+                        }
                         if let TypedCell::Integer(value) = cell {
                             widen(value);
                         }
@@ -1418,6 +1517,11 @@ fn empty_values(kind: u8, rows: usize) -> ColumnValues {
         KIND_BOOLEAN => ColumnValues::Booleans(Vec::with_capacity(rows)),
         KIND_DATETIME => ColumnValues::DateTimes(Vec::with_capacity(rows)),
         KIND_REFERENCE => ColumnValues::References(Vec::with_capacity(rows)),
+        KIND_BLOB => ColumnValues::Blobs {
+            offsets: Vec::with_capacity(rows + 1),
+            bytes: Vec::new(),
+            references: false,
+        },
         _ => unreachable!("column kind was validated"),
     }
 }
@@ -1426,6 +1530,9 @@ fn push_default(values: &mut ColumnValues) -> OQLResult<()> {
     match values {
         ColumnValues::Strings { offsets, bytes } => {
             offsets.push(as_u32(bytes.len(), "typed string column")?)
+        }
+        ColumnValues::Blobs { offsets, bytes, .. } => {
+            offsets.push(as_u32(bytes.len(), "typed blob column")?)
         }
         ColumnValues::Integers(values) => values.push(0),
         ColumnValues::Floats(values) => values.push(0.0),
@@ -1442,6 +1549,18 @@ fn push_value(values: &mut ColumnValues, value: &Value) -> OQLResult<()> {
         (ColumnValues::Strings { offsets, bytes }, Value::String(value)) => {
             offsets.push(as_u32(bytes.len(), "typed string column")?);
             bytes.extend_from_slice(value.as_bytes());
+        }
+        (
+            ColumnValues::Blobs {
+                offsets,
+                bytes,
+                references,
+            },
+            value,
+        ) => {
+            offsets.push(as_u32(bytes.len(), "typed blob column")?);
+            encode_dynamic(value, bytes, 0)?;
+            *references |= holds_reference(value);
         }
         (ColumnValues::Integers(values), Value::Integer(value)) => values.push(*value),
         (ColumnValues::Floats(values), Value::Float(value)) => values.push(*value),
@@ -1468,6 +1587,10 @@ fn push_cell(values: &mut ColumnValues, cell: TypedCell<'_>) -> OQLResult<()> {
             offsets.push(as_u32(bytes.len(), "typed string column")?);
             bytes.extend_from_slice(value.as_bytes());
         }
+        (ColumnValues::Blobs { offsets, bytes, .. }, TypedCell::Blob(value)) => {
+            offsets.push(as_u32(bytes.len(), "typed blob column")?);
+            bytes.extend_from_slice(value);
+        }
         (ColumnValues::Integers(values), TypedCell::Integer(value)) => values.push(value),
         (ColumnValues::Floats(values), TypedCell::Float(value)) => values.push(value),
         (ColumnValues::Booleans(values), TypedCell::Boolean(value)) => values.push(u8::from(value)),
@@ -1483,10 +1606,22 @@ fn push_cell(values: &mut ColumnValues, cell: TypedCell<'_>) -> OQLResult<()> {
 }
 
 fn finish_strings(values: &mut ColumnValues) -> OQLResult<()> {
-    if let ColumnValues::Strings { offsets, bytes } = values {
+    if let ColumnValues::Strings { offsets, bytes } | ColumnValues::Blobs { offsets, bytes, .. } =
+        values
+    {
         offsets.push(as_u32(bytes.len(), "typed string column")?);
     }
     Ok(())
+}
+
+/// Whether a reference is anywhere in `value`.
+fn holds_reference(value: &Value) -> bool {
+    match value {
+        Value::Reference(_) | Value::GlobalReference(_) => true,
+        Value::List(values) => values.iter().any(holds_reference),
+        Value::Object(fields) => fields.values().any(holds_reference),
+        _ => false,
+    }
 }
 
 fn column_kind(field_type: &FieldType) -> Option<u8> {
@@ -1519,6 +1654,10 @@ fn encode_column(column: &TypedColumn, rows: usize, body: &mut Vec<u8>) -> OQLRe
         0
     } | if auxiliary_compressed {
         FLAG_AUXILIARY_LZ4
+    } else {
+        0
+    } | if matches!(column.values, ColumnValues::Blobs { references: true, .. }) {
+        FLAG_HOLDS_REFERENCES
     } else {
         0
     };
@@ -1561,7 +1700,11 @@ fn decode_column(
     let kind = header[2];
     let flags = header[3];
     let has_integer_stats = flags & FLAG_INTEGER_STATS != 0;
-    if flags & !(FLAG_INTEGER_STATS | FLAG_VALUES_LZ4 | FLAG_AUXILIARY_LZ4) != 0 {
+    let mut known = FLAG_INTEGER_STATS | FLAG_VALUES_LZ4 | FLAG_AUXILIARY_LZ4;
+    if kind == KIND_BLOB {
+        known |= FLAG_HOLDS_REFERENCES;
+    }
+    if flags & !known != 0 {
         return Err(storage_error("typed segment column flags are invalid"));
     }
     let presence_len = get_u32(header, 4)? as usize;
@@ -1599,7 +1742,10 @@ fn decode_column(
             "typed column decompressed value length is invalid",
         ));
     }
-    let values = decode_values(kind, &value_bytes, &auxiliary, rows)?;
+    let mut values = decode_values(kind, &value_bytes, &auxiliary, rows)?;
+    if let ColumnValues::Blobs { references, .. } = &mut values {
+        *references = flags & FLAG_HOLDS_REFERENCES != 0;
+    }
     Ok(TypedColumn {
         field_id,
         presence,
@@ -1641,13 +1787,13 @@ fn decompress_if_flagged(bytes: &[u8], compressed: bool, maximum: usize) -> OQLR
 
 fn encoded_value_len(kind: u8, rows: usize) -> OQLResult<usize> {
     let width = match kind {
-        KIND_STRING => 4,
+        KIND_STRING | KIND_BLOB => 4,
         KIND_INTEGER | KIND_FLOAT | KIND_REFERENCE => 8,
         KIND_BOOLEAN => 1,
         KIND_DATETIME => 12,
         _ => return Err(storage_error("typed column kind is unknown")),
     };
-    let elements = if kind == KIND_STRING {
+    let elements = if matches!(kind, KIND_STRING | KIND_BLOB) {
         rows.checked_add(1)
     } else {
         Some(rows)
@@ -1674,6 +1820,16 @@ fn encode_values(values: &ColumnValues) -> OQLResult<(Vec<u8>, Vec<u8>)> {
                 bytes.extend_from_slice(&offset.to_le_bytes());
             }
             strings.clone()
+        }
+        ColumnValues::Blobs {
+            offsets,
+            bytes: blobs,
+            ..
+        } => {
+            for offset in offsets {
+                bytes.extend_from_slice(&offset.to_le_bytes());
+            }
+            blobs.clone()
         }
         ColumnValues::Integers(values) => {
             for value in values {
@@ -1723,6 +1879,15 @@ fn decode_values(
                 bytes: auxiliary.to_vec(),
             }
         }
+        KIND_BLOB => {
+            let offsets = read_u32_array(values, &mut cursor, rows + 1)?;
+            validate_offsets(&offsets, auxiliary.len(), rows)?;
+            ColumnValues::Blobs {
+                offsets,
+                bytes: auxiliary.to_vec(),
+                references: false,
+            }
+        }
         KIND_INTEGER => ColumnValues::Integers(read_i64_array(values, &mut cursor, rows)?),
         KIND_FLOAT => ColumnValues::Floats(
             read_u64_array(values, &mut cursor, rows)?
@@ -1743,7 +1908,7 @@ fn decode_values(
         ),
         _ => return Err(storage_error("unknown typed segment column kind")),
     };
-    if cursor != values.len() || (kind != KIND_STRING && !auxiliary.is_empty()) {
+    if cursor != values.len() || (!matches!(kind, KIND_STRING | KIND_BLOB) && !auxiliary.is_empty()) {
         return Err(storage_error("typed segment column length is invalid"));
     }
     Ok(decoded)
@@ -2321,8 +2486,137 @@ mod tests {
             assert!(piecemeal.is_err(), "offset={offset}");
         }
         let mut newer = encoded.clone();
-        put_u16(&mut newer, 4, VERSION + 1);
+        put_u16(&mut newer, 4, VERSION_V6 + 1);
         assert!(TypedSegment::descriptor(&newer).is_err());
+    }
+
+    /// Rows with a field of every kind that only a blob column holds. Every
+    /// third row refers to another through its object and its list.
+    fn nested_rows(count: u64) -> (CompiledSchema, Schema, Vec<(ObjRef, Arc<Document>)>) {
+        let schema = Schema::new(
+            "events".into(),
+            HashMap::from([
+                ("name".into(), FieldType::String),
+                ("meta".into(), FieldType::Object),
+                (
+                    "tags".into(),
+                    FieldType::Optional(Box::new(FieldType::List(Box::new(FieldType::String)))),
+                ),
+                ("embedding".into(), FieldType::Vector { dim: 3 }),
+                ("at".into(), FieldType::Point),
+            ]),
+        );
+        let compiled = CompiledSchema::first(&schema, 7).unwrap();
+        let rows = (0..count)
+            .map(|index| {
+                let other = Value::Reference(ObjRef::from_parts(3, index as u32 + 1, 1));
+                let mut meta = crate::document::Fields::default();
+                meta.insert("n".into(), Value::Integer(index as i64));
+                meta.insert(
+                    "owner".into(),
+                    if index % 3 == 0 { other.clone() } else { Value::Null },
+                );
+                let mut fields = crate::document::Fields::default();
+                fields.insert("name".into(), Value::String(format!("row {index}").into()));
+                fields.insert("meta".into(), Value::Object(meta));
+                match index % 4 {
+                    0 => {}
+                    1 => drop(fields.insert("tags".into(), Value::Null)),
+                    _ => drop(fields.insert(
+                        "tags".into(),
+                        Value::List(vec![Value::String("a".into()), other]),
+                    )),
+                }
+                fields.insert("embedding".into(), Value::Vector(vec![index as f32, 0.5, -1.0]));
+                fields.insert(
+                    "at".into(),
+                    Value::List(vec![Value::Float(3.4), Value::Float(6.5)]),
+                );
+                let mut document = Document::new("events".into(), fields);
+                document.id = format!("row-{index:06}");
+                (ObjRef::from_parts(7, index as u32 + 1, 1), Arc::new(document))
+            })
+            .collect();
+        (compiled, schema, rows)
+    }
+
+    fn blob_segment(compiled: &CompiledSchema, schema: &Schema, rows: &[(ObjRef, Arc<Document>)]) -> TypedSegment {
+        let rows = rows
+            .iter()
+            .map(|(object_ref, document)| SegmentRow::Document(*object_ref, document.as_ref()))
+            .collect::<Vec<_>>();
+        TypedSegment::build_with_blobs(compiled, schema, &rows).unwrap()
+    }
+
+    fn references_held(segment: &TypedSegment, compiled: &CompiledSchema, field: &str) -> bool {
+        let id = compiled.fields.iter().find(|known| known.name == field).unwrap().id;
+        match segment.column(id).unwrap().values {
+            ColumnValues::Blobs { references, .. } => references,
+            _ => panic!("{field} is not a blob column"),
+        }
+    }
+
+    #[test]
+    fn a_blob_column_gives_back_the_rows_it_was_built_from() {
+        for count in [1, 256, 257, 1_000] {
+            let (compiled, schema, rows) = nested_rows(count);
+            let segment = blob_segment(&compiled, &schema, &rows);
+            assert!(segment.authoritative);
+            assert!(segment.matches_schema(&compiled, &schema));
+            let encoded = segment.encode().unwrap();
+            let descriptor = TypedSegment::descriptor(&encoded).unwrap();
+            assert_eq!(descriptor.format_version, VERSION_V6);
+            assert!(TypedSegment::written_as_now(&descriptor));
+            assert!(SegmentBlocks::written_in(&descriptor));
+            let decoded = TypedSegment::decode(&encoded).unwrap();
+            assert_eq!(decoded, segment, "{count} rows");
+            assert!(references_held(&decoded, &compiled, "meta"));
+            assert!(!references_held(&decoded, &compiled, "embedding"));
+            assert!(!references_held(&decoded, &compiled, "at"));
+            let blocks = open_blocks(&encoded).unwrap();
+            let read = |at: usize, length: usize| Ok(encoded[HEADER_LEN + at..][..length].to_vec());
+            for (row, (_, document)) in rows.iter().enumerate() {
+                assert_eq!(decoded.decode_document(row, &compiled).unwrap(), **document);
+                let (number, within) = SegmentBlocks::place(row);
+                let (block, _) = blocks.block(number, &read).unwrap();
+                assert_eq!(block.decode_document(within, &compiled).unwrap(), **document);
+            }
+
+            // Rows copied from a segment hold what the rows they came from do.
+            let stored = (0..rows.len())
+                .map(|row| SegmentRow::Stored(&decoded, row))
+                .collect::<Vec<_>>();
+            let copied = TypedSegment::build_with_blobs(&compiled, &schema, &stored).unwrap();
+            assert_eq!(copied, segment, "{count} rows copied");
+        }
+    }
+
+    #[test]
+    fn a_blob_column_says_whether_it_holds_a_reference() {
+        let (compiled, schema, rows) = nested_rows(2);
+        // The first row refers to another from its object; its list is absent.
+        let first = blob_segment(&compiled, &schema, &rows[..1]);
+        assert!(references_held(&first, &compiled, "meta"));
+        assert!(!references_held(&first, &compiled, "tags"));
+        // The second refers to nothing.
+        let second = blob_segment(&compiled, &schema, &rows[1..]);
+        assert!(!references_held(&second, &compiled, "meta"));
+    }
+
+    #[test]
+    fn a_segment_takes_blob_columns_only_when_asked_and_refuses_damaged_ones() {
+        let (compiled, schema, rows) = nested_rows(600);
+        let without = TypedSegment::build(&compiled, &schema, &rows).unwrap();
+        assert!(!without.authoritative);
+        let encoded = without.encode().unwrap();
+        assert_eq!(TypedSegment::descriptor(&encoded).unwrap().format_version, VERSION_V5);
+
+        let encoded = blob_segment(&compiled, &schema, &rows).encode().unwrap();
+        let mut damaged = encoded.clone();
+        *damaged.last_mut().unwrap() ^= 0x5a;
+        assert!(TypedSegment::decode(&damaged).is_err());
+        let read = |at: usize, length: usize| Ok(damaged[HEADER_LEN + at..][..length].to_vec());
+        assert!(open_blocks(&damaged).unwrap().block(2, &read).is_err());
     }
 
     #[test]

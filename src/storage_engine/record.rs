@@ -618,7 +618,7 @@ fn decode_slot(slot: &[u8], variable: &[u8]) -> OQLResult<Value> {
     }
 }
 
-fn encode_dynamic(value: &Value, output: &mut Vec<u8>, depth: usize) -> OQLResult<()> {
+pub(crate) fn encode_dynamic(value: &Value, output: &mut Vec<u8>, depth: usize) -> OQLResult<()> {
     if depth > MAX_NESTING {
         return Err(OQLError::storage_error(
             "value nesting limit exceeded",
@@ -661,7 +661,7 @@ fn encode_dynamic(value: &Value, output: &mut Vec<u8>, depth: usize) -> OQLResul
     Ok(())
 }
 
-fn decode_dynamic(input: &[u8], cursor: &mut usize, depth: usize) -> OQLResult<Value> {
+pub(crate) fn decode_dynamic(input: &[u8], cursor: &mut usize, depth: usize) -> OQLResult<Value> {
     if depth > MAX_NESTING {
         return Err(OQLError::storage_error(
             "value nesting limit exceeded",

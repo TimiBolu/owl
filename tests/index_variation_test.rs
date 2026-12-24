@@ -74,13 +74,31 @@ fn fields(rng: &mut StdRng) -> String {
         format!("\"2026-03-{:02}T00:00:00Z\"", rng.gen_range(1..9))
     };
     format!(
-        "level: {level}, score: {score:.2}, kind: \"{}\", active: {}, team: \"{}\", meta: {{ {} }}, seen: {seen}, tags: [\"t{}\"]",
+        "level: {level}, score: {score:.2}, kind: \"{}\", active: {}, team: \"{}\", meta: {{ {} }}, seen: {seen}, tags: [\"t{}\"], mentors: [{}], stints: [{}]",
         pick(rng, KINDS),
         rng.gen_bool(0.5),
         pick(rng, TEAMS),
         meta.join(", "),
         rng.gen_range(0..3),
+        mentors(rng),
+        stints(rng),
     )
+}
+
+/// References in a list, and in the objects of a list: what a delete has to
+/// find through a row's values rather than its columns.
+fn mentors(rng: &mut StdRng) -> String {
+    let count = rng.gen_range(0..3);
+    let ids: Vec<_> = (0..count).map(|_| format!("\"{}\"", pick(rng, TEAMS))).collect();
+    ids.join(", ")
+}
+
+fn stints(rng: &mut StdRng) -> String {
+    let count = rng.gen_range(0..3);
+    let stints: Vec<_> = (0..count)
+        .map(|n| format!("{{ team: \"{}\", n: {n} }}", pick(rng, TEAMS)))
+        .collect();
+    stints.join(", ")
 }
 
 /// One comparison of a field, its own or reached from the row, with a value.
@@ -170,7 +188,9 @@ fn write(rng: &mut StdRng, next_id: &mut u32) -> String {
     } else {
         format!(".where {{ {} && {} }}", comparison(rng), comparison(rng))
     };
-    match rng.gen_range(0..6) {
+    match rng.gen_range(0..8) {
+        6 => format!("people{target}.update {{ mentors: [{}] }}", mentors(rng)),
+        7 => format!("people{target}.update {{ stints: [{}] }}", stints(rng)),
         0 => {
             *next_id += 1;
             format!("people.insert [ {{ id: \"p{:03}\", {} }} ]", *next_id - 1, fields(rng))
@@ -186,7 +206,7 @@ fn write(rng: &mut StdRng, next_id: &mut u32) -> String {
 struct Database {
     indexes: String,
     store: Arc<RustStore>,
-    _directory: TempDir,
+    directory: TempDir,
 }
 
 /// Runs a script, and says whether all of it was accepted.
@@ -217,13 +237,23 @@ impl Database {
             &format!(
                 "schema teams {{ id: String, region: String, rank: Integer }}\n\
                  schema people {{ id: String, level: Optional(Integer), score: Float, kind: String, active: Boolean, \
-                 team: Ref(teams) as members, meta: Object, seen: Optional(DateTime), tags: List(String){indexes} }}\n\
+                 team: Ref(teams) as members, meta: Object, seen: Optional(DateTime), tags: List(String), \
+                 mentors: List(Ref(teams)), stints: List({{ team: Ref(teams), n: Integer }}){indexes} }}\n\
                  teams.insert [ {teams} ]\n\
                  people.insert [ {rows} ]"
             ),
         )
         .unwrap_or_else(|error| panic!("loading with [{indexes}]: {error}"));
-        Self { indexes, store, _directory: directory }
+        Self { indexes, store, directory }
+    }
+
+    /// Close the store and open what it left on disk.
+    fn reopen(self) -> Self {
+        let Self { indexes, store, directory } = self;
+        assert_eq!(Arc::strong_count(&store), 1, "the store is still held");
+        drop(store);
+        let store = Arc::new(RustStore::new(directory.path().join("check.owl"), 64 << 20).unwrap());
+        Self { indexes, store, directory }
     }
 
     fn plan(&self, query: &str) -> String {
@@ -301,7 +331,7 @@ fn run(seed: u64, indexes: &[&str], tally: &mut Tally) {
         .collect::<Vec<_>>()
         .join(",\n");
 
-    let plain = Database::new(&[], &rows);
+    let mut plain = Database::new(&[], &rows);
     // Every index at once gives the planner the most to choose between; the
     // random handfuls leave it without its first choice.
     let mut others = vec![Database::new(indexes, &rows)];
@@ -311,7 +341,14 @@ fn run(seed: u64, indexes: &[&str], tally: &mut Tally) {
         others.push(Database::new(&some, &rows));
     }
 
-    for phase in ["as loaded", "after writes", "after a checkpoint", "after writes over a checkpoint", "after compaction"] {
+    for phase in [
+        "as loaded",
+        "after writes",
+        "after a checkpoint",
+        "after writes over a checkpoint",
+        "after compaction",
+        "after reopening",
+    ] {
         match phase {
             "after writes" | "after writes over a checkpoint" => {
                 for _ in 0..25 {
@@ -337,9 +374,25 @@ fn run(seed: u64, indexes: &[&str], tally: &mut Tally) {
                     database.store.compact().unwrap();
                 }
             }
+            "after reopening" => {
+                plain = plain.reopen();
+                others = others.into_iter().map(Database::reopen).collect();
+            }
             _ => {}
         }
         let when = format!("seed {seed}, {phase}");
+        for database in std::iter::once(&plain).chain(&others) {
+            match database.store.audit_reverse_references() {
+                // Every row refers to its team, so none just after loading
+                // would be a fault of the test. Later the writes may have
+                // deleted every row.
+                Ok(entries) => assert!(entries > 0 || phase != "as loaded", "{when}: no references to check"),
+                Err(error) => tally.failures.push(format!(
+                    "{when}, indexes [{}]: {error}",
+                    database.indexes.trim_start_matches(", ")
+                )),
+            }
+        }
         compare(&plain, &others, "people", &when, tally);
         for _ in 0..80 {
             compare(&plain, &others, &query(&mut rng), &when, tally);
