@@ -58,39 +58,37 @@ times ad-hoc OQL against a loaded dataset.
 
 ## Results
 
-Run on 2026-11-15 on an 8-core Apple Silicon machine with 8 GB of memory, at
-100,000 orders (247,048 rows in total). Times are medians of seven runs, in
-milliseconds. The machine was busy during this run, so both engines are
-about half again slower than in a quiet one and figures move by tens of
-percent between runs: read the ratios, and treat one near 1 as a tie.
+Run on 2026-12-24 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000
+orders (247,048 rows in total). Times are medians of seven runs, in
+milliseconds, on a database just loaded.
 
 | Query | Owl | SQLite | Owl ÷ SQLite |
 |---|---:|---:|---:|
-| q01 one order with customer and items | 0.06 | 0.03 | 1.8× |
-| q02 twenty most recent paid orders | 0.20 | 0.04 | 4.9× |
-| q03 large orders from one country | 21.95 | 19.46 | 1.1× |
-| q04 customers by lifetime spend | 188.43 | 267.82 | 0.7× |
-| q05 three latest orders per gold customer | 1.69 | 1.64 | 1.0× |
-| q06 orders and revenue by status | 80.33 | 135.71 | 0.6× |
-| q07 paid revenue by month | 138.28 | 75.70 | 1.8× |
-| q08 paid revenue by customer country | 118.18 | 189.42 | 0.6× |
-| q09 best-selling products from line items | 1332.31 | 1530.72 | 0.9× |
-| q10 paid customers with no ticket | 44.70 | 9.25 | 4.8× |
-| q11 orders above their customer's average | 1489.55 | 1541.11 | 1.0× |
-| q12 category tree with statistics | 0.83 | 0.74 | 1.1× |
-| q13 customers per country | 9.03 | 3.27 | 2.8× |
-| q14 countries buying in one month | 74.16 | 32.72 | 2.3× |
-| q15 payments by method in a quarter | 52.84 | 17.29 | 3.1× |
-| q16 best-reviewed products | 50.72 | 49.71 | 1.0× |
+| q01 one order with customer and items | 0.043 | 0.026 | 1.7× |
+| q02 twenty most recent paid orders | 0.105 | 0.051 | 2.1× |
+| q03 large orders from one country | 15.56 | 12.32 | 1.3× |
+| q04 customers by lifetime spend | 35.15 | 119 | 0.3× |
+| q05 three latest orders per gold customer | 1.09 | 1.26 | 0.9× |
+| q06 orders and revenue by status | 9.84 | 81.97 | 0.1× |
+| q07 paid revenue by month | 35.63 | 31.11 | 1.1× |
+| q08 paid revenue by customer country | 21.16 | 68.68 | 0.3× |
+| q09 best-selling products from line items | 97.24 | 754 | 0.1× |
+| q10 paid customers with no ticket | 3.57 | 7.49 | 0.5× |
+| q11 orders above their customer's average | 429 | 907 | 0.5× |
+| q12 category tree with statistics | 0.386 | 0.541 | 0.7× |
+| q13 customers per country | 1.80 | 2.44 | 0.7× |
+| q14 countries buying in one month | 3.38 | 6.53 | 0.5× |
+| q15 payments by method in a quarter | 2.69 | 10.73 | 0.3× |
+| q16 best-reviewed products | 12.90 | 30.60 | 0.4× |
 
-Loading took 24 s for Owl (10,165 rows/s, 122 MiB on disk) and 22 s for
-SQLite (11,366 rows/s, 56 MiB) in this run; on a quiet machine both take
-10 to 15 s.
+Loading took 7.0 s for Owl (35,486 rows/s, 63 MiB on disk) and 3.6 s for
+SQLite (69,366 rows/s, 56 MiB); a second run took 6.4 s and 3.3 s.
 
-Owl is level with or ahead of SQLite on nine queries, within about three
-times on five, and near five times behind on two (q02 and q10). All sixteen
-return the same rows as SQLite. Three of the queries that were four to six
-times behind are now level: q03 (was 4.1×), q05 (6.3×) and q12 (5.7×).
+Owl is faster than SQLite on twelve queries. SQLite is faster on four: q01
+(1.6×), q02 (2.1×), q03 (1.3×) and q07 (1.1×). All sixteen return the same rows
+as SQLite. These times do not show the first run after reopening a database,
+where q01 and q02 are slower than later runs
+([measurements](../../docs/NESTED_COLUMNS_DESIGN.md#results)).
 
 ## How far it scales on this machine
 
@@ -98,10 +96,7 @@ times behind are now level: q03 (was 4.1×), q05 (6.3×) and q12 (5.7×).
 cargo run --release -p storefront -- memory --orders 100000
 ```
 
-reports Owl's memory alone (its physical footprint) at each stage. A row
-with a list, an object or a vector in it lives outside the column segments,
-and by default stays decoded in memory for as long as the database is open.
-A budget on decoded documents (`RustStore::with_decoded_budget`,
+reports Owl's memory alone (its physical footprint) at each stage. A budget on decoded documents (`RustStore::with_decoded_budget`,
 `owl-server --decoded-documents`, or the `OWL_DECODED_DOCUMENTS` environment
 variable) bounds what is held:
 
@@ -114,6 +109,11 @@ variable) bounds what is held:
 
 Every answer is the same: the test suites pass with a budget of zero, and so
 does the check against SQLite.
+
+The figures from here to the end of this section are older. They were
+measured on a laptop with Apple Silicon, before rows with a list, an object or
+a vector were stored in column segments, so sizes on disk and in memory have
+changed since ([measurements](../../docs/NESTED_COLUMNS_DESIGN.md#results)).
 
 Measured on 2026-11-15 at 100,000 orders (247,048 rows, 137 MiB on disk):
 
@@ -183,16 +183,9 @@ Each of these returns `None` when a query does not fit and leaves it to the
 general executor, which defines what every query means. The conformance
 suite runs each shape both ways and requires identical rows.
 
-What is still behind, and why:
-
-- **q10** counts from `index(.status, .customer)` without reading an order,
-  as SQLite does. What remains is evaluating two conditions for each of
-  10,000 customers through the general evaluator.
-- **q02** is a 0.2 ms query. What remains is fixed work: parsing and
-  planning it, and shaping twenty rows.
-- **q13**, **q14** and **q15** are two to three times behind. They fold or
-  filter tens of thousands of rows through the general evaluator, where
-  SQLite runs compiled loops over an index.
+What is still behind: q01 and q02 take well under a millisecond, where fixed
+work such as parsing, planning and shaping rows counts for most; q03 and q07
+filter or fold many rows through the general evaluator.
 
 ## What this work already fixed
 
