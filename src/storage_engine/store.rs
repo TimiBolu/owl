@@ -13562,6 +13562,143 @@ impl RustStore {
 }
 
 impl RustStore {
+    /// For each of `object_refs`, the wanted fields of the row when it is
+    /// kept as columns. Making a record of such a row only to decode part of
+    /// it would cost several times what reading it does.
+    fn projected_from_columns(
+        &self,
+        object_refs: &[ObjRef],
+        fields: &[String],
+    ) -> OQLResult<Vec<Option<Document>>> {
+        let mut decoded = Vec::new();
+        let mut rows = Vec::with_capacity(object_refs.len());
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            let mut projection = None;
+            for object_ref in object_refs {
+                if !state.typed_row_locations.contains_key(object_ref)?
+                    || !object_is_live(&state, *object_ref)?
+                {
+                    rows.push(None);
+                    continue;
+                }
+                let Some(document) = shared_document(&state, *object_ref, &mut decoded)? else {
+                    rows.push(None);
+                    continue;
+                };
+                let mut row = document
+                    .with_projected_fields(document.fields.projected(fields, &mut projection));
+                for field in fields {
+                    if let Some(system_field) = DocumentSystemField::from_name(field) {
+                        let value = system_field.value(&document);
+                        row.fields.insert(field.clone(), value);
+                    }
+                }
+                rows.push(Some(row));
+            }
+        }
+        self.keep_decoded(decoded)?;
+        Ok(rows)
+    }
+
+    /// [`DocumentStore::navigate_references_projection`] for rows read as
+    /// records.
+    fn projected_from_records(
+        &self,
+        object_refs: &[ObjRef],
+        fields: &[String],
+    ) -> OQLResult<Vec<Option<Document>>> {
+        let live = {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            object_refs
+                .iter()
+                .map(|object_ref| object_is_live(&state, *object_ref))
+                .collect::<OQLResult<Vec<_>>>()?
+        };
+        let live_refs = object_refs
+            .iter()
+            .zip(&live)
+            .filter_map(|(object_ref, live)| live.then_some(*object_ref))
+            .collect::<Vec<_>>();
+        let fetched = self.read_compiled_records(&live_refs)?;
+        let mut fetched = fetched.into_iter();
+        let records = live
+            .iter()
+            .map(|live| live.then(|| fetched.next().expect("live record batch is complete")))
+            .collect::<Vec<_>>();
+        if fetched.next().is_some() {
+            return Err(OQLError::storage_error(
+                "live record batch exceeds requested references",
+                None,
+            ));
+        }
+
+        let headers = records
+            .iter()
+            .zip(object_refs)
+            .map(|(record, object_ref)| {
+                record
+                    .as_ref()
+                    .map(|record| {
+                        let header = RecordCodec::header(record)?;
+                        if header.object_ref != *object_ref {
+                            return Err(OQLError::storage_error(
+                                "checkpoint record identity conflicts with its directory",
+                                None,
+                            ));
+                        }
+                        Ok(header)
+                    })
+                    .transpose()
+            })
+            .collect::<OQLResult<Vec<_>>>()?;
+        let compiled = {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            headers
+                .iter()
+                .zip(object_refs)
+                .map(|(header, object_ref)| {
+                    header
+                        .as_ref()
+                        .map(|header| {
+                            state
+                                .compiled_schemas
+                                .get(&(object_ref.collection_id(), header.schema_version))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    OQLError::storage_error("compiled schema is missing", None)
+                                })
+                        })
+                        .transpose()
+                })
+                .collect::<OQLResult<Vec<_>>>()?
+        };
+        let projection = fields.iter().cloned().collect::<HashSet<_>>();
+        records
+            .into_iter()
+            .zip(compiled)
+            .map(|(record, compiled)| match (record, compiled) {
+                (Some(record), Some(compiled)) => {
+                    decode_record_projection(&record, &compiled, &projection).map(Some)
+                }
+                (None, None) => Ok(None),
+                _ => Err(OQLError::storage_error(
+                    "record and compiled schema availability disagree",
+                    None,
+                )),
+            })
+            .collect()
+    }
+
     /// The documents that refer to one document, through one field when it
     /// is named. With `read`, a row that would have to be decoded is
     /// decoded only as far as those fields.
@@ -15384,6 +15521,13 @@ impl DocumentStore for RustStore {
         )? {
             return Ok(None);
         }
+        if let Some(document) = self
+            .projected_from_columns(std::slice::from_ref(object_ref), fields)?
+            .pop()
+            .flatten()
+        {
+            return Ok(Some(document));
+        }
         let record = self.read_compiled_record(*object_ref)?;
         let header = RecordCodec::header(&record)?;
         if header.object_ref != *object_ref {
@@ -15419,92 +15563,24 @@ impl DocumentStore for RustStore {
                 .collect();
         }
 
-        let live = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            object_refs
-                .iter()
-                .map(|object_ref| object_is_live(&state, *object_ref))
-                .collect::<OQLResult<Vec<_>>>()?
-        };
-        let live_refs = object_refs
-            .iter()
-            .zip(&live)
-            .filter_map(|(object_ref, live)| live.then_some(*object_ref))
-            .collect::<Vec<_>>();
-        let fetched = self.read_compiled_records(&live_refs)?;
-        let mut fetched = fetched.into_iter();
-        let records = live
-            .iter()
-            .map(|live| live.then(|| fetched.next().expect("live record batch is complete")))
-            .collect::<Vec<_>>();
-        if fetched.next().is_some() {
-            return Err(OQLError::storage_error(
-                "live record batch exceeds requested references",
-                None,
-            ));
-        }
-
-        let headers = records
+        // Rows kept as columns are answered from them. The rest are read as
+        // records, and so is a reference to no live row, which gives none.
+        let mut rows = self.projected_from_columns(object_refs, fields)?;
+        let (places, rest): (Vec<usize>, Vec<ObjRef>) = rows
             .iter()
             .zip(object_refs)
-            .map(|(record, object_ref)| {
-                record
-                    .as_ref()
-                    .map(|record| {
-                        let header = RecordCodec::header(record)?;
-                        if header.object_ref != *object_ref {
-                            return Err(OQLError::storage_error(
-                                "checkpoint record identity conflicts with its directory",
-                                None,
-                            ));
-                        }
-                        Ok(header)
-                    })
-                    .transpose()
-            })
-            .collect::<OQLResult<Vec<_>>>()?;
-        let compiled = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            headers
-                .iter()
-                .zip(object_refs)
-                .map(|(header, object_ref)| {
-                    header
-                        .as_ref()
-                        .map(|header| {
-                            state
-                                .compiled_schemas
-                                .get(&(object_ref.collection_id(), header.schema_version))
-                                .cloned()
-                                .ok_or_else(|| {
-                                    OQLError::storage_error("compiled schema is missing", None)
-                                })
-                        })
-                        .transpose()
-                })
-                .collect::<OQLResult<Vec<_>>>()?
-        };
-        let projection = fields.iter().cloned().collect::<HashSet<_>>();
-        records
-            .into_iter()
-            .zip(compiled)
-            .map(|(record, compiled)| match (record, compiled) {
-                (Some(record), Some(compiled)) => {
-                    decode_record_projection(&record, &compiled, &projection).map(Some)
-                }
-                (None, None) => Ok(None),
-                _ => Err(OQLError::storage_error(
-                    "record and compiled schema availability disagree",
-                    None,
-                )),
-            })
-            .collect()
+            .enumerate()
+            .filter_map(|(place, (row, object_ref))| row.is_none().then_some((place, *object_ref)))
+            .unzip();
+        if !rest.is_empty() {
+            for (place, row) in places
+                .into_iter()
+                .zip(self.projected_from_records(&rest, fields)?)
+            {
+                rows[place] = row;
+            }
+        }
+        Ok(rows)
     }
 
     fn get_objref(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<ObjRef>> {

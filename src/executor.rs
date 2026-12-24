@@ -5863,11 +5863,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
         collection: &str,
         operations: &[Operation],
     ) -> Option<Vec<String>> {
+        self.fields_read_shared(collection, operations)
+            .map(|fields| fields.to_vec())
+    }
+
+    /// [`Self::fields_read_by_operations`] without a copy of the names, for
+    /// what asks once for every row.
+    fn fields_read_shared(
+        &self,
+        collection: &str,
+        operations: &[Operation],
+    ) -> Option<Arc<[String]>> {
         let compute = || {
             self.fields_read_by(&OQLQuery {
                 collection: collection.to_string(),
                 operations: operations.to_vec(), ..Default::default()
             })
+            .map(Arc::<[String]>::from)
         };
         if !StatementGuard::active() {
             return compute();
@@ -8540,17 +8552,36 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if !items.iter().all(|item| matches!(item, Value::Object(_))) {
             return Ok(None);
         }
-        let Some(read) = self.fields_read_by_operations(collection_scope, operations) else {
+        let Some(read) = self.fields_read_shared(collection_scope, operations) else {
             return Ok(None);
         };
         let reads_id = read.iter().any(|field| field == "id");
-        let mut row = Document::with_id(String::new(), name.clone(), crate::document::Fields::with_capacity_and_hasher(read.len(), Default::default()));
+        // The row's own times stand in for an element's when neither is
+        // read, so that the clock is not asked once for every row.
+        let reads_times = read.iter().any(|field| {
+            matches!(
+                DocumentSystemField::from_name(field),
+                Some(_) if field != "id"
+            )
+        });
+        let fields = crate::document::Fields::with_capacity_and_hasher(read.len(), Default::default());
+        let mut row = match reads_times {
+            true => Document::with_id(String::new(), name.clone(), fields),
+            false => Document {
+                id: String::new(),
+                schema: name.as_str().into(),
+                fields,
+                created_at: scope_document.created_at,
+                updated_at: scope_document.updated_at,
+                version: 1,
+            },
+        };
         let mut count = 0i64;
         'items: for (position, item) in items.iter().enumerate() {
             let Value::Object(fields) = item else {
                 continue;
             };
-            for field in &read {
+            for field in read.iter() {
                 match (fields.get(field), row.fields.get_mut(field)) {
                     (Some(value), Some(slot)) => slot.clone_from(value),
                     (Some(value), None) => {
@@ -9231,6 +9262,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
         }
         if path.is_empty() || !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+            return Ok(None);
+        }
+        // A name the row holds a value for is that value, not a
+        // relationship: nothing more need be worked out to say so.
+        if row.fields.contains_key(&path[0]) {
             return Ok(None);
         }
         let Some(kind) = AggregateKind::named(function, measured.is_none()) else {
@@ -19657,7 +19693,7 @@ struct StatementScope {
     /// the question's operations are.
     related_keys: HashMap<(usize, usize), (Vec<Operation>, String, String, Arc<str>)>,
     /// What a nested expression's operations read, by where they are.
-    fields_read: HashMap<(usize, usize), (Vec<Operation>, Option<Vec<String>>)>,
+    fields_read: HashMap<(usize, usize), (Vec<Operation>, Option<Arc<[String]>>)>,
     /// Answers of collection expressions that start by following a
     /// reference, by the document referred to and what was asked of it.
     through_reference: HashMap<(u64, Vec<u8>), Value>,
