@@ -285,4 +285,35 @@ schema tasks { id: String, points: Integer?, owner: Ref(people)? as tasks on del
         "{}",
         compiled_rows() - before
     );
+
+    // A count by what refers to a row, asked of a database just opened, so
+    // that the referring rows are not held and the tally reads them itself.
+    store.checkpoint().unwrap();
+    let asked: Vec<String> = (0..40)
+        .map(|_| {
+            format!(
+                "people.where {{ .tasks.where {{ {} }}.count() > {} }}.count()",
+                across(&mut numbers, "tasks", 1),
+                numbers.below(3)
+            )
+        })
+        .filter(|text| parse_oql(text).is_ok())
+        .collect();
+    drop(executor);
+    drop(store);
+    let open = || {
+        let store = Arc::new(RustStore::new(home.path().join("db.owl"), 64 << 20).unwrap());
+        QueryExecutor::new_with_real_clock(store)
+    };
+    let mut compiled = 0;
+    for text in asked {
+        set_compiled_filters(true);
+        let before = compiled_rows();
+        let first = outcome(&open(), &text);
+        compiled += compiled_rows() - before;
+        set_compiled_filters(false);
+        assert_eq!(first, outcome(&open(), &text), "{text}");
+    }
+    set_compiled_filters(true);
+    assert!(compiled > 1000, "{compiled}");
 }

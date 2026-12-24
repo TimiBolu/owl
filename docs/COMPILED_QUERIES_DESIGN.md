@@ -135,10 +135,14 @@ also use. It adds compiled conditions beside it:
 
 Counts are not compiled for the rows of the queried collection. Tried, it made
 `h04` take 1.2 ms rather than 0.96, or 2.3 ms without stopping at the first row
-for `exists`. It also changed which rows the store ends up holding decoded, and
-the tally is taken only when it holds them all, so `h20` went back and forth
-between 7 and 20 ms. That dependence on what an earlier read left behind is in
-the engine, not in this step, and is worth removing.
+for `exists`.
+
+The tally was first taken only when the store already held every referring row
+decoded, so which route `h20` took depended on what earlier queries had read.
+Where the filters are compiled, the tally now reads the rows itself, by
+reference and with only the fields the filters test. Where the rows cannot all
+stay held, as with `OWL_DECODED_DOCUMENTS=100`, `h20` went from 120 ms to 31.
+Without a limit it takes about the same time as before.
 
 Gauntlet with 2,000 people, two runs of 15 samples, the same each time:
 

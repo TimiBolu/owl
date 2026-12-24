@@ -9524,9 +9524,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
             if measured.is_some() {
                 return Ok(None);
             }
-            let Some(stored) = self.store.scan_documents_shared(&source)? else {
-                return Ok(None);
-            };
             let compiling =
                 COMPILED_FILTERS.with(std::cell::Cell::get) && !CallFrame::any_active();
             let tests: Vec<Option<crate::compiled::RowTest>> = filters
@@ -9539,31 +9536,70 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 })
                 .collect();
             let mut tally: HashMap<ObjRef, i64> = HashMap::new();
-            'rows: for row in stored.iter() {
+            // One row: counted, or passed over, or `false` to leave the
+            // whole tally to the route that looks only at the rows asked
+            // for.
+            let mut count = |row: &Document, at: Option<ObjRef>, whole: bool| -> OQLResult<bool> {
                 let Some(Value::Reference(reference)) = row.fields.get(&through) else {
-                    continue;
+                    return Ok(true);
                 };
                 for (operation, test) in filters.iter().zip(&tests) {
                     let Operation::Where(block) = operation else {
-                        return Ok(None);
+                        return Ok(false);
                     };
-                    if let Some(passed) = test.as_ref().and_then(|test| test(row, None)) {
+                    if let Some(passed) = test.as_ref().and_then(|test| test(row, at)) {
                         COMPILED_ROWS.with(|rows| rows.set(rows.get() + 1));
                         match passed {
                             true => continue,
-                            false => continue 'rows,
+                            false => return Ok(true),
                         }
                     }
-                    // A row that cannot be judged might belong to a
-                    // document nobody asks about; leave it to the route
-                    // that looks only at the rows asked for.
-                    match self.evaluate_condition(row, &block.condition) {
-                        Ok(true) => {}
-                        Ok(false) => continue 'rows,
-                        Err(_) => return Ok(None),
+                    // The evaluator needs the whole row, and a row that
+                    // cannot be judged might belong to a document nobody
+                    // asks about.
+                    match whole.then(|| self.evaluate_condition(row, &block.condition)) {
+                        Some(Ok(true)) => {}
+                        Some(Ok(false)) => return Ok(true),
+                        Some(Err(_)) | None => return Ok(false),
                     }
                 }
                 *tally.entry(*reference).or_insert(0) += 1;
+                Ok(true)
+            };
+            if let Some(stored) = self.store.scan_documents_shared(&source)? {
+                for row in stored.iter() {
+                    if !count(row, None, true)? {
+                        return Ok(None);
+                    }
+                }
+            } else {
+                // The store does not hold these rows ready. Compiled
+                // filters say which fields they read, so only those are
+                // asked for; whether an earlier read left the rows held
+                // then makes no difference to the route taken.
+                if tests.iter().any(Option::is_none) || self.store.has_pending_writes()? {
+                    return Ok(None);
+                }
+                let mut fields = vec![through.clone()];
+                for operation in filters {
+                    let Operation::Where(block) = operation else {
+                        return Ok(None);
+                    };
+                    crate::compiled::fields_tested(&block.condition, &mut fields);
+                }
+                let Some((_, rows)) = self.store.collection_object_refs(&source)? else {
+                    return Ok(None);
+                };
+                for chunk in rows.chunks(4096) {
+                    let read = self.store.navigate_references_projection(chunk, &fields)?;
+                    for (at, row) in chunk.iter().zip(read) {
+                        if let Some(row) = row {
+                            if !count(&row, Some(*at), false)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
             }
             return Ok(Some(
                 tally

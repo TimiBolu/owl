@@ -249,6 +249,33 @@ pub(crate) fn row_test<'a>(
     })
 }
 
+/// Adds the fields of a row that the test compiled from `condition` reads of
+/// it: where each path starts.
+pub(crate) fn fields_tested(condition: &Condition, fields: &mut Vec<String>) {
+    match condition {
+        Condition::And(left, right) | Condition::Or(left, right) => {
+            fields_tested(left, fields);
+            fields_tested(right, fields);
+        }
+        Condition::Not(inner) => fields_tested(inner, fields),
+        Condition::Comparison { left, .. } => {
+            let access = match left {
+                Expression::FieldAccess(access) => Some(access),
+                Expression::CollectionExpression { source, .. } => match source.as_ref() {
+                    Expression::FieldAccess(access) => Some(access),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = access.and_then(|access| access.path.first()) {
+                if !fields.contains(name) {
+                    fields.push(name.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Follow the reference held in `name`, and ask `rest` of the row there.
 /// What it answers is remembered, as many rows refer to the same one.
 fn through<'a>(name: &str, rest: RowTest<'a>, stored: &'a dyn Stored) -> RowTest<'a> {
