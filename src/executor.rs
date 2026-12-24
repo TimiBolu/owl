@@ -15321,8 +15321,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
         every: bool,
         paths: bool,
     ) -> OQLResult<Vec<Document>> {
-        /// More routes than this is a query that will not end.
-        const MOST_ROUTES: usize = 1_000_000;
         // The rows reached need the fields that are read of them, the field
         // the walk continues through, and what tells them apart. A row on
         // a path that is kept may be read of anything.
@@ -15347,24 +15345,19 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 message: format!("Failed to compare rows for walk: {error}"),
             })
         };
-        // A row as one entry of a path: what it holds, less what the walk
-        // itself put there.
-        let on_path = |row: &Document| {
-            let mut fields = row.fields.clone();
-            fields.remove(WALK_PATH_FIELD);
-            fields.remove(ORIGIN_FIELD);
-            Value::Object(fields)
-        };
-        // The way to a row, given the way to the row it was reached from.
-        let extended = |from: &Document, between: Vec<Value>, found: &Document| {
-            let mut way = match from.fields.get(WALK_PATH_FIELD) {
-                Some(Value::List(way)) => way.clone(),
-                _ => vec![on_path(from)],
-            };
-            way.extend(between);
-            way.push(on_path(found));
-            Value::List(way)
-        };
+        if WALK_BY_REFERENCE.with(std::cell::Cell::get) {
+            if let Some(reached) = self.walk_by_reference(
+                &documents,
+                &path.path,
+                limit,
+                wanted.as_deref(),
+                every,
+                paths,
+            )? {
+                WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+                return Ok(reached);
+            }
+        }
         // The rows one step leads to. When the step is through several
         // relationships and the way is kept, each comes with the rows
         // passed through between: they are on the way too.
@@ -15387,7 +15380,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     {
                         let mut between = between.clone();
                         if hop + 1 < path.path.len() {
-                            between.push(on_path(&found));
+                            between.push(on_walk_path(&found));
                         }
                         onward.push((found, between));
                     }
@@ -15421,12 +15414,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             continue;
                         }
                         if reached.len() + next.len() >= MOST_ROUTES {
-                            return Err(OQLError::FunctionError {
-                                message: format!(
-                                    "routes found more than {MOST_ROUTES} routes; give it a \
-                                     depth, as in routes(.path, 5), or start from fewer rows"
-                                ),
-                            });
+                            return Err(too_many_routes());
                         }
                         let mut came = through[position].as_ref().clone();
                         came.push(key);
@@ -15440,7 +15428,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         found.fields.insert(ORIGIN_FIELD.to_string(), origin.clone());
                     }
                     if paths {
-                        let way = extended(row, between, &found);
+                        let way = walk_way(row, between, &found);
                         found.fields.insert(WALK_PATH_FIELD.to_string(), way);
                     }
                     found
@@ -15457,6 +15445,222 @@ impl<S: DocumentStore> QueryExecutor<S> {
             through = next_through;
         }
         Ok(reached)
+    }
+
+    /// The steps a walk's path takes from a row of `schema`, when every one
+    /// is a declared relationship or reference field, and where they end.
+    fn walk_hops(&self, schema: &str, path: &[String]) -> OQLResult<Option<(Vec<Hop>, String)>> {
+        let mut at = schema.to_string();
+        let mut hops = Vec::with_capacity(path.len());
+        for segment in path {
+            if DocumentSystemField::from_name(segment).is_some() {
+                return Ok(None);
+            }
+            let Some(declared) = self.schema_of(&at)? else {
+                return Ok(None);
+            };
+            if let Some(field) = declared.fields.get(segment) {
+                let target = match field {
+                    FieldType::Reference(reference) => &reference.target_schema,
+                    FieldType::Optional(inner) => match inner.as_ref() {
+                        FieldType::Reference(reference) => &reference.target_schema,
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                };
+                hops.push(Hop::Reference(segment.clone()));
+                at = target.clone();
+            } else {
+                let ReverseRelationship::Declared { source, field } =
+                    self.reverse_relationship(&at, segment)?
+                else {
+                    return Ok(None);
+                };
+                at = source.clone();
+                hops.push(Hop::Referrers { source, field });
+            }
+        }
+        Ok(Some((hops, at)))
+    }
+
+    /// [`Self::apply_walk`] for stored rows and declared relationships: the
+    /// walk goes from reference to reference, and a row is read only once
+    /// it is known which rows the walk reaches. `None` leaves the walk to
+    /// the route that reads each row as it goes, which answers the same.
+    fn walk_by_reference(
+        &self,
+        documents: &[Document],
+        path: &[String],
+        limit: u64,
+        wanted: Option<&[String]>,
+        every: bool,
+        paths: bool,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        let Some(first) = documents.first() else {
+            return Ok(None);
+        };
+        // Between the rows of a longer step, a path is kept by the other
+        // route only.
+        if paths && path.len() > 1 {
+            return Ok(None);
+        }
+        let Some((hops, end)) = self.walk_hops(&first.schema, path)? else {
+            return Ok(None);
+        };
+        // Walking on from where a step ends takes the same steps again only
+        // when it ends in the collection it started from.
+        if limit > 1 && end.as_str() != first.schema.as_str() {
+            return Ok(None);
+        }
+        // Every starting row has to be a stored row of that collection.
+        let mut starts = Vec::with_capacity(documents.len());
+        for document in documents {
+            let own_id = matches!(
+                document.fields.get("id"),
+                Some(Value::String(id)) if &**id == document.id.as_str()
+            );
+            if document.schema != first.schema || !own_id {
+                return Ok(None);
+            }
+            let Some(row) = self.store.object_ref_of(&document.schema, &document.id)? else {
+                return Ok(None);
+            };
+            starts.push(row);
+        }
+
+        // Every row reached, and where it was reached from: a starting row,
+        // or an earlier row reached. The last step's rows are at the end.
+        let mut reached: Vec<(crate::document::ObjRef, Came)> = Vec::new();
+        let mut depths: Vec<i64> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frontier: Vec<(crate::document::ObjRef, Came)> = starts
+            .iter()
+            .enumerate()
+            .map(|(start, row)| (*row, Came::Start(start)))
+            .collect();
+        let mut steps = 0u64;
+        while steps < limit && !frontier.is_empty() {
+            steps += 1;
+            // The rows one step leads to, each with its place in the
+            // frontier.
+            let mut found: Vec<(crate::document::ObjRef, usize)> = frontier
+                .iter()
+                .enumerate()
+                .map(|(place, (row, _))| (*row, place))
+                .collect();
+            for (number, hop) in hops.iter().enumerate() {
+                let rows: Vec<_> = found.iter().map(|(row, _)| *row).collect();
+                found = match hop {
+                    Hop::Referrers { source, field } => {
+                        let Some(referrers) =
+                            self.store.walk_referrers(&rows, source, field.as_deref())?
+                        else {
+                            return Ok(None);
+                        };
+                        referrers
+                            .into_iter()
+                            .zip(&found)
+                            .flat_map(|(rows, (_, place))| {
+                                rows.into_iter().map(|row| (row, *place))
+                            })
+                            .collect()
+                    }
+                    Hop::Reference(field) => {
+                        let Some(targets) = self.store.walk_references(&rows, field)? else {
+                            return Ok(None);
+                        };
+                        // A starting row is taken as it was handed in. One
+                        // cut down, or given another row to refer to since
+                        // it was read, is left to the other route.
+                        if steps == 1 && number == 0 {
+                            for (document, target) in documents.iter().zip(&targets) {
+                                let agrees = match document.fields.get(field) {
+                                    None | Some(Value::Null) => target.is_none(),
+                                    Some(Value::Reference(held)) => Some(*held) == *target,
+                                    Some(_) => false,
+                                };
+                                if !agrees {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        targets
+                            .into_iter()
+                            .zip(&found)
+                            .filter_map(|(target, (_, place))| Some((target?, *place)))
+                            .collect()
+                    }
+                };
+            }
+            let mut next = Vec::new();
+            for (row, place) in found {
+                let came = frontier[place].1;
+                if every {
+                    // A route does not pass through a row twice.
+                    let (mut at, mut passed) = (came, false);
+                    loop {
+                        match at {
+                            Came::Start(start) => {
+                                passed |= starts[start] == row;
+                                break;
+                            }
+                            Came::Row(index) => {
+                                passed |= reached[index].0 == row;
+                                at = reached[index].1;
+                            }
+                        }
+                        if passed {
+                            break;
+                        }
+                    }
+                    if passed {
+                        continue;
+                    }
+                    if reached.len() >= MOST_ROUTES {
+                        return Err(too_many_routes());
+                    }
+                } else if !seen.insert(row) {
+                    continue;
+                }
+                next.push((row, Came::Row(reached.len())));
+                reached.push((row, came));
+                depths.push(steps as i64);
+            }
+            frontier = next;
+        }
+
+        // Each row is read once, however many routes reach it.
+        let mut places = HashMap::with_capacity(reached.len());
+        let mut unique = Vec::new();
+        for (row, _) in &reached {
+            places.entry(*row).or_insert_with(|| {
+                unique.push(*row);
+                unique.len() - 1
+            });
+        }
+        let Some(rows) = self.store.walk_rows(&unique, wanted)? else {
+            return Ok(None);
+        };
+        let mut result: Vec<Document> = Vec::with_capacity(reached.len());
+        for ((row, came), depth) in reached.iter().zip(depths) {
+            let mut document = rows[places[row]].clone();
+            let from = match came {
+                Came::Start(start) => &documents[*start],
+                Came::Row(index) => &result[*index],
+            };
+            if let Some(origin) = from.fields.get(ORIGIN_FIELD) {
+                document.fields.insert(ORIGIN_FIELD.to_string(), origin.clone());
+            }
+            if paths {
+                let way = walk_way(from, Vec::new(), &document);
+                document.fields.insert(WALK_PATH_FIELD.to_string(), way);
+            }
+            document
+                .fields
+                .insert(WALK_DEPTH_FIELD.to_string(), Value::Integer(depth));
+            result.push(document);
+        }
+        Ok(Some(result))
     }
 
     /// `name in collection`: every row, once for each member of the
@@ -18561,6 +18765,24 @@ thread_local! {
 }
 
 thread_local! {
+    static WALK_BY_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WALKS_BY_REFERENCE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Turn walking by reference on or off for this thread. It is an
+/// optimization only, so tests switch it off to get the reference answer.
+#[doc(hidden)]
+pub fn set_walk_by_reference(enabled: bool) {
+    WALK_BY_REFERENCE.with(|flag| flag.set(enabled));
+}
+
+/// How many walks this thread has taken by reference.
+#[doc(hidden)]
+pub fn walks_by_reference_run() -> u64 {
+    WALKS_BY_REFERENCE_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
     static COLUMN_AGGREGATION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -19457,6 +19679,56 @@ impl SourceRow {
             None => self.document,
         }
     }
+}
+
+/// More routes than this is a query that will not end.
+const MOST_ROUTES: usize = 1_000_000;
+
+fn too_many_routes() -> OQLError {
+    OQLError::FunctionError {
+        message: format!(
+            "routes found more than {MOST_ROUTES} routes; give it a depth, as in \
+             routes(.path, 5), or start from fewer rows"
+        ),
+    }
+}
+
+/// A row as one entry of a walk's path: what it holds, less what the walk
+/// itself put there.
+fn on_walk_path(row: &Document) -> Value {
+    let mut fields = row.fields.clone();
+    fields.remove(WALK_PATH_FIELD);
+    fields.remove(ORIGIN_FIELD);
+    Value::Object(fields)
+}
+
+/// The way to a row, given the way to the row it was reached from.
+fn walk_way(from: &Document, between: Vec<Value>, found: &Document) -> Value {
+    let mut way = match from.fields.get(WALK_PATH_FIELD) {
+        Some(Value::List(way)) => way.clone(),
+        _ => vec![on_walk_path(from)],
+    };
+    way.extend(between);
+    way.push(on_walk_path(found));
+    Value::List(way)
+}
+
+/// One name of a walk's path, resolved against the schema it is taken from.
+enum Hop {
+    /// Along a reference field the row holds.
+    Reference(String),
+    /// To the rows of `source` that refer to the row.
+    Referrers {
+        source: String,
+        field: Option<String>,
+    },
+}
+
+/// Where a walk reached a row from: a starting row, or a row it had reached.
+#[derive(Clone, Copy)]
+enum Came {
+    Start(usize),
+    Row(usize),
 }
 
 /// What a name means on a stored row that has no field of that name.

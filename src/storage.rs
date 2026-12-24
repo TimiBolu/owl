@@ -1048,6 +1048,40 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// For each of `targets`, the rows of `source` that refer to it through
+    /// `field`, or through any field when none is named: the rows that
+    /// `scan_referencing_documents` gives, by reference and in its order,
+    /// without reading them. `None` when the store cannot say so, as for a
+    /// transaction with writes of its own.
+    fn walk_referrers(
+        &self,
+        _targets: &[crate::document::ObjRef],
+        _source: &str,
+        _field: Option<&str>,
+    ) -> OQLResult<Option<Vec<Vec<crate::document::ObjRef>>>> {
+        Ok(None)
+    }
+
+    /// For each of `rows`, the live row its `field` refers to, if any.
+    /// `None` when the store cannot say, or a row holds something else there.
+    fn walk_references(
+        &self,
+        _rows: &[crate::document::ObjRef],
+        _field: &str,
+    ) -> OQLResult<Option<Vec<Option<crate::document::ObjRef>>>> {
+        Ok(None)
+    }
+
+    /// The rows themselves, with only the fields `wanted` when some are
+    /// named. `None` when the store cannot give every one of them.
+    fn walk_rows(
+        &self,
+        _rows: &[crate::document::ObjRef],
+        _wanted: Option<&[String]>,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        Ok(None)
+    }
+
     /// The same rows as `scan_referencing_documents`, in the same order,
     /// shared rather than copied when the store already holds them.
     fn scan_referencing_documents_shared(

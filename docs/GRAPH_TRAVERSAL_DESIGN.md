@@ -1,6 +1,7 @@
 # Walking the graph by row references
 
-Status: proposed, nothing implemented. Measured on `0731aed`, 2026-12-24.
+Status: step 1 implemented, steps 2 to 4 proposed. The problem was measured on
+`0731aed`, 2026-12-24.
 
 ## Problem
 
@@ -124,6 +125,26 @@ The fallback is chosen before the first step, so one walk never mixes the two.
 4. Read `_path` aggregates from columns along the chain.
 
 Each step is measured on `g06`, `g19` and `g20` and kept only if it pays.
+
+### Step 1, as built
+
+A walk goes by reference when the transaction has written nothing, its starting
+rows are stored rows of one collection, every name in its path is a declared
+reference field or relationship, and, if it repeats, the path ends in the
+collection it started from. A kept path through a step of several names takes
+the old route. `tests/walk_by_reference_test.rs` runs walks both ways over
+random graphs with cycles; the old route checks each posting it reads, so it
+also stands for the test of `ObjRef`s named above.
+
+Against the build before it, gauntlet with 2,000 people, three runs of 101
+samples each:
+
+| Query | Before | After | SQLite |
+|---|---:|---:|---:|
+| `g20` routes to blockers | 0.79 ms | 0.56 ms | 0.28 ms |
+| `g19` budget down the tree | 0.21 ms | 0.17 ms | 0.08 ms |
+| `g06` subtree headcount | 0.55 ms | 0.48 ms | 0.20 ms |
+| `g09` two levels of reports | 0.15 ms | 0.12 ms | 0.06 ms |
 
 **Checks.** For every step: gauntlet and storefront against SQLite, the seeded
 checker, and a new test that runs each walk both ways over random graphs with

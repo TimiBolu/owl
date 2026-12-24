@@ -15040,6 +15040,120 @@ impl DocumentStore for RustStore {
         lookup_object_ref(&state, schema, id)
     }
 
+    fn walk_referrers(
+        &self,
+        targets: &[ObjRef],
+        source: &str,
+        field: Option<&str>,
+    ) -> OQLResult<Option<Vec<Vec<ObjRef>>>> {
+        if !self.pending_operations()?.is_empty() {
+            return Ok(None);
+        }
+        let state = self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let Some(collection) = state.collection_ids.get(source).copied() else {
+            return Ok(Some(vec![Vec::new(); targets.len()]));
+        };
+        let mut referrers = Vec::with_capacity(targets.len());
+        for target in targets {
+            let prefix = target.packed().to_be_bytes().to_vec();
+            let end = target
+                .packed()
+                .checked_add(1)
+                .map(|next| Bound::Excluded(next.to_be_bytes().to_vec()))
+                .unwrap_or(Bound::Unbounded);
+            let mut rows = Vec::new();
+            // A posting names a live, current row that holds the reference:
+            // a write changes a row and its postings together.
+            state
+                .reverse_reference_index
+                .visit_range(Bound::Included(prefix), end, &mut |key, row| {
+                    if row.collection_id() == collection
+                        && field.is_none_or(|expected| {
+                            key.get(8..).unwrap_or_default() == expected.as_bytes()
+                        })
+                    {
+                        rows.push(row);
+                    }
+                })
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+            // Through any field, a row that refers twice is given once.
+            if field.is_none() && rows.len() > 1 {
+                let mut seen = HashSet::with_capacity(rows.len());
+                rows.retain(|row| seen.insert(*row));
+            }
+            referrers.push(rows);
+        }
+        Ok(Some(referrers))
+    }
+
+    fn walk_references(
+        &self,
+        rows: &[ObjRef],
+        field: &str,
+    ) -> OQLResult<Option<Vec<Option<ObjRef>>>> {
+        if !self.pending_operations()?.is_empty() {
+            return Ok(None);
+        }
+        let mut decoded = Vec::new();
+        let mut targets = Vec::with_capacity(rows.len());
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            for row in rows {
+                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                    return Ok(None);
+                };
+                targets.push(match document.fields.get(field) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Reference(target)) if target.is_null() => None,
+                    Some(Value::Reference(target)) => {
+                        object_is_live(&state, *target)?.then_some(*target)
+                    }
+                    Some(_) => return Ok(None),
+                });
+            }
+        }
+        self.keep_decoded(decoded)?;
+        Ok(Some(targets))
+    }
+
+    fn walk_rows(
+        &self,
+        rows: &[ObjRef],
+        wanted: Option<&[String]>,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        if !self.pending_operations()?.is_empty() {
+            return Ok(None);
+        }
+        let mut decoded = Vec::new();
+        let mut documents = Vec::with_capacity(rows.len());
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            let mut projection = None;
+            for row in rows {
+                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                    return Ok(None);
+                };
+                documents.push(match wanted {
+                    Some(wanted) => document.with_projected_fields(
+                        document.fields.projected(wanted, &mut projection),
+                    ),
+                    None => document.as_ref().clone(),
+                });
+            }
+        }
+        self.keep_decoded(decoded)?;
+        Ok(Some(documents))
+    }
+
     fn scan_referencing_documents_shared(
         &self,
         target_schema: &str,
