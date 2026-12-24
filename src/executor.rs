@@ -2267,10 +2267,15 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 };
                 // `.list.where { .. }.count() >= n`, turned into a closure
                 // over the row's own fields.
-                let compiled = match plain.is_none()
+                let compiling = plain.is_none()
                     && COMPILED_FILTERS.with(std::cell::Cell::get)
-                    && !CallFrame::any_active()
-                {
+                    && !CallFrame::any_active();
+                // Or a condition that follows references, of the row itself.
+                let followed = match compiling {
+                    true => crate::compiled::row_test(part, &query.collection, false, self),
+                    false => None,
+                };
+                let compiled = match compiling && followed.is_none() {
                     true => crate::compiled::list_count_test(
                         part,
                         &crate::compiled::Scope {
@@ -2282,14 +2287,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     ),
                     false => None,
                 };
-                (part, plain, compiled)
+                (part, plain, compiled, followed)
             })
             .collect::<Vec<_>>();
         // The parts already decided for the rows in hand, by their columns.
         let decided = std::cell::RefCell::new(vec![false; prepared.len()]);
         let passes = |row: &Document| -> OQLResult<bool> {
             let decided = decided.borrow();
-            for ((condition, plain, compiled), _) in
+            for ((condition, plain, compiled, followed), _) in
                 prepared.iter().zip(decided.iter()).filter(|(_, done)| !**done)
             {
                 // The same answers as `evaluate_condition` gives for a
@@ -2325,7 +2330,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }
                 });
                 let settled = settled.or_else(|| {
-                    let passed = compiled.as_ref()?(&row.fields)?;
+                    let passed = match (compiled, followed) {
+                        (Some(test), _) => test(&row.fields)?,
+                        (None, Some(test)) => test(row, None)?,
+                        (None, None) => return None,
+                    };
                     COMPILED_ROWS.with(|rows| rows.set(rows.get() + 1));
                     Some(passed)
                 });
@@ -2360,7 +2369,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // rows they leave are read for anything else.
         let names: Vec<String> = {
             let mut names: Vec<String> = Vec::new();
-            for (_, plain, _) in &prepared {
+            for (_, plain, _, _) in &prepared {
                 if let Some((reader, _, _)) = plain {
                     if !names.iter().any(|known| known == reader.name()) {
                         names.push(reader.name().to_string());
@@ -2404,7 +2413,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             if let Some((rows, batch)) = columns {
                 let mut chosen: Vec<u32> = Vec::new();
                 let mut whole = true;
-                for (part, (_, plain, _)) in prepared.iter().enumerate() {
+                for (part, (_, plain, _, _)) in prepared.iter().enumerate() {
                     let Some((reader, operator, wanted)) = plain else {
                         continue;
                     };
@@ -9518,15 +9527,33 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let Some(stored) = self.store.scan_documents_shared(&source)? else {
                 return Ok(None);
             };
+            let compiling =
+                COMPILED_FILTERS.with(std::cell::Cell::get) && !CallFrame::any_active();
+            let tests: Vec<Option<crate::compiled::RowTest>> = filters
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Where(block) if compiling => {
+                        crate::compiled::row_test(&block.condition, &source, true, self)
+                    }
+                    _ => None,
+                })
+                .collect();
             let mut tally: HashMap<ObjRef, i64> = HashMap::new();
             'rows: for row in stored.iter() {
                 let Some(Value::Reference(reference)) = row.fields.get(&through) else {
                     continue;
                 };
-                for operation in filters {
+                for (operation, test) in filters.iter().zip(&tests) {
                     let Operation::Where(block) = operation else {
                         return Ok(None);
                     };
+                    if let Some(passed) = test.as_ref().and_then(|test| test(row, None)) {
+                        COMPILED_ROWS.with(|rows| rows.set(rows.get() + 1));
+                        match passed {
+                            true => continue,
+                            false => continue 'rows,
+                        }
+                    }
                     // A row that cannot be judged might belong to a
                     // document nobody asks about; leave it to the route
                     // that looks only at the rows asked for.
@@ -19706,7 +19733,7 @@ struct StatementScope {
     /// The source rows of each group produced by `group_by`.
     group_rows: HashMap<String, Arc<Vec<Document>>>,
     /// Documents reached through a reference.
-    referenced: HashMap<ObjRef, Option<Arc<Document>>>,
+    referenced: crate::storage_engine::ByObjRef<Option<Arc<Document>>>,
     reverse_relationships: HashMap<(String, String), ReverseRelationship>,
     /// Per relationship and filter: how many referring documents each
     /// document has.
@@ -19961,6 +19988,47 @@ pub(crate) fn text_matches(text: &str, operator: &ComparisonOperator, wanted: &s
         ComparisonOperator::EndsWith => text.ends_with(wanted),
         _ => return None,
     })
+}
+
+impl<S: DocumentStore> crate::compiled::Stored for QueryExecutor<S> {
+    fn schema(&self, name: &str) -> Option<Arc<Schema>> {
+        self.schema_of(name).ok().flatten()
+    }
+
+    fn relationship(&self, schema: &str, name: &str) -> Option<(String, Option<String>)> {
+        match self.reverse_relationship(schema, name).ok()? {
+            ReverseRelationship::Declared { source, field } => Some((source, field)),
+            _ => None,
+        }
+    }
+
+    fn object_ref(&self, row: &Document) -> Option<ObjRef> {
+        self.store.object_ref_of(&row.schema, &row.id).ok().flatten()
+    }
+
+    fn place(&self, collection: &str, id: &str) -> Option<ObjRef> {
+        // A transaction's own writes may move an id from one row to another.
+        if self.store.has_pending_writes().ok()? {
+            return None;
+        }
+        self.store.object_ref_of(collection, &id.into()).ok()?
+    }
+
+    fn row(&self, at: ObjRef) -> Option<Arc<Document>> {
+        self.referenced_document(&at).ok().flatten()
+    }
+
+    fn referrers(&self, target: ObjRef, source: &str, field: Option<&str>) -> Option<Vec<ObjRef>> {
+        self.store.walk_referrers(&[target], source, field).ok().flatten()?.pop()
+    }
+
+    fn literal(&self, literal: &Literal) -> Value {
+        self.literal_to_value(literal)
+    }
+
+    fn names_row(&self, operation: &Operation, collection: &str) -> bool {
+        Self::operation_names(operation, collection)
+    }
 }
 
 /// More routes than this is a query that will not end.

@@ -155,3 +155,134 @@ schema loose { id: String }
         compiled_rows() - before
     );
 }
+
+/// A condition on a task, a unit or a person, through references and back.
+fn across(numbers: &mut Numbers, on: &str, depth: usize) -> String {
+    if depth < 2 && numbers.below(4) == 0 {
+        let (left, right) = (
+            across(numbers, on, depth + 1),
+            across(numbers, on, depth + 1),
+        );
+        return match numbers.below(3) {
+            0 => format!("({left} && {right})"),
+            1 => format!("({left} || {right})"),
+            _ => format!("!({left})"),
+        };
+    }
+    let operator = numbers.pick(&["==", "!=", ">", "<="]);
+    let count = numbers.below(3);
+    let related = |numbers: &mut Numbers, name: &str, of: &str| {
+        let inner = match depth < 2 && numbers.below(3) > 0 {
+            true => format!(".where {{ {} }}", across(numbers, of, depth + 1)),
+            false => String::new(),
+        };
+        match numbers.below(2) {
+            0 => format!("{name}{inner}.exists() == true"),
+            _ => format!("{name}{inner}.count() {operator} {count}"),
+        }
+    };
+    match on {
+        "tasks" => match numbers.below(6) {
+            0 => format!(".points {operator} {count}"),
+            1 => format!(
+                ".owner {} \"p{}\"",
+                numbers.pick(&["==", "!="]),
+                numbers.below(150)
+            ),
+            2 => format!(".owner.age {operator} {count}"),
+            3 => format!(".owner.unit.plan {operator} \"b\""),
+            4 => format!(".owner.unit {operator} null"),
+            _ => related(numbers, ".owner.tasks", "tasks"),
+        },
+        _ => match numbers.below(4) {
+            0 => format!(".age {operator} {count}"),
+            1 => format!(".unit.plan {operator} \"a\""),
+            2 => format!(".id {operator} \"p3\""),
+            _ => related(numbers, ".tasks", "tasks"),
+        },
+    }
+}
+
+#[test]
+fn compiled_paths_answer_as_the_evaluator_does() {
+    let home = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(home.path().join("db.owl"), 64 << 20).unwrap());
+    let executor = QueryExecutor::new_with_real_clock(store.clone());
+    let schema = r#"
+schema units { id: String, plan: String? }
+schema people { id: String, age: Integer?, unit: Ref(units)? on delete nullify }
+schema tasks { id: String, points: Integer?, owner: Ref(people)? as tasks on delete nullify }
+"#;
+    execute_oql_file(&parse_oql_file(schema).unwrap(), &executor).unwrap();
+    let mut numbers = Numbers(11);
+    let run = |text: String| {
+        outcome(&executor, &text).unwrap_or_else(|error| panic!("{text}: {error}"));
+    };
+    for unit in 0..3 {
+        let plan = ["", ", plan: \"a\"", ", plan: \"b\""][unit];
+        run(format!(r#"units.insert {{ id: "u{unit}"{plan} }}"#));
+    }
+    for person in 0..150 {
+        let age = match numbers.below(4) {
+            0 => String::new(),
+            age => format!(", age: {age}"),
+        };
+        let unit = match numbers.below(4) {
+            0 => String::new(),
+            _ => format!(", unit: \"u{}\"", numbers.below(3)),
+        };
+        run(format!(r#"people.insert {{ id: "p{person}"{age}{unit} }}"#));
+    }
+    for task in 0..300 {
+        let points = match numbers.below(4) {
+            0 => String::new(),
+            points => format!(", points: {points}"),
+        };
+        let owner = match numbers.below(6) {
+            0 => String::new(),
+            _ => format!(", owner: \"p{}\"", numbers.below(150)),
+        };
+        run(format!(
+            r#"tasks.insert {{ id: "t{task:02}"{points}{owner} }}"#
+        ));
+    }
+
+    let mut ask = |numbers: &mut Numbers| {
+        let table = numbers.pick(&["tasks", "people"]);
+        let asked = across(numbers, table, 0);
+        let text = match numbers.below(3) {
+            // A count of rows by what refers to them goes another way.
+            2 => format!(
+                "people.where {{ .tasks.where {{ {} }}.count() > {} }}.count()",
+                across(numbers, "tasks", 1),
+                numbers.below(3)
+            ),
+            0 => format!("{table}.where {{ {asked} }}.sort {{ .id.asc }}.select {{ id }}"),
+            _ => format!("{table}.where {{ {asked} }}.count()"),
+        };
+        if parse_oql(&text).is_err() {
+            return;
+        }
+        set_compiled_filters(false);
+        let reference = outcome(&executor, &text);
+        set_compiled_filters(true);
+        assert_eq!(outcome(&executor, &text), reference, "{text}");
+    };
+    let before = compiled_rows();
+    for round in 0..1200 {
+        // Rows referred to go away, and come to be read from the checkpoint.
+        if round == 400 {
+            outcome(&executor, r#"people.where { .id == "p4" }.delete()"#).unwrap();
+            outcome(&executor, r#"units.where { .id == "u1" }.delete()"#).unwrap();
+        }
+        if round == 800 {
+            store.checkpoint().unwrap();
+        }
+        ask(&mut numbers);
+    }
+    assert!(
+        compiled_rows() > before + 1000,
+        "{}",
+        compiled_rows() - before
+    );
+}

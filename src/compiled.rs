@@ -6,10 +6,14 @@
 //! compiled condition never raises an error and never decides an odd case:
 //! it can only be faster. See `docs/COMPILED_QUERIES_DESIGN.md`.
 
-use crate::document::Value;
+use crate::document::{Document, ObjRef, Value};
 use crate::fields::{FieldReader, Fields};
 use crate::parser::{ComparisonOperator, Condition, Expression, Literal, Operation};
+use crate::schema::{FieldType, Schema};
+use crate::storage_engine::ByObjRef;
 use crate::DocumentSystemField;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Whether a set of fields passes, or `None` to leave it to the evaluator.
 pub(crate) type Test = Box<dyn Fn(&Fields) -> Option<bool>>;
@@ -144,6 +148,243 @@ pub(crate) fn list_count_test(condition: &Condition, scope: &Scope) -> Option<Te
             count += 1;
             // The rest still have to be items the tests understand, as the
             // evaluator would find out.
+        }
+        let answer = match exists {
+            true => Value::Boolean(count > 0),
+            false => Value::Integer(count),
+        };
+        compare(&answer, &operator, &wanted)
+    }))
+}
+
+/// What a condition on stored rows asks of the database. `None` from any of
+/// these leaves the row to the evaluator.
+pub(crate) trait Stored {
+    fn schema(&self, name: &str) -> Option<Arc<Schema>>;
+    /// The collection and field behind a name that is read backwards.
+    fn relationship(&self, schema: &str, name: &str) -> Option<(String, Option<String>)>;
+    fn object_ref(&self, row: &Document) -> Option<ObjRef>;
+    /// Where the row with this id is.
+    fn place(&self, collection: &str, id: &str) -> Option<ObjRef>;
+    fn row(&self, at: ObjRef) -> Option<Arc<Document>>;
+    /// The rows of `source` that refer to `target` through `field`.
+    fn referrers(&self, target: ObjRef, source: &str, field: Option<&str>) -> Option<Vec<ObjRef>>;
+    fn literal(&self, literal: &Literal) -> Value;
+    fn names_row(&self, operation: &Operation, collection: &str) -> bool;
+}
+
+/// Whether a stored row passes. The row's place is given when it is known,
+/// so that it need not be looked up.
+pub(crate) type RowTest<'a> = Box<dyn Fn(&Document, Option<ObjRef>) -> Option<bool> + 'a>;
+
+/// The collection a field refers to, when it is one plain reference.
+fn referred(field_type: &FieldType) -> Option<&str> {
+    match field_type {
+        FieldType::Reference(reference) => Some(&reference.target_schema),
+        FieldType::Optional(inner) => referred(inner),
+        _ => None,
+    }
+}
+
+/// A condition on the rows of `collection`: fields against constants, at the
+/// end of a path of references, and counts of the rows that refer back,
+/// joined by `&&`, `||` and `!`. The counts are compiled only when
+/// `counts` asks for them: that is worth it where every referring row is in
+/// hand anyway, and otherwise the evaluator, which knows other ways to
+/// count, is left to it.
+pub(crate) fn row_test<'a>(
+    condition: &Condition,
+    collection: &str,
+    counts: bool,
+    stored: &'a dyn Stored,
+) -> Option<RowTest<'a>> {
+    Some(match condition {
+        Condition::And(left, right) => {
+            let left = row_test(left, collection, counts, stored)?;
+            let right = row_test(right, collection, counts, stored)?;
+            Box::new(move |row, at| match left(row, at)? {
+                true => right(row, at),
+                false => Some(false),
+            })
+        }
+        Condition::Or(left, right) => {
+            let left = row_test(left, collection, counts, stored)?;
+            let right = row_test(right, collection, counts, stored)?;
+            Box::new(move |row, at| match left(row, at)? {
+                true => Some(true),
+                false => right(row, at),
+            })
+        }
+        Condition::Not(inner) => {
+            let inner = row_test(inner, collection, counts, stored)?;
+            Box::new(move |row, at| inner(row, at).map(|passed| !passed))
+        }
+        Condition::Comparison {
+            left,
+            operator,
+            right: Expression::Literal(literal),
+        } => {
+            let wanted = stored.literal(literal);
+            match left {
+                Expression::FieldAccess(access) => {
+                    field_test(&access.path, collection, operator.clone(), wanted, stored)?
+                }
+                Expression::CollectionExpression { source, operations } if counts => {
+                    let Expression::FieldAccess(access) = source.as_ref() else {
+                        return None;
+                    };
+                    count_test(
+                        &access.path,
+                        operations,
+                        collection,
+                        operator.clone(),
+                        wanted,
+                        stored,
+                    )?
+                }
+                _ => return None,
+            }
+        }
+        Condition::Comparison { .. } => return None,
+    })
+}
+
+/// Follow the reference held in `name`, and ask `rest` of the row there.
+/// What it answers is remembered, as many rows refer to the same one.
+fn through<'a>(name: &str, rest: RowTest<'a>, stored: &'a dyn Stored) -> RowTest<'a> {
+    let reader = FieldReader::new(name);
+    let known = RefCell::new(ByObjRef::<Option<bool>>::default());
+    Box::new(move |row, _| {
+        let Value::Reference(target) = reader.read(&row.fields)? else {
+            return None;
+        };
+        if let Some(answer) = known.borrow().get(target) {
+            return *answer;
+        }
+        let answer = rest(stored.row(*target)?.as_ref(), Some(*target));
+        known.borrow_mut().insert(*target, answer);
+        answer
+    })
+}
+
+/// `.a.b.c == constant`, where `a` and `b` are references.
+fn field_test<'a>(
+    path: &[String],
+    collection: &str,
+    operator: ComparisonOperator,
+    wanted: Value,
+    stored: &'a dyn Stored,
+) -> Option<RowTest<'a>> {
+    let (name, rest) = path.split_first()?;
+    let system = DocumentSystemField::from_name(name);
+    if rest.is_empty() && system.is_some() {
+        let is_id = name == "id";
+        return match (is_id, wanted) {
+            (true, Value::String(wanted)) => Some(Box::new(move |row, _| {
+                crate::executor::text_matches(&row.id, &operator, &wanted)
+            })),
+            _ => None,
+        };
+    }
+    let schema = stored.schema(collection)?;
+    let declared = schema.fields.get(name)?;
+    if !rest.is_empty() {
+        let rest = field_test(rest, referred(declared)?, operator, wanted, stored)?;
+        return Some(through(name, rest, stored));
+    }
+    let reader = FieldReader::new(name);
+    // A reference is compared with text as the id it refers to. Where that
+    // id is, is found once; a reference is then it or is not.
+    let named = match (referred(declared), &wanted) {
+        (Some(target), Value::String(wanted)) => Some(stored.place(target, wanted)?),
+        _ => None,
+    };
+    // A declared field a row does not hold is null.
+    Some(Box::new(move |row, _| {
+        let value = reader.read(&row.fields).unwrap_or(&Value::Null);
+        match (value, named, &operator) {
+            (Value::Reference(target), Some(named), ComparisonOperator::Equal)
+                if !target.is_null() =>
+            {
+                Some(*target == named)
+            }
+            (Value::Reference(target), Some(named), ComparisonOperator::NotEqual)
+                if !target.is_null() =>
+            {
+                Some(*target != named)
+            }
+            _ => compare(value, &operator, &wanted),
+        }
+    }))
+}
+
+/// `.a.b.where { .. }.count() >= constant` or `.exists()`, where `a` is a
+/// reference and `b` is read backwards.
+fn count_test<'a>(
+    path: &[String],
+    operations: &[Operation],
+    collection: &str,
+    operator: ComparisonOperator,
+    wanted: Value,
+    stored: &'a dyn Stored,
+) -> Option<RowTest<'a>> {
+    let (name, rest) = path.split_first()?;
+    if DocumentSystemField::from_name(name).is_some() {
+        return None;
+    }
+    let schema = stored.schema(collection)?;
+    if !rest.is_empty() {
+        let target = referred(schema.fields.get(name)?)?;
+        let rest = count_test(rest, operations, target, operator, wanted, stored)?;
+        return Some(through(name, rest, stored));
+    }
+    if schema.fields.contains_key(name) {
+        return None;
+    }
+    let (source, field) = stored.relationship(collection, name)?;
+    let (last, filters) = operations.split_last()?;
+    let exists = match last {
+        Operation::Count => false,
+        Operation::Exists => true,
+        _ => return None,
+    };
+    let mut tests = Vec::with_capacity(filters.len());
+    for operation in filters {
+        match operation {
+            Operation::Where(block) if !stored.names_row(operation, collection) => {
+                tests.push(row_test(&block.condition, &source, true, stored)?)
+            }
+            _ => return None,
+        }
+    }
+    let name = name.clone();
+    Some(Box::new(move |row, at| {
+        // A row that holds a value under the name is read as that value.
+        if row.fields.contains_key(&name) {
+            return None;
+        }
+        let at = match at {
+            Some(at) => at,
+            None => stored.object_ref(row)?,
+        };
+        let referrers = stored.referrers(at, &source, field.as_deref())?;
+        let mut count = 0i64;
+        if tests.is_empty() {
+            count = referrers.len() as i64;
+        } else {
+            'rows: for at in referrers {
+                let related = stored.row(at)?;
+                for test in &tests {
+                    if !test(related.as_ref(), Some(at))? {
+                        continue 'rows;
+                    }
+                }
+                count += 1;
+                // Whether there is one is settled by the first.
+                if exists {
+                    break;
+                }
+            }
         }
         let answer = match exists {
             true => Value::Boolean(count > 0),

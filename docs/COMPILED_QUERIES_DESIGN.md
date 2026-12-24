@@ -1,6 +1,6 @@
 # Compiled queries
 
-Status: step 1 implemented, the rest proposed. Figures are from gauntlet with 2,000
+Status: steps 1 and 2 implemented, the rest proposed. Figures are from gauntlet with 2,000
 people at `40489bf`, 2026-12-24.
 
 ## Problem
@@ -120,6 +120,39 @@ condition. Gauntlet with 2,000 people, three runs of 25 samples each:
 
 `tests/compiled_filter_test.rs` runs generated conditions both ways, comparing
 rows and error messages.
+
+### Step 2, as built
+
+It does not replace the prepared form of `rows_by_reference`, which columns
+also use. It adds compiled conditions beside it:
+
+- A path of references ending in a field or `.id`, compared with a constant. A
+  reference compared with text is compared by the place of the row with that
+  id, found once, so the row referred to is not read.
+- A count of the rows that refer back, or `exists`, compiled only inside the
+  one pass that tallies referring rows. Each answer is remembered by the row
+  asked.
+
+Counts are not compiled for the rows of the queried collection. Tried, it made
+`h04` take 1.2 ms rather than 0.96, or 2.3 ms without stopping at the first row
+for `exists`. It also changed which rows the store ends up holding decoded, and
+the tally is taken only when it holds them all, so `h20` went back and forth
+between 7 and 20 ms. That dependence on what an earlier read left behind is in
+the engine, not in this step, and is worth removing.
+
+Gauntlet with 2,000 people, two runs of 15 samples, the same each time:
+
+| Query | Before | After | SQLite |
+|---|---:|---:|---:|
+| `h20` blocked two hops | 19.2 ms | 7.0 ms | 14.1 ms |
+| `h14` skewed tenant | 3.6 ms | 1.6 ms | 2.8 ms |
+| `h05` cross tenant | 2.7 ms | 2.3 ms | 5.0 ms |
+| `h22` null logic | 1.09 ms | 0.86 ms | 1.83 ms |
+| All 44 together | 415 ms | 393 ms | |
+
+Conditions that name the queried row, as `h07` does, are still not compiled.
+Storefront with 10,000 orders showed no change beyond the spread between
+repeated runs.
 
 ## Checks
 
