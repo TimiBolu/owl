@@ -1,0 +1,132 @@
+# Compiled queries
+
+Status: proposed, nothing implemented. Figures are from gauntlet with 2,000
+people at `40489bf`, 2026-12-24.
+
+## Problem
+
+Owl reads a query once and then works through its tree for every row. For each
+node it asks again what kind of expression it is, what a name refers to, where a
+field is, what kinds of value meet in a comparison, and whether a shortcut
+applies. Those answers are nearly always the same for every row.
+
+`h15` shows the cost:
+
+```
+tasks.where { .worklog.where { .minutes > 400 }.count() >= 3 }.count()
+```
+
+It takes about 13 ms against SQLite's 6.7. Before `40489bf` it took 17 ms, and
+the profile then showed 97% of samples under the filter, with a quarter of them
+in setup repeated for each task: looking up which fields are read, building a
+temporary row, and trying shortcuts that never apply to an embedded list. That
+commit removed some of the setup by hand. It has not been profiled since, so how
+the remaining 13 ms divides is not known.
+
+Fixing such things one at a time does not end. Each shortcut adds a test that
+every row of every other query pays.
+
+## What exists
+
+- **Parsed queries are cached** by their text (`src/statement_cache.rs`). This
+  saves tokenizing and parsing only. Nothing about how to run a query is kept.
+- **`FieldReader`** finds a field's place once for each shape of row.
+- **`rows_by_reference`** prepares a filter once for one form, a field against a
+  constant, and sends everything else to `evaluate_condition`.
+- **Columns** decide field-against-constant filters in a pass over each column.
+- **Per-statement memos**, keyed by where an operation is in memory, keep what
+  was worked out for it.
+
+The last four are compilation done piecemeal. The proposal is to do it in one
+place, for any expression.
+
+## Proposal
+
+Turn an expression into nested Rust closures, once, and call those for each row.
+
+```rust
+type Value_ = dyn Fn(&Run, &Fields) -> OQLResult<Value>;
+type Test = dyn Fn(&Run, &Fields) -> OQLResult<bool>;
+
+fn compile(&self, expression: &Expression, scope: &Scope) -> Box<Value_>;
+```
+
+`Scope` is what is fixed for every row: the collection and its schema, and which
+names are fields, parameters or names from outside. `Run` is what an execution
+brings: the executor, parameter values, the enclosing row.
+
+Three rules keep it correct and let it grow a piece at a time.
+
+1. **Anything not compiled calls the interpreter.** `compile` always succeeds. A
+   node it does not handle becomes a closure that calls `evaluate_expression` on
+   that node. So each kind of expression is added on its own, and no query is
+   refused.
+2. **One definition of each operation.** A compiled comparison calls
+   `value_semantics`, as the interpreter does. A typed shortcut, such as integer
+   against integer constant, answers only for those kinds and passes any other
+   to the same function.
+3. **The same errors for the same rows.** A type error is raised when a row
+   reaches the node, not when the query is compiled. `&&` and `||` stop where
+   they stop now.
+
+A closure reads `Fields`, not a `Document`, so an item of an embedded list is
+tested where it lies, with no temporary row. A condition that reads `.id` or a
+system field of an item keeps today's route.
+
+### How long a compiled query lives
+
+For one statement, at first: compiled when first needed and held with the other
+per-statement memos. A schema cannot change within a statement, so nothing has
+to be invalidated.
+
+Keeping it across statements, next to the parsed query, comes later and only if
+compiling shows in a profile. It would need the schema versions and indexes it
+was built against, and be dropped when they change.
+
+## Steps
+
+1. Conditions on the items of an embedded list: comparisons of a field with a
+   constant or parameter, `&&`, `||`, `!`, and `count` or `exists` of the
+   result. Measured on `h15`.
+2. Filters over stored rows, in place of the one prepared form in
+   `rows_by_reference`, including paths through references.
+3. `select` fields, sort keys and group keys.
+4. Closures that read a column at a row number, so that a filter or a fold
+   builds no row.
+5. Keeping compiled queries across statements, if warranted.
+
+Profile `h15` again before step 1. If evaluating the condition is not a large
+part of what remains, start at step 2.
+
+## Checks
+
+- A switch that turns compilation off, as walks by reference have, and a test
+  that runs generated expressions both ways over rows with missing fields,
+  nulls, mixed kinds and empty lists, comparing answers and errors.
+- Gauntlet and storefront against SQLite, and the index variation checker.
+- Each step is measured on the whole of gauntlet and storefront, since a
+  closure call can cost more than a `match` for a query over few rows. A step is
+  kept only if it pays.
+
+## What to expect
+
+No figure yet. The gain is bounded by the share of time spent deciding rather
+than doing, and that has been measured for one query, before the latest fix.
+Compiling does not help where the cost is reading or decoding rows, as it was in
+`h03`.
+
+## Not proposed
+
+- **A bytecode machine**, as SQLite has. It can be faster and is easier to show
+  in `explain`, but it has to cover a whole query before it runs any of it.
+- **Machine code at run time.** It adds a large dependency and compile time to
+  queries that mostly finish in under a millisecond.
+
+## To settle before writing code
+
+1. **Names.** `evaluate_expression` resolves a bare name against function
+   parameters, then query parameters, then the row. Compiling has to give the
+   same answer, or leave the name to the interpreter when a function frame is
+   active.
+2. **The cost of a closure call** against the present `match`, on a filter over
+   a few rows.
