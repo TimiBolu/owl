@@ -1,6 +1,6 @@
 # Compiled queries
 
-Status: steps 1 and 2 implemented, the rest proposed. Figures are from gauntlet with 2,000
+Status: steps 1 and 2 implemented, step 3 only where it paid, the rest proposed. Figures are from gauntlet with 2,000
 people at `40489bf`, 2026-12-24.
 
 ## Problem
@@ -157,6 +157,18 @@ Gauntlet with 2,000 people, two runs of 15 samples, the same each time:
 Conditions that name the queried row, as `h07` does, are still not compiled.
 Storefront with 10,000 orders showed no change beyond the spread between
 repeated runs.
+
+### Step 3, as measured
+
+`select` fields, sort keys and group keys are not compiled. Profiled first:
+`h01` and `h24` spend their `select` in reverse lookups, which compiling does
+not shorten; sort keys are already read by prepared readers; `g12`'s cost is in
+its window expressions, which would need their own treatment.
+
+What did cost was the filters inside grouped aggregates, as in
+`opened_late: where { .closed != null }.count()`, each given to the evaluator
+for every row. Those on fields against constants are now compiled, including
+`contains` on a list of text. `h11` went from 28.5 ms to 19.6 (SQLite 25.7).
 
 ## Checks
 

@@ -317,3 +317,103 @@ schema tasks { id: String, points: Integer?, owner: Ref(people)? as tasks on del
     set_compiled_filters(true);
     assert!(compiled > 1000, "{compiled}");
 }
+
+#[test]
+fn compiled_group_filters_answer_as_the_evaluator_does() {
+    let home = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(home.path().join("db.owl"), 64 << 20).unwrap());
+    let executor = QueryExecutor::new_with_real_clock(store.clone());
+    let schema = r#"
+schema people { id: String }
+schema tasks {
+    id: String,
+    n: Integer?,
+    word: String?,
+    tags: List(String)?,
+    by: Ref(people)?,
+    log: List({ n: Integer?, word: String })?
+}
+"#;
+    execute_oql_file(&parse_oql_file(schema).unwrap(), &executor).unwrap();
+    let mut numbers = Numbers(13);
+    for person in 0..3 {
+        outcome(
+            &executor,
+            &format!(r#"people.insert {{ id: "p{person}" }}"#),
+        )
+        .unwrap();
+    }
+    for row in 0..80 {
+        let mut fields = String::new();
+        if numbers.below(4) > 0 {
+            fields += &format!(", n: {}", numbers.below(10));
+        }
+        if numbers.below(4) > 0 {
+            fields += &format!(r#", word: "{}""#, numbers.pick(&["a", "b", "urgent"]));
+        }
+        if numbers.below(3) > 0 {
+            let tags = numbers.pick(&["", r#""a""#, r#""a", "urgent""#]);
+            fields += &format!(", tags: [{tags}]");
+        }
+        if numbers.below(3) > 0 {
+            fields += &format!(r#", by: "p{}""#, numbers.below(3));
+        }
+        let items: Vec<String> = (0..numbers.below(4))
+            .map(|_| match numbers.below(3) {
+                0 => format!(r#"{{ word: "{}" }}"#, numbers.pick(&["a", "b"])),
+                _ => format!(
+                    r#"{{ n: {}, word: "{}" }}"#,
+                    numbers.below(10),
+                    numbers.pick(&["a", "b"])
+                ),
+            })
+            .collect();
+        fields += &format!(", log: [{}]", items.join(", "));
+        outcome(
+            &executor,
+            &format!(r#"tasks.insert {{ id: "k{row:02}"{fields} }}"#),
+        )
+        .unwrap();
+    }
+
+    let before = compiled_rows();
+    for round in 0..600 {
+        if round == 300 {
+            store.checkpoint().unwrap();
+        }
+        let of = |numbers: &mut Numbers| {
+            let field = numbers.pick(&[".n", ".word", ".tags", ".by", ".absent"]);
+            let operator = numbers.pick(&["==", "!=", ">", "<=", "contains"]);
+            let wanted = numbers.pick(&["3", "\"a\"", "\"urgent\"", "\"p1\"", "null"]);
+            format!("{field} {operator} {wanted}")
+        };
+        let first = of(&mut numbers);
+        let second = match numbers.below(3) {
+            0 => format!("{first} && {}", of(&mut numbers)),
+            1 => format!("!({first}) || {}", of(&mut numbers)),
+            _ => of(&mut numbers),
+        };
+        let text = match numbers.below(3) {
+            0 => format!(
+                "tasks.group_by {{ .word }}.select {{ word, some: where {{ {first} }}.count(), \
+                 others: where {{ {second} }}.sum(.n) }}"
+            ),
+            1 => format!("tasks.where {{ {second} }}.group_by {{ .by }}.select {{ by, n: count() }}"),
+            _ => format!(
+                "tasks.log.group_by {{ .word }}.select {{ word, some: where {{ {first} }}.count() }}"
+            ),
+        };
+        if parse_oql(&text).is_err() {
+            continue;
+        }
+        set_compiled_filters(false);
+        let reference = outcome(&executor, &text);
+        set_compiled_filters(true);
+        assert_eq!(outcome(&executor, &text), reference, "{text}");
+    }
+    assert!(
+        compiled_rows() > before + 1000,
+        "{}",
+        compiled_rows() - before
+    );
+}

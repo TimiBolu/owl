@@ -4138,11 +4138,41 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let mut key_values: Vec<Held> = Vec::with_capacity(plan.keys.len());
         let mut memos: Vec<HashMap<ObjRef, usize>> = vec![HashMap::new(); plan.memos];
         let mut remembered: Vec<Value> = Vec::new();
+        // The filters that are fields against constants are turned into
+        // closures once. The elements of a list are not rows of the schema.
+        let declared = match unwound {
+            Some(_) => None,
+            None => self.schema_of(&query.collection)?,
+        };
+        let compiling =
+            COMPILED_FILTERS.with(std::cell::Cell::get) && !CallFrame::any_active();
+        let compile = |condition: &Condition| match compiling {
+            true => crate::compiled::fields_test(condition, declared.as_ref(), &|literal| {
+                self.literal_to_value(literal)
+            }),
+            false => None,
+        };
+        let residual_tests: Vec<_> = plan.residual.iter().map(|condition| compile(condition)).collect();
+        let aggregate_tests: Vec<Vec<_>> = plan
+            .aggregates
+            .iter()
+            .map(|aggregate| aggregate.filters.iter().map(|condition| compile(condition)).collect())
+            .collect();
+        let holds = |test: &Option<crate::compiled::Test>,
+                     document: &Document,
+                     condition: &Condition|
+         -> OQLResult<bool> {
+            if let Some(passed) = test.as_ref().and_then(|test| test(&document.fields)) {
+                COMPILED_ROWS.with(|rows| rows.set(rows.get() + 1));
+                return Ok(passed);
+            }
+            self.evaluate_condition(document, condition)
+        };
         // What is done with each row once its fields are in hand. `false`
         // when this way of answering cannot go on and the general way must.
         let mut each = |current: &[Option<ProjectedValueRef<'_>>], document: &Document| -> OQLResult<bool> {
-            for condition in &plan.residual {
-                if !self.evaluate_condition(document, condition)? {
+            for (condition, test) in plan.residual.iter().zip(&residual_tests) {
+                if !holds(test, document, condition)? {
                     return Ok(true);
                 }
             }
@@ -4212,11 +4242,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             };
             let group = &mut groups[group];
-            'aggregates: for (aggregate, accumulator) in
-                plan.aggregates.iter().zip(&mut group.accumulators)
+            'aggregates: for ((aggregate, tests), accumulator) in plan
+                .aggregates
+                .iter()
+                .zip(&aggregate_tests)
+                .zip(&mut group.accumulators)
             {
-                for condition in &aggregate.filters {
-                    if !self.evaluate_condition(document, condition)? {
+                for (condition, test) in aggregate.filters.iter().zip(tests) {
+                    if !holds(test, document, condition)? {
                         continue 'aggregates;
                     }
                 }

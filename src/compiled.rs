@@ -64,38 +64,62 @@ fn own_field(expression: &Expression) -> Option<&str> {
     }
 }
 
-/// A condition on an item of a list: its fields against constants, joined
-/// by `&&`, `||` and `!`.
-fn item_test(condition: &Condition, scope: &Scope) -> Option<Test> {
+/// A condition on a set of fields: each against a constant, joined by `&&`,
+/// `||` and `!`. `declared` is the schema of the rows, where they are rows of
+/// one: a field it declares that a row does not hold is null. Otherwise a
+/// missing field may mean more than that, and the row is left alone.
+pub(crate) fn fields_test(
+    condition: &Condition,
+    declared: Option<&Arc<Schema>>,
+    literal: &dyn Fn(&Literal) -> Value,
+) -> Option<Test> {
     Some(match condition {
         Condition::Comparison {
             left,
             operator,
-            right: Expression::Literal(literal),
+            right: Expression::Literal(wanted),
         } => {
-            let reader = FieldReader::new(own_field(left)?);
+            let name = own_field(left)?;
+            let null = declared.is_some_and(|schema| schema.fields.contains_key(name));
+            let reader = FieldReader::new(name);
             let operator = operator.clone();
-            let wanted = (scope.literal)(literal);
-            // A field an item does not hold may mean more than null.
-            Box::new(move |fields| compare(reader.read(fields)?, &operator, &wanted))
+            let wanted = literal(wanted);
+            Box::new(move |fields| {
+                let value = match reader.read(fields) {
+                    Some(value) => value,
+                    None if null => &Value::Null,
+                    None => return None,
+                };
+                match (value, &operator, &wanted) {
+                    // Whether a list of text holds a text.
+                    (Value::List(items), ComparisonOperator::Contains, Value::String(_))
+                        if items.iter().all(|item| matches!(item, Value::String(_))) =>
+                    {
+                        Some(crate::value_semantics::matches(value, &operator, &wanted))
+                    }
+                    _ => compare(value, &operator, &wanted),
+                }
+            })
         }
         Condition::Comparison { .. } => return None,
         Condition::And(left, right) => {
-            let (left, right) = (item_test(left, scope)?, item_test(right, scope)?);
+            let left = fields_test(left, declared, literal)?;
+            let right = fields_test(right, declared, literal)?;
             Box::new(move |fields| match left(fields)? {
                 true => right(fields),
                 false => Some(false),
             })
         }
         Condition::Or(left, right) => {
-            let (left, right) = (item_test(left, scope)?, item_test(right, scope)?);
+            let left = fields_test(left, declared, literal)?;
+            let right = fields_test(right, declared, literal)?;
             Box::new(move |fields| match left(fields)? {
                 true => Some(true),
                 false => right(fields),
             })
         }
         Condition::Not(inner) => {
-            let inner = item_test(inner, scope)?;
+            let inner = fields_test(inner, declared, literal)?;
             Box::new(move |fields| inner(fields).map(|passed| !passed))
         }
     })
@@ -124,7 +148,7 @@ pub(crate) fn list_count_test(condition: &Condition, scope: &Scope) -> Option<Te
     for operation in filters {
         match operation {
             Operation::Where(block) if !(scope.names_row)(operation) => {
-                tests.push(item_test(&block.condition, scope)?)
+                tests.push(fields_test(&block.condition, None, scope.literal)?)
             }
             _ => return None,
         }
