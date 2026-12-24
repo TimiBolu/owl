@@ -920,7 +920,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let step_started = Instant::now();
                 if origin.is_none() && recording.is_none() {
                     if let Some((answer, used)) =
-                        self.walk_answered(&documents, &after[position..])?
+                        self.walk_ahead(&documents, &after[position..], &query.collection)?
                     {
                         documents = answer;
                         taken = used;
@@ -1265,7 +1265,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 continue;
             }
             if let Some((answer, used)) =
-                self.walk_answered(&documents, &query.operations[position..])?
+                self.walk_ahead(&documents, &query.operations[position..], &query.collection)?
             {
                 documents = answer;
                 taken = used;
@@ -6100,10 +6100,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 if over_rows_in_hand && !operations.iter().any(Self::shapes_rows) {
                     return false;
                 }
+                // In `_path.budget.sum()` the empty argument of `sum` is
+                // each item of the collection, not the row being read: what
+                // the collection is reached through is what is named.
+                let reached_by_name = matches!(source.as_ref(), Expression::FieldAccess(_));
+                let of_each_item = |operation: &Operation| {
+                    matches!(
+                        operation,
+                        Operation::AggregateExpr { function, input: Expression::FieldAccess(input) }
+                            if reached_by_name
+                                && input.path.is_empty()
+                                && Self::is_aggregate_name(function)
+                    )
+                };
                 return Self::names_read_in(source, user_function, fields)
-                    && operations
-                        .iter()
-                        .all(|operation| Self::names_read_by(operation, user_function, fields));
+                    && operations.iter().all(|operation| {
+                        of_each_item(operation)
+                            || Self::names_read_by(operation, user_function, fields)
+                    });
             }
             Expression::QueryExpression { query } => {
                 return query
@@ -9708,7 +9722,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 answered -= 1;
                 continue;
             }
-            if let Some((answer, used)) = self.walk_answered(&documents, &operations[position..])? {
+            if let Some((answer, used)) = self.walk_ahead(&documents, &operations[position..], collection_scope)? {
                 documents = answer;
                 answered = used;
                 continue;
@@ -15386,6 +15400,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 every,
                 paths,
                 None,
+                None,
             )? {
                 WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
                 return Ok(reached);
@@ -15461,7 +15476,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         found.fields.insert(ORIGIN_FIELD.to_string(), origin.clone());
                     }
                     if paths {
-                        let way = walk_way(row, between, &found);
+                        let way = walk_way(row, between, &found, None);
                         found.fields.insert(WALK_PATH_FIELD.to_string(), way);
                     }
                     found
@@ -15529,6 +15544,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         every: bool,
         paths: bool,
         answer: Option<(Option<&FieldAccess>, &Operation)>,
+        mut on_path: Option<&mut KeptOnPath>,
     ) -> OQLResult<Option<Vec<Document>>> {
         let Some(first) = documents.first() else {
             return Ok(None);
@@ -15742,7 +15758,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 document.fields.insert(ORIGIN_FIELD.to_string(), origin.clone());
             }
             if paths {
-                let way = walk_way(from, Vec::new(), &document);
+                let way = walk_way(from, Vec::new(), &document, on_path.as_deref_mut());
                 document.fields.insert(WALK_PATH_FIELD.to_string(), way);
             }
             document
@@ -15753,47 +15769,88 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some(result))
     }
 
-    /// What a walk and the question after it give, when the walk can go by
-    /// reference and no row of it needs reading: `count()`, `exists()`,
-    /// `max(._depth)` or `min(._depth)` of the walk, or `count()` or
-    /// `exists()` of the rows related to those it reaches. With the answer
-    /// comes how many of the operations after the walk it stands for.
-    fn walk_answered(
+    /// A walk taken with what follows it in view, when it can go by
+    /// reference. With the rows comes how many of the operations after the
+    /// walk they already stand for.
+    ///
+    /// When what follows only asks how many rows there are, or how deep,
+    /// none is read: `count()`, `exists()`, `max(._depth)` or `min(._depth)`
+    /// of the walk, or `count()` or `exists()` of the rows related to those
+    /// it reaches. When what follows reads only some fields, the rows, and
+    /// the entries of their path, hold only those.
+    fn walk_ahead(
         &self,
         documents: &[Document],
         operations: &[Operation],
+        collection: &str,
     ) -> OQLResult<Option<(Vec<Document>, usize)>> {
-        let [Operation::Walk { path, depth, every, paths: false }, after @ ..] = operations else {
+        let [Operation::Walk { path, depth, every, paths }, after @ ..] = operations else {
             return Ok(None);
-        };
-        let (step, asked) = match after {
-            [Operation::Step(step), asked @ (Operation::Count | Operation::Exists), ..] => {
-                (Some(step), asked)
-            }
-            [asked @ (Operation::Count | Operation::Exists), ..] => (None, asked),
-            [asked @ (Operation::Min(field) | Operation::Max(field)), ..]
-                if matches!(field.path.as_slice(), [name] if name == WALK_DEPTH_FIELD) =>
-            {
-                (None, asked)
-            }
-            _ => return Ok(None),
         };
         if !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
             return Ok(None);
         }
-        let limit = match depth {
-            Some(depth) => self.evaluate_row_count("walk", depth)?,
-            None => u64::MAX,
+        let question = match after {
+            _ if *paths => None,
+            [Operation::Step(step), asked @ (Operation::Count | Operation::Exists), ..] => {
+                Some((Some(step), asked))
+            }
+            [asked @ (Operation::Count | Operation::Exists), ..] => Some((None, asked)),
+            [asked @ (Operation::Min(field) | Operation::Max(field)), ..]
+                if matches!(field.path.as_slice(), [name] if name == WALK_DEPTH_FIELD) =>
+            {
+                Some((None, asked))
+            }
+            _ => None,
         };
-        let question = Some((step, asked));
-        let Some(answer) =
-            self.walk_by_reference(documents, &path.path, limit, None, *every, false, question)?
-        else {
+        let limit = |executor: &Self| match depth {
+            Some(depth) => executor.evaluate_row_count("walk", depth),
+            None => Ok(u64::MAX),
+        };
+        if let Some((step, _)) = question {
+            let limit = limit(self)?;
+            let answer = self.walk_by_reference(
+                documents, &path.path, limit, None, *every, false, question, None,
+            )?;
+            if let Some(answer) = answer {
+                WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
+                WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+                return Ok(Some((answer, 1 + usize::from(step.is_some()))));
+            }
+        }
+        let Some(mut wanted) = self.fields_read_by_operations(collection, after) else {
             return Ok(None);
         };
-        WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
-        WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
-        Ok(Some((answer, 1 + usize::from(step.is_some()))))
+        wanted.extend(path.path.iter().cloned());
+        wanted.push("id".to_string());
+        let mut on_path = if *paths {
+            let Some(read) = walk_path_fields_read(after) else {
+                return Ok(None);
+            };
+            wanted.extend(read.iter().cloned());
+            Some(KeptOnPath {
+                names: read,
+                projection: None,
+            })
+        } else {
+            None
+        };
+        let limit = limit(self)?;
+        let rows = self.walk_by_reference(
+            documents,
+            &path.path,
+            limit,
+            Some(&wanted),
+            *every,
+            *paths,
+            None,
+            on_path.as_mut(),
+        )?;
+        Ok(rows.map(|rows| {
+            WALKS_NARROWED_RUN.with(|run| run.set(run.get() + 1));
+            WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+            (rows, 0)
+        }))
     }
 
     /// `name in collection`: every row, once for each member of the
@@ -18901,6 +18958,7 @@ thread_local! {
     static WALK_BY_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static WALKS_BY_REFERENCE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WALKS_ANSWERED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WALKS_NARROWED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Turn walking by reference on or off for this thread. It is an
@@ -18915,6 +18973,13 @@ pub fn set_walk_by_reference(enabled: bool) {
 #[doc(hidden)]
 pub fn walks_answered_run() -> u64 {
     WALKS_ANSWERED_RUN.with(std::cell::Cell::get)
+}
+
+/// How many walks this thread has taken keeping only the fields read after
+/// them.
+#[doc(hidden)]
+pub fn walks_narrowed_run() -> u64 {
+    WALKS_NARROWED_RUN.with(std::cell::Cell::get)
 }
 
 /// How many walks this thread has taken by reference.
@@ -19843,14 +19908,70 @@ fn on_walk_path(row: &Document) -> Value {
     Value::Object(fields)
 }
 
-/// The way to a row, given the way to the row it was reached from.
-fn walk_way(from: &Document, between: Vec<Value>, found: &Document) -> Value {
+/// The fields of a walk's path that are read, and the shape last cut to
+/// them.
+struct KeptOnPath {
+    names: Vec<String>,
+    projection: Option<crate::fields::Projection>,
+}
+
+/// [`on_walk_path`], of which only the `kept` fields are read.
+fn kept_on_walk_path(row: &Document, kept: Option<&mut KeptOnPath>) -> Value {
+    match kept {
+        Some(kept) => Value::Object(row.fields.projected(&kept.names, &mut kept.projection)),
+        None => on_walk_path(row),
+    }
+}
+
+/// The fields of a walk's path that `operations` read, or `None` when they
+/// may read a whole entry of it: every mention of `_path` has to name a
+/// field after it, as in `._path.budget.sum()`.
+fn walk_path_fields_read(operations: &[Operation]) -> Option<Vec<String>> {
+    fn look(node: &serde_json::Value, read: &mut HashSet<String>) -> bool {
+        match node {
+            serde_json::Value::String(text) => text != WALK_PATH_FIELD,
+            serde_json::Value::Array(items) => items.iter().all(|item| look(item, read)),
+            serde_json::Value::Object(entries) => entries.iter().all(|(key, value)| {
+                if key == "path" {
+                    if let Some([first, field, rest @ ..]) = value.as_array().map(Vec::as_slice) {
+                        if first.as_str() == Some(WALK_PATH_FIELD) {
+                            let Some(field) = field.as_str() else {
+                                return false;
+                            };
+                            read.insert(field.to_string());
+                            return rest.iter().all(|item| look(item, read));
+                        }
+                    }
+                }
+                key != WALK_PATH_FIELD && look(value, read)
+            }),
+            _ => true,
+        }
+    }
+    let mut read = HashSet::new();
+    let tree = serde_json::to_value(operations).ok()?;
+    look(&tree, &mut read).then(|| {
+        read.insert("id".to_string());
+        read.remove(WALK_PATH_FIELD);
+        read.remove(ORIGIN_FIELD);
+        read.into_iter().collect()
+    })
+}
+
+/// The way to a row, given the way to the row it was reached from, each
+/// entry holding the `kept` fields, or all when none are named.
+fn walk_way(
+    from: &Document,
+    between: Vec<Value>,
+    found: &Document,
+    mut kept: Option<&mut KeptOnPath>,
+) -> Value {
     let mut way = match from.fields.get(WALK_PATH_FIELD) {
         Some(Value::List(way)) => way.clone(),
-        _ => vec![on_walk_path(from)],
+        _ => vec![kept_on_walk_path(from, kept.as_deref_mut())],
     };
     way.extend(between);
-    way.push(on_walk_path(found));
+    way.push(kept_on_walk_path(found, kept));
     Value::List(way)
 }
 

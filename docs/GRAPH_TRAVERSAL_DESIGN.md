@@ -1,6 +1,6 @@
 # Walking the graph by row references
 
-Status: steps 1 to 3 implemented, 4 proposed. The problem was measured on
+Status: steps 1 to 4 implemented. The problem was measured on
 `0731aed`, 2026-12-24.
 
 ## Problem
@@ -172,6 +172,25 @@ takes the general route. Gauntlet as before, against step 2:
 | Query | Step 2 | Step 3 | SQLite |
 |---|---:|---:|---:|
 | `g06` subtree headcount | 0.41 ms | 0.25 ms | 0.19 ms |
+
+### Step 4, as built
+
+Not as proposed: sums are not read from columns along the chain. Instead, when
+what follows a walk reads only some fields, the rows reached and the entries of
+their paths hold only those. A path is cut this way when every mention of
+`_path` names a field after it. So that `._path.budget.sum()` counts as naming
+one, the empty argument of an aggregate over a collection reached by name is no
+longer taken to mean the whole row.
+
+| Query | Step 3 | Step 4 | SQLite |
+|---|---:|---:|---:|
+| `g20` routes to blockers | 0.57 ms | 0.52 ms | 0.28 ms |
+| `g19` budget down the tree | 0.16 ms | 0.17 ms | 0.07 ms |
+| 1,000 wide rows in chains 50 deep, path summed | 9.4 ms | 4.9 ms | not run |
+
+`g19` is slower by about a twentieth: its rows are small, and cutting them
+costs as much as copying them. The last line is why the step is kept. It
+compares the two routes on a schema of nine fields, four of them text.
 
 **Checks.** For every step: gauntlet and storefront against SQLite, the seeded
 checker, and a new test that runs each walk both ways over random graphs with

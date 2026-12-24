@@ -4,7 +4,9 @@
 //! over graphs with cycles, after deletes and updates, and before and after
 //! a checkpoint.
 
-use owl_db::executor::{set_walk_by_reference, walks_answered_run, walks_by_reference_run};
+use owl_db::executor::{
+    set_walk_by_reference, walks_answered_run, walks_by_reference_run, walks_narrowed_run,
+};
 use owl_db::storage::RustStore;
 use owl_db::{execute_oql_file, parse_oql, parse_oql_file, Document, QueryExecutor};
 use std::path::Path;
@@ -58,6 +60,7 @@ fn shown(rows: &[Document]) -> Vec<String> {
 
 fn compare(executor: &QueryExecutor<RustStore>, when: &str) {
     compare_asked(executor, when);
+    compare_read(executor, when);
     // Every query but the last goes by reference; a walk that quietly took
     // the other route would compare that route with itself.
     for (number, text) in QUERIES.iter().enumerate() {
@@ -116,6 +119,33 @@ fn compare_asked(executor: &QueryExecutor<RustStore>, when: &str) {
         let before = walks_answered_run();
         assert_eq!(shown(&run(executor, text)), reference, "{when}: {text}");
         assert_eq!(walks_answered_run() > before, *answered, "{when}: {text}");
+    }
+}
+
+/// Walks after which only some fields are read, with whether the rows and
+/// the entries of their paths are cut to those.
+const READ: &[(&str, bool)] = &[
+    ("nodes.where { .parent == null }.walk(.nodes).select { id, way: ._path.name, n: ._path.name.count() }", true),
+    ("nodes.sort { .id.asc }.walk(.nodes).select { id, up: ._path.parent.name, d: ._path._depth }", true),
+    ("nodes.walk(.parent).where { .name != \"N3\" }.select { id, way: ._path.id }.sort { .id.asc }.limit(9)", true),
+    ("nodes.sort { .id.asc }.limit(5).routes(.parent).select { name, way: ._path.name }", true),
+    ("nodes.sort { .id.asc }.walk(.parent).select { id, parent, d: ._depth }", true),
+    ("nodes.sort { .id.asc }.select { id, far: .walk(.parent).select { way: ._path.name } }", true),
+    ("nodes.where { .parent == null }.walk(.nodes).select { id, chain: ._path.name.count(), all: ._path._depth.sum(), top: ._path.name.max() }.sort { .chain.desc, .id.asc }.limit(20)", true),
+    // A whole entry of the path, or a whole row, is read.
+    ("nodes.sort { .id.asc }.walk(.parent).select { id, way: ._path }", false),
+    ("nodes.sort { .id.asc }.walk(.parent).select { id, first: ._path.first() }", false),
+    ("nodes.sort { .id.asc }.walk(.parent)", false),
+];
+
+fn compare_read(executor: &QueryExecutor<RustStore>, when: &str) {
+    for (text, narrowed) in READ {
+        set_walk_by_reference(false);
+        let reference = shown(&run(executor, text));
+        set_walk_by_reference(true);
+        let before = walks_narrowed_run();
+        assert_eq!(shown(&run(executor, text)), reference, "{when}: {text}");
+        assert_eq!(walks_narrowed_run() > before, *narrowed, "{when}: {text}");
     }
 }
 
