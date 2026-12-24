@@ -12033,7 +12033,29 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let mut numbers = Vec::with_capacity(sorted.len());
         let mut key = Vec::with_capacity(partition.fields.len() + partition.computed.len());
         let mut encoded = Vec::new();
+        // The rows are usually sorted by what they are partitioned on, so
+        // most have the values of the row before and take its number with
+        // no key to make. Only a value the row holds under a plain name is
+        // compared so: it is what reading the field would give.
+        fn held<'a>(document: &'a Document, field: &FieldAccess) -> Option<&'a Value> {
+            match field.path.as_slice() {
+                [name] if DocumentSystemField::from_name(name).is_none() => document.fields.get(name),
+                _ => None,
+            }
+        }
+        let mut previous: Option<&Arc<Document>> = None;
         for document in &sorted {
+            let same = partition.computed.is_empty()
+                && previous.replace(document).is_some_and(|before| {
+                    partition.fields.iter().all(|field| {
+                        let value = held(document, field);
+                        value.is_some() && held(before, field) == value
+                    })
+                });
+            if same {
+                numbers.extend_from_within(numbers.len() - 1..);
+                continue;
+            }
             key.clear();
             for field in &partition.fields {
                 key.push(Self::canonical_key_value(&self.get_field_value(document, field)?));
