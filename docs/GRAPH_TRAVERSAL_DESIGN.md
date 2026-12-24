@@ -93,14 +93,23 @@ The fallback is chosen before the first step, so one walk never mixes the two.
 
 ## To settle before writing code
 
-1. **Can a posting be trusted without fetching its row?** `referencing_documents`
-   fetches each source and compares it with the current row of the same id, so
-   a posting may name a row that has been replaced. A node needs to know that
-   without decoding. Either show that every write path removes old postings, and
-   test it, or check liveness with `object_is_live` and find out whether a
-   replaced row can still be live by that test.
-2. **Ids from references.** The identity of a walked row today is its schema and
-   `id` field. Confirm that two `ObjRef`s never name the same pair at once.
+1. **Can a posting be trusted without fetching its row?** Yes, on the evidence
+   below. A write to an existing id keeps its `ObjRef` (`plan_mutations`), and
+   applying it changes the row and its postings together, under the state's
+   write lock: an update removes the postings the old row had, and a delete
+   removes the row's own postings and those that point at it.
+
+   Checked on `7bcbaa4` with temporary counters over the workspace tests and
+   100 seeds of the index variation checker. About 3.3 million postings read by
+   queries, and 4.9 million entries examined after writes, named no row that
+   was gone, replaced or no longer held the reference. The examination after
+   writes skipped indexes of more than 3,000 entries.
+
+   The integrity check on opening would not catch a fault here: it compares
+   sources by collection and id, not by `ObjRef`. Step 1 adds a test that
+   compares them by `ObjRef`.
+2. **Ids from references.** Confirmed by the same run: every source row was the
+   current row of its id, so two live `ObjRef`s did not name one pair.
 3. **One snapshot.** A step takes the state lock once for the whole frontier.
    A commit between steps can then be seen by a later step, as it can today
    between rows. Say whether a walk should hold the lock throughout.
