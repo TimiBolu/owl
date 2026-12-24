@@ -9,6 +9,7 @@ pub mod document;
 pub mod fields;
 pub mod error;
 pub mod execution;
+mod compiled;
 pub mod executor;
 pub mod functions;
 pub mod hot_path_optimizations;

@@ -1,6 +1,6 @@
 # Compiled queries
 
-Status: proposed, nothing implemented. Figures are from gauntlet with 2,000
+Status: step 1 implemented, the rest proposed. Figures are from gauntlet with 2,000
 people at `40489bf`, 2026-12-24.
 
 ## Problem
@@ -97,6 +97,29 @@ was built against, and be dropped when they change.
 
 Profile `h15` again before step 1. If evaluating the condition is not a large
 part of what remains, start at step 2.
+
+### Step 1, as built
+
+`src/compiled.rs` compiles one form: `.list.where { .. }.count()` or
+`.exists()` compared with a constant, in a filter over stored rows, where the
+items are tested by their fields against constants, joined by `&&`, `||` and
+`!`. Parameters are not compiled yet.
+
+It differs from rule 1 above. A compiled condition does not call the
+interpreter for a part it cannot do. It answers "unsure" when a row holds
+something it was not compiled for, and the whole condition goes to the
+evaluator. So compiled code raises no error and decides no odd case. This is
+sound because a filter writes nothing.
+
+Profiled first, at `1c6b853`, 91% of `h15`'s samples were still under the
+condition. Gauntlet with 2,000 people, three runs of 25 samples each:
+
+| Query | Before | After | SQLite |
+|---|---:|---:|---:|
+| `h15` heavy worklogs | 13.0 ms | 4.6 ms | 6.7 ms |
+
+`tests/compiled_filter_test.rs` runs generated conditions both ways, comparing
+rows and error messages.
 
 ## Checks
 

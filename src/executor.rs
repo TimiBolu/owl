@@ -1923,8 +1923,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 keep(&|row| matches(&Value::DateTime(values[row]), operator, wanted))
             }
             ColumnData::Strings { offsets, bytes } => match wanted {
-                Value::String(text) if Self::text_matches("", operator, text).is_some() => keep(&|row| {
-                    Self::text_matches(Column::text(offsets, bytes, row), operator, text).unwrap_or(false)
+                Value::String(text) if text_matches("", operator, text).is_some() => keep(&|row| {
+                    text_matches(Column::text(offsets, bytes, row), operator, text).unwrap_or(false)
                 }),
                 _ => keep(&|row| {
                     matches(&Value::String(Column::text(offsets, bytes, row).to_string().into()), operator, wanted)
@@ -2247,10 +2247,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
         // A field the schema declares, when a row does not hold it, is null.
         let declared = self.schema_of(&query.collection)?;
-        let prepared: Vec<(
-            &Condition,
-            Option<(crate::fields::FieldReader, &ComparisonOperator, Value)>,
-        )> = parts
+        let prepared = parts
             .into_iter()
             .map(|part| {
                 let plain = match part {
@@ -2268,14 +2265,33 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     },
                     _ => None,
                 };
-                (part, plain)
+                // `.list.where { .. }.count() >= n`, turned into a closure
+                // over the row's own fields.
+                let compiled = match plain.is_none()
+                    && COMPILED_FILTERS.with(std::cell::Cell::get)
+                    && !CallFrame::any_active()
+                {
+                    true => crate::compiled::list_count_test(
+                        part,
+                        &crate::compiled::Scope {
+                            literal: &|literal| self.literal_to_value(literal),
+                            names_row: &|operation| {
+                                Self::operation_names(operation, &query.collection)
+                            },
+                        },
+                    ),
+                    false => None,
+                };
+                (part, plain, compiled)
             })
-            .collect();
+            .collect::<Vec<_>>();
         // The parts already decided for the rows in hand, by their columns.
         let decided = std::cell::RefCell::new(vec![false; prepared.len()]);
         let passes = |row: &Document| -> OQLResult<bool> {
             let decided = decided.borrow();
-            for ((condition, plain), _) in prepared.iter().zip(decided.iter()).filter(|(_, done)| !**done) {
+            for ((condition, plain, compiled), _) in
+                prepared.iter().zip(decided.iter()).filter(|(_, done)| !**done)
+            {
                 // The same answers as `evaluate_condition` gives for a
                 // field compared where it lies.
                 let settled = plain.as_ref().and_then(|(reader, operator, wanted)| {
@@ -2291,7 +2307,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     };
                     match (stored, wanted) {
                         (Value::String(text), Value::String(wanted)) => {
-                            Self::text_matches(text, operator, wanted)
+                            text_matches(text, operator, wanted)
                         }
                         (
                             stored @ (Value::String(_)
@@ -2307,6 +2323,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         }
                         _ => None,
                     }
+                });
+                let settled = settled.or_else(|| {
+                    let passed = compiled.as_ref()?(&row.fields)?;
+                    COMPILED_ROWS.with(|rows| rows.set(rows.get() + 1));
+                    Some(passed)
                 });
                 let passed = match settled {
                     Some(passed) => passed,
@@ -2339,7 +2360,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // rows they leave are read for anything else.
         let names: Vec<String> = {
             let mut names: Vec<String> = Vec::new();
-            for (_, plain) in &prepared {
+            for (_, plain, _) in &prepared {
                 if let Some((reader, _, _)) = plain {
                     if !names.iter().any(|known| known == reader.name()) {
                         names.push(reader.name().to_string());
@@ -2383,7 +2404,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             if let Some((rows, batch)) = columns {
                 let mut chosen: Vec<u32> = Vec::new();
                 let mut whole = true;
-                for (part, (_, plain)) in prepared.iter().enumerate() {
+                for (part, (_, plain, _)) in prepared.iter().enumerate() {
                     let Some((reader, operator, wanted)) = plain else {
                         continue;
                     };
@@ -7827,7 +7848,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             match (document.fields.get(name), literal) {
                                 // Text against text needs no copy of either.
                                 (Some(Value::String(text)), Literal::String(wanted)) => {
-                                    if let Some(answer) = Self::text_matches(text, operator, wanted) {
+                                    if let Some(answer) = text_matches(text, operator, wanted) {
                                         return Ok(answer);
                                     }
                                 }
@@ -11532,23 +11553,6 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
     }
 
-    /// `text <operator> wanted` for two pieces of text, as
-    /// [`crate::value_semantics::matches`] decides it. `None` for an
-    /// operator this does not cover.
-    fn text_matches(text: &str, operator: &ComparisonOperator, wanted: &str) -> Option<bool> {
-        Some(match operator {
-            ComparisonOperator::Equal => text == wanted,
-            ComparisonOperator::NotEqual => text != wanted,
-            ComparisonOperator::LessThan => text < wanted,
-            ComparisonOperator::GreaterThan => text > wanted,
-            ComparisonOperator::LessEqual => text <= wanted,
-            ComparisonOperator::GreaterEqual => text >= wanted,
-            ComparisonOperator::Contains => text.contains(wanted),
-            ComparisonOperator::StartsWith => text.starts_with(wanted),
-            ComparisonOperator::EndsWith => text.ends_with(wanted),
-            _ => return None,
-        })
-    }
 
     /// Compare two values using the given operator.
     ///
@@ -19025,6 +19029,24 @@ pub fn walks_by_reference_run() -> u64 {
 }
 
 thread_local! {
+    static COMPILED_FILTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static COMPILED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Turn compiled filters on or off for this thread. They are an optimization
+/// only, so tests switch them off to get the reference answer.
+#[doc(hidden)]
+pub fn set_compiled_filters(enabled: bool) {
+    COMPILED_FILTERS.with(|flag| flag.set(enabled));
+}
+
+/// How many times this thread has had a row decided by a compiled filter.
+#[doc(hidden)]
+pub fn compiled_rows() -> u64 {
+    COMPILED_ROWS.with(std::cell::Cell::get)
+}
+
+thread_local! {
     static COLUMN_AGGREGATION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -19921,6 +19943,24 @@ impl SourceRow {
             None => self.document,
         }
     }
+}
+
+/// `text <operator> wanted` for two pieces of text, as
+/// [`crate::value_semantics::matches`] decides it. `None` for an
+/// operator this does not cover.
+pub(crate) fn text_matches(text: &str, operator: &ComparisonOperator, wanted: &str) -> Option<bool> {
+    Some(match operator {
+        ComparisonOperator::Equal => text == wanted,
+        ComparisonOperator::NotEqual => text != wanted,
+        ComparisonOperator::LessThan => text < wanted,
+        ComparisonOperator::GreaterThan => text > wanted,
+        ComparisonOperator::LessEqual => text <= wanted,
+        ComparisonOperator::GreaterEqual => text >= wanted,
+        ComparisonOperator::Contains => text.contains(wanted),
+        ComparisonOperator::StartsWith => text.starts_with(wanted),
+        ComparisonOperator::EndsWith => text.ends_with(wanted),
+        _ => return None,
+    })
 }
 
 /// More routes than this is a query that will not end.

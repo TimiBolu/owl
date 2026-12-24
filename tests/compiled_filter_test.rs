@@ -1,0 +1,157 @@
+//! A compiled filter only makes a query faster. Over generated conditions and
+//! rows with missing fields, nulls, mixed kinds and empty lists, it gives the
+//! rows the evaluator gives, and refuses what the evaluator refuses in the
+//! same words.
+
+use owl_db::executor::{compiled_rows, set_compiled_filters};
+use owl_db::storage::RustStore;
+use owl_db::{execute_oql_file, parse_oql, parse_oql_file, QueryExecutor};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+/// A repeatable run of numbers.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, most: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % most as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len())]
+    }
+}
+
+fn condition(numbers: &mut Numbers, depth: usize) -> String {
+    if depth < 2 && numbers.below(3) == 0 {
+        let (left, right) = (condition(numbers, depth + 1), condition(numbers, depth + 1));
+        return match numbers.below(3) {
+            0 => format!("({left} && {right})"),
+            1 => format!("({left} || {right})"),
+            _ => format!("!({left})"),
+        };
+    }
+    let field = numbers.pick(&[".n", ".word", ".flag", ".when", ".by", ".absent", ".x"]);
+    let operator = numbers.pick(&["==", "!=", ">", ">=", "<", "<="]);
+    let wanted = numbers.pick(&[
+        "3",
+        "7",
+        "2.5",
+        "\"b\"",
+        "\"p1\"",
+        "true",
+        "null",
+        "\"2024-03-01T00:00:00Z\"",
+    ]);
+    format!("{field} {operator} {wanted}")
+}
+
+/// What a query gives, or the words it is refused in.
+fn outcome(executor: &QueryExecutor<RustStore>, text: &str) -> Result<Vec<String>, String> {
+    executor
+        .execute_query(&parse_oql(text).unwrap())
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let mut fields: Vec<String> = row
+                        .fields
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value:?}"))
+                        .collect();
+                    fields.sort();
+                    fields.join(" ")
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn compiled_filters_answer_as_the_evaluator_does() {
+    let home = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(home.path().join("db.owl"), 64 << 20).unwrap());
+    let executor = QueryExecutor::new_with_real_clock(store);
+    let schema = r#"
+schema people { id: String }
+schema tasks { id: String, log: List({ n: Integer, word: String, flag: Boolean, when: DateTime, by: Ref(people) })? }
+schema loose { id: String }
+"#;
+    execute_oql_file(&parse_oql_file(schema).unwrap(), &executor).unwrap();
+    for person in 0..3 {
+        outcome(
+            &executor,
+            &format!(r#"people.insert {{ id: "p{person}" }}"#),
+        )
+        .unwrap();
+    }
+    let mut numbers = Numbers(7);
+    for row in 0..40 {
+        let items: Vec<String> = (0..numbers.below(4))
+            .map(|_| {
+                format!(
+                    r#"{{ n: {}, word: "{}", flag: {}, when: "2024-0{}-01T00:00:00Z", by: "p{}" }}"#,
+                    numbers.below(10),
+                    numbers.pick(&["a", "b", "c"]),
+                    numbers.pick(&["true", "false"]),
+                    1 + numbers.below(6),
+                    numbers.below(3),
+                )
+            })
+            .collect();
+        let log = match numbers.below(8) {
+            0 => String::new(),
+            _ => format!(", log: [{}]", items.join(", ")),
+        };
+        outcome(
+            &executor,
+            &format!(r#"tasks.insert {{ id: "k{row:02}"{log} }}"#),
+        )
+        .unwrap();
+        // Without a declared shape, a field may hold any kind of value.
+        let items: Vec<String> = (0..numbers.below(3))
+            .map(|_| match numbers.below(4) {
+                0 => "{ x: 1 }".to_string(),
+                1 => format!("{{ n: {}, x: null }}", numbers.below(10)),
+                2 => format!("{{ n: \"{}\" }}", numbers.pick(&["a", "3"])),
+                _ => format!("{{ n: {}, word: {} }}", numbers.below(10), numbers.below(3)),
+            })
+            .collect();
+        let _ = outcome(
+            &executor,
+            &format!(
+                r#"loose.insert {{ id: "k{row:02}", log: [{}] }}"#,
+                items.join(", ")
+            ),
+        );
+    }
+
+    let before = compiled_rows();
+    for _ in 0..1500 {
+        let table = numbers.pick(&["tasks", "loose"]);
+        let inner = condition(&mut numbers, 0);
+        let asked = match numbers.below(3) {
+            0 => format!(".log.where {{ {inner} }}.exists() == true"),
+            _ => format!(
+                ".log.where {{ {inner} }}.count() {} {}",
+                numbers.pick(&["==", ">", ">=", "<"]),
+                numbers.below(3)
+            ),
+        };
+        let text = format!("{table}.where {{ {asked} }}.sort {{ .id.asc }}.select {{ id }}");
+        if parse_oql(&text).is_err() {
+            continue;
+        }
+        set_compiled_filters(false);
+        let reference = outcome(&executor, &text);
+        set_compiled_filters(true);
+        assert_eq!(outcome(&executor, &text), reference, "{text}");
+    }
+    assert!(
+        compiled_rows() > before + 1000,
+        "{}",
+        compiled_rows() - before
+    );
+}
