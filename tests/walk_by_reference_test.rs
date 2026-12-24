@@ -97,6 +97,12 @@ const ASKED: &[(&str, bool)] = &[
     ("nodes.walk(.parent).count()", true),
     ("nodes.where { .parent == null }.walk(.nodes).max(._depth)", true),
     ("nodes.sort { .id.asc }.walk(.links.to).exists()", true),
+    // Rows related to those reached, counted without reading either.
+    ("nodes.sort { .id.asc }.select { id, n: .walk(.nodes).links.count(), e: .walk(.parent).nodes.exists() }", true),
+    ("nodes.sort { .id.asc }.select { id, n: .walk(.nodes, 2).nodes.count(), up: .walk(.links.to, 2).parent.count() }", true),
+    ("nodes.sort { .id.asc }.limit(8).select { id, n: .routes(.links.to, 3).links.count() }", true),
+    ("nodes.walk(.parent).nodes.count()", true),
+    ("nodes.sort { .id.asc }.walk(.links.to).links.exists()", true),
     // Anything that reads the rows reads them.
     ("nodes.sort { .id.asc }.select { id, names: .walk(.parent).name.count() }", false),
     ("nodes.walk(.parent).max(.name)", false),

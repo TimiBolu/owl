@@ -919,9 +919,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 within_budget(rows_in)?;
                 let step_started = Instant::now();
                 if origin.is_none() && recording.is_none() {
-                    if let Some(answer) = self.walk_answered(&documents, &after[position..])? {
+                    if let Some((answer, used)) =
+                        self.walk_answered(&documents, &after[position..])?
+                    {
                         documents = answer;
-                        taken = 1;
+                        taken = used;
                         continue;
                     }
                 }
@@ -1262,9 +1264,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             {
                 continue;
             }
-            if let Some(answer) = self.walk_answered(&documents, &query.operations[position..])? {
+            if let Some((answer, used)) =
+                self.walk_answered(&documents, &query.operations[position..])?
+            {
                 documents = answer;
-                taken = 1;
+                taken = used;
                 continue;
             }
             let temp_docs = std::mem::take(&mut documents);
@@ -9697,15 +9701,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
         scope_document: &Document,
         collection_scope: &str,
     ) -> OQLResult<Vec<Document>> {
-        let mut answered = false;
+        let mut answered = 0;
         for (position, operation) in operations.iter().enumerate() {
-            // The count or depth a walk was asked for along with it.
-            if std::mem::take(&mut answered) {
+            // The question a walk was answered along with.
+            if answered > 0 {
+                answered -= 1;
                 continue;
             }
-            if let Some(answer) = self.walk_answered(&documents, &operations[position..])? {
+            if let Some((answer, used)) = self.walk_answered(&documents, &operations[position..])? {
                 documents = answer;
-                answered = true;
+                answered = used;
                 continue;
             }
             // With no rows there is nothing for the enclosing row's values
@@ -15523,7 +15528,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         wanted: Option<&[String]>,
         every: bool,
         paths: bool,
-        answer: Option<&Operation>,
+        answer: Option<(Option<&FieldAccess>, &Operation)>,
     ) -> OQLResult<Option<Vec<Document>>> {
         let Some(first) = documents.first() else {
             return Ok(None);
@@ -15660,7 +15665,41 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
         // A question about how many rows were reached, or how deep, is
         // answered without reading any of them.
-        if let Some(asked) = answer {
+        if let Some((step, asked)) = answer {
+            // Of the rows related to those reached, only how many there are
+            // is asked: the index says that without reading any.
+            if let Some(step) = step {
+                let Some((hops, _)) = self.walk_hops(&end, &step.path)? else {
+                    return Ok(None);
+                };
+                let [hop] = hops.as_slice() else {
+                    return Ok(None);
+                };
+                let rows: Vec<_> = reached.iter().map(|(row, _)| *row).collect();
+                let related = match hop {
+                    Hop::Referrers { source, field } => self
+                        .store
+                        .walk_referrers(&rows, source, field.as_deref())?
+                        .map(|referrers| referrers.iter().map(Vec::len).sum::<usize>()),
+                    Hop::Reference(field) => self
+                        .store
+                        .walk_references(&rows, field)?
+                        .map(|targets| targets.iter().flatten().count()),
+                };
+                let Some(related) = related else {
+                    return Ok(None);
+                };
+                return match asked {
+                    Operation::Count => Ok(Some(Self::count_result(related))),
+                    _ => {
+                        let any = (related > 0).then(|| {
+                            Document::with_id(String::new(), String::new(), Default::default())
+                        });
+                        self.apply_operation(any.into_iter().collect(), asked, &first.schema)
+                            .map(Some)
+                    }
+                };
+            }
             let depth = match asked {
                 Operation::Count => return Ok(Some(Self::count_result(reached.len()))),
                 Operation::Min(_) => depths.first(),
@@ -15714,38 +15753,47 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some(result))
     }
 
-    /// What `walk` then `count()`, `exists()`, `max(._depth)` or
-    /// `min(._depth)` gives, when the walk can go by reference: the two
-    /// operations answered at once, with no row of the walk read.
+    /// What a walk and the question after it give, when the walk can go by
+    /// reference and no row of it needs reading: `count()`, `exists()`,
+    /// `max(._depth)` or `min(._depth)` of the walk, or `count()` or
+    /// `exists()` of the rows related to those it reaches. With the answer
+    /// comes how many of the operations after the walk it stands for.
     fn walk_answered(
         &self,
         documents: &[Document],
         operations: &[Operation],
-    ) -> OQLResult<Option<Vec<Document>>> {
-        let [Operation::Walk { path, depth, every, paths: false }, asked, ..] = operations else {
+    ) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        let [Operation::Walk { path, depth, every, paths: false }, after @ ..] = operations else {
             return Ok(None);
         };
-        let answerable = match asked {
-            Operation::Count | Operation::Exists => true,
-            Operation::Min(field) | Operation::Max(field) => {
-                matches!(field.path.as_slice(), [name] if name == WALK_DEPTH_FIELD)
+        let (step, asked) = match after {
+            [Operation::Step(step), asked @ (Operation::Count | Operation::Exists), ..] => {
+                (Some(step), asked)
             }
-            _ => false,
+            [asked @ (Operation::Count | Operation::Exists), ..] => (None, asked),
+            [asked @ (Operation::Min(field) | Operation::Max(field)), ..]
+                if matches!(field.path.as_slice(), [name] if name == WALK_DEPTH_FIELD) =>
+            {
+                (None, asked)
+            }
+            _ => return Ok(None),
         };
-        if !answerable || !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
+        if !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
             return Ok(None);
         }
         let limit = match depth {
             Some(depth) => self.evaluate_row_count("walk", depth)?,
             None => u64::MAX,
         };
-        let answer =
-            self.walk_by_reference(documents, &path.path, limit, None, *every, false, Some(asked))?;
-        if answer.is_some() {
-            WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
-            WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
-        }
-        Ok(answer)
+        let question = Some((step, asked));
+        let Some(answer) =
+            self.walk_by_reference(documents, &path.path, limit, None, *every, false, question)?
+        else {
+            return Ok(None);
+        };
+        WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
+        WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+        Ok(Some((answer, 1 + usize::from(step.is_some()))))
     }
 
     /// `name in collection`: every row, once for each member of the

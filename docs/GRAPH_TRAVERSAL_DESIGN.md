@@ -1,6 +1,6 @@
 # Walking the graph by row references
 
-Status: steps 1 and 2 implemented, 3 and 4 proposed. The problem was measured on
+Status: steps 1 to 3 implemented, 4 proposed. The problem was measured on
 `0731aed`, 2026-12-24.
 
 ## Problem
@@ -161,6 +161,17 @@ Grouping by id over depth, `g20`, was left to the general route. Timed inside
 the walk, `g20` takes 0.64 ms, of which the steps are 0.18 ms and fetching and
 building its 167 rows 0.09 ms, so a route of its own would save little. More
 of its time is outside the walk than in it.
+
+### Step 3, as built
+
+`count()` or `exists()` of the rows one relationship or reference field away
+from those a walk reaches, as in `.walk(.children).people.count()`, is taken
+from the index or the reference, with no row of either read. A longer step
+takes the general route. Gauntlet as before, against step 2:
+
+| Query | Step 2 | Step 3 | SQLite |
+|---|---:|---:|---:|
+| `g06` subtree headcount | 0.41 ms | 0.25 ms | 0.19 ms |
 
 **Checks.** For every step: gauntlet and storefront against SQLite, the seeded
 checker, and a new test that runs each walk both ways over random graphs with
