@@ -201,6 +201,7 @@ impl TypedSegment {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn build(
         compiled: &CompiledSchema,
         schema: &Schema,
@@ -217,32 +218,12 @@ impl TypedSegment {
     /// a segment that holds it. A row of a segment has its cells copied
     /// from that segment's columns, with no document made of it between.
     /// The result is the segment [`Self::build`] makes of the same rows as
-    /// documents.
+    /// documents. A field with no column form gets a blob column, so that
+    /// the segment holds the whole of its rows.
     pub(crate) fn build_from(
         compiled: &CompiledSchema,
         schema: &Schema,
         rows: &[SegmentRow<'_>],
-    ) -> OQLResult<Self> {
-        Self::build_columns(compiled, schema, rows, false)
-    }
-
-    /// [`Self::build_from`], with a blob column for each field that has no
-    /// column form, so that the segment holds the whole of its rows.
-    /// Nothing that writes a checkpoint asks for this yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_with_blobs(
-        compiled: &CompiledSchema,
-        schema: &Schema,
-        rows: &[SegmentRow<'_>],
-    ) -> OQLResult<Self> {
-        Self::build_columns(compiled, schema, rows, true)
-    }
-
-    fn build_columns(
-        compiled: &CompiledSchema,
-        schema: &Schema,
-        rows: &[SegmentRow<'_>],
-        blobs: bool,
     ) -> OQLResult<Self> {
         if rows.len() > MAX_ROWS {
             return Err(storage_error("typed segment exceeds its row limit"));
@@ -300,9 +281,7 @@ impl TypedSegment {
             let Some(field_type) = schema.fields.get(&field.name) else {
                 continue;
             };
-            let Some(kind) = column_kind(field_type).or(blobs.then_some(KIND_BLOB)) else {
-                continue;
-            };
+            let kind = column_kind(field_type).unwrap_or(KIND_BLOB);
             // Distributed references need a wider physical representation than
             // the single-node ObjRef column. The typed segment is only an
             // accelerator, so omit this field instead of making checkpoint
@@ -325,6 +304,35 @@ impl TypedSegment {
         segment.columns.sort_by_key(|column| column.field_id);
         segment.authoritative = segment.columns.len() == compiled.fields.len();
         Ok(segment)
+    }
+
+    /// [`Self::build_from`], as as many segments, in the order of the
+    /// rows, as it takes for none to hold more than `blob_limit` bytes of
+    /// blob values. A segment is read whole by a scan, and a column has a
+    /// size it cannot pass. A single row is never split.
+    pub(crate) fn build_within(
+        compiled: &CompiledSchema,
+        schema: &Schema,
+        rows: &[SegmentRow<'_>],
+        blob_limit: usize,
+    ) -> OQLResult<Vec<Self>> {
+        let segment = Self::build_from(compiled, schema, rows)?;
+        let blob_bytes: usize = segment
+            .columns
+            .iter()
+            .map(|column| match &column.values {
+                ColumnValues::Blobs { bytes, .. } => bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        if blob_bytes <= blob_limit || rows.len() < 2 {
+            return Ok(vec![segment]);
+        }
+        drop(segment);
+        let (front, back) = rows.split_at(rows.len() / 2);
+        let mut segments = Self::build_within(compiled, schema, front, blob_limit)?;
+        segments.extend(Self::build_within(compiled, schema, back, blob_limit)?);
+        Ok(segments)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -369,7 +377,15 @@ impl TypedSegment {
         self.object_refs.len()
     }
 
+    /// The column of a field that a query can read. A blob column is not
+    /// one: its values are read by decoding their rows.
     pub(crate) fn column(&self, field_id: u16) -> Option<&TypedColumn> {
+        self.any_column(field_id)
+            .filter(|column| !matches!(column.values, ColumnValues::Blobs { .. }))
+    }
+
+    /// The column of a field, of whatever kind.
+    pub(crate) fn any_column(&self, field_id: u16) -> Option<&TypedColumn> {
         self.columns
             .binary_search_by_key(&field_id, |column| column.field_id)
             .ok()
@@ -667,6 +683,12 @@ impl TypedSegment {
         descriptor.format_version >= VERSION_V4
     }
 
+    /// Whether a segment with this header has a blob column: its rows have
+    /// fields that are read only by decoding them.
+    pub(crate) fn has_blob_columns(descriptor: &TypedSegmentDescriptor) -> bool {
+        descriptor.format_version >= VERSION_V6
+    }
+
     /// [`Self::decode_document`], building only the fields in `wanted`.
     pub(crate) fn decode_document_reading(
         &self,
@@ -690,7 +712,7 @@ impl TypedSegment {
                 continue;
             }
             let column = self
-                .column(field.id)
+                .any_column(field.id)
                 .ok_or_else(|| storage_error("authoritative typed segment is missing a field"))?;
             let value = match column.cell(row)? {
                 TypedCell::Missing => continue,
@@ -917,6 +939,11 @@ impl TypedColumn {
     /// How many rows the column covers.
     pub(crate) fn rows(&self) -> usize {
         self.values.len()
+    }
+
+    /// Whether a value of the column may hold a reference to another row.
+    pub(crate) fn holds_references(&self) -> bool {
+        self.is_reference() || matches!(self.values, ColumnValues::Blobs { references: true, .. })
     }
 
     /// Roughly what the column takes in memory.
@@ -1451,7 +1478,7 @@ fn build_column(
             SegmentRow::Stored(stored, at) => {
                 // The cell goes from one column to the other as it is.
                 let column = stored
-                    .column(field_id)
+                    .any_column(field_id)
                     .ok_or_else(|| storage_error("authoritative typed segment is missing a field"))?;
                 match column.cell(*at)? {
                     TypedCell::Missing => push_default(&mut values)?,
@@ -2540,17 +2567,9 @@ mod tests {
         (compiled, schema, rows)
     }
 
-    fn blob_segment(compiled: &CompiledSchema, schema: &Schema, rows: &[(ObjRef, Arc<Document>)]) -> TypedSegment {
-        let rows = rows
-            .iter()
-            .map(|(object_ref, document)| SegmentRow::Document(*object_ref, document.as_ref()))
-            .collect::<Vec<_>>();
-        TypedSegment::build_with_blobs(compiled, schema, &rows).unwrap()
-    }
-
     fn references_held(segment: &TypedSegment, compiled: &CompiledSchema, field: &str) -> bool {
         let id = compiled.fields.iter().find(|known| known.name == field).unwrap().id;
-        match segment.column(id).unwrap().values {
+        match segment.any_column(id).unwrap().values {
             ColumnValues::Blobs { references, .. } => references,
             _ => panic!("{field} is not a blob column"),
         }
@@ -2560,7 +2579,7 @@ mod tests {
     fn a_blob_column_gives_back_the_rows_it_was_built_from() {
         for count in [1, 256, 257, 1_000] {
             let (compiled, schema, rows) = nested_rows(count);
-            let segment = blob_segment(&compiled, &schema, &rows);
+            let segment = TypedSegment::build(&compiled, &schema, &rows).unwrap();
             assert!(segment.authoritative);
             assert!(segment.matches_schema(&compiled, &schema));
             let encoded = segment.encode().unwrap();
@@ -2586,7 +2605,7 @@ mod tests {
             let stored = (0..rows.len())
                 .map(|row| SegmentRow::Stored(&decoded, row))
                 .collect::<Vec<_>>();
-            let copied = TypedSegment::build_with_blobs(&compiled, &schema, &stored).unwrap();
+            let copied = TypedSegment::build_from(&compiled, &schema, &stored).unwrap();
             assert_eq!(copied, segment, "{count} rows copied");
         }
     }
@@ -2595,28 +2614,51 @@ mod tests {
     fn a_blob_column_says_whether_it_holds_a_reference() {
         let (compiled, schema, rows) = nested_rows(2);
         // The first row refers to another from its object; its list is absent.
-        let first = blob_segment(&compiled, &schema, &rows[..1]);
+        let first = TypedSegment::build(&compiled, &schema, &rows[..1]).unwrap();
         assert!(references_held(&first, &compiled, "meta"));
         assert!(!references_held(&first, &compiled, "tags"));
         // The second refers to nothing.
-        let second = blob_segment(&compiled, &schema, &rows[1..]);
+        let second = TypedSegment::build(&compiled, &schema, &rows[1..]).unwrap();
         assert!(!references_held(&second, &compiled, "meta"));
     }
 
     #[test]
-    fn a_segment_takes_blob_columns_only_when_asked_and_refuses_damaged_ones() {
+    fn a_blob_column_is_not_read_by_queries_and_refuses_damage() {
         let (compiled, schema, rows) = nested_rows(600);
-        let without = TypedSegment::build(&compiled, &schema, &rows).unwrap();
-        assert!(!without.authoritative);
-        let encoded = without.encode().unwrap();
-        assert_eq!(TypedSegment::descriptor(&encoded).unwrap().format_version, VERSION_V5);
-
-        let encoded = blob_segment(&compiled, &schema, &rows).encode().unwrap();
+        let segment = TypedSegment::build(&compiled, &schema, &rows).unwrap();
+        for field in &compiled.fields {
+            assert_eq!(segment.column(field.id).is_some(), field.name == "name", "{}", field.name);
+            assert!(segment.any_column(field.id).is_some(), "{}", field.name);
+        }
+        let encoded = segment.encode().unwrap();
         let mut damaged = encoded.clone();
         *damaged.last_mut().unwrap() ^= 0x5a;
         assert!(TypedSegment::decode(&damaged).is_err());
         let read = |at: usize, length: usize| Ok(damaged[HEADER_LEN + at..][..length].to_vec());
         assert!(open_blocks(&damaged).unwrap().block(2, &read).is_err());
+    }
+
+    #[test]
+    fn rows_with_large_values_are_built_into_more_segments() {
+        let (compiled, schema, rows) = nested_rows(600);
+        let given = rows
+            .iter()
+            .map(|(object_ref, document)| SegmentRow::Document(*object_ref, document.as_ref()))
+            .collect::<Vec<_>>();
+        let whole = TypedSegment::build_within(&compiled, &schema, &given, usize::MAX).unwrap();
+        assert_eq!(whole.len(), 1);
+        let split = TypedSegment::build_within(&compiled, &schema, &given, 4_096).unwrap();
+        assert!(split.len() > 1);
+        let mut at = 0;
+        for segment in &split {
+            for row in 0..segment.row_count() {
+                assert_eq!(segment.decode_document(row, &compiled).unwrap(), *rows[at].1);
+                at += 1;
+            }
+        }
+        assert_eq!(at, rows.len());
+        // One row is never split, whatever the limit.
+        assert_eq!(TypedSegment::build_within(&compiled, &schema, &given[..1], 0).unwrap().len(), 1);
     }
 
     #[test]

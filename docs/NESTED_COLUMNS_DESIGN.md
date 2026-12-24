@@ -1,6 +1,6 @@
 # Column segments for rows with nested fields
 
-Status: steps 1 and 2 implemented, steps 3 to 5 proposed. Measured on `0c69d3a`,
+Status: steps 1 to 3 implemented, steps 4 and 5 proposed. Measured on `0c69d3a`,
 2026-12-23.
 
 ## Problem
@@ -128,15 +128,23 @@ compaction, reopen), the reverse index equals the one worked out from all the
 rows (`audit_reverse_references`). Its `mentors` and `stints` fields hold
 references in a list and in the objects of a list.
 
-## Left for step 3
+## What writing blob columns changed
 
-Nothing writes a blob column yet. `build_with_blobs` is the way to make one.
-Before compaction may use it:
+Compaction and the full checkpoint both write them. The full checkpoint has
+to: it leaves out the record of a row already in a column segment, and then
+builds every segment again.
 
-- `derive_reverse_references` and `add_carried_segment_indexes` must follow the
-  rule above.
-- `ProjectedValueRef::from_typed` gives nothing for a blob, and `Column::data`
-  does not expect one. Neither may be handed a segment's blob column.
+- A query reads no blob column: `TypedSegment::column` does not give one, so
+  a filter or a projection that needs the field takes the decoded row. A path
+  into a field, such as `.meta.n`, is read from the row too, not taken as a
+  missing value.
+- A segment is built with at most 64 MiB of blob values; rows with more go
+  into more segments. A segment of fewer than 2,048 rows is rebuilt at each
+  compaction, so rows averaging over 32 KB of blob values are never carried
+  over as they are.
+- A checkpoint releases the decoded copies of rows that move into column
+  segments, but keeps those of rows with a blob column, as it did when they
+  were records.
 - A reference flag is kept when rows are copied from segment to segment, so it
   can say a column holds a reference after the last row with one is gone. That
   costs a decode, nothing else.

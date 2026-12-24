@@ -4757,7 +4757,11 @@ impl StoreCore {
         // mixed/overflow collections retain the precise delta-only fallback.
         let all_collections_complete =
             state.typed_complete_collections.len() == state.collection_ids.len();
-        let (retired_resident_rows, retired_directories) = if all_collections_complete {
+        // A row with a field in a blob column stays decoded when it already
+        // is: a query that reads such a field needs the whole row, and
+        // would decode it again.
+        let keeps_decoded = state.typed_segments.iter().any(|segment| segment.has_blob_columns());
+        let (retired_resident_rows, retired_directories) = if all_collections_complete && !keeps_decoded {
             let retired = state.object_directory.len();
             state.decoded_order.clear();
             let directories = (
@@ -4806,7 +4810,9 @@ impl StoreCore {
                     .map(|compiled| compiled.name.to_string())
                     .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
                 let id = segment.document_id(*row)?;
-                state.object_directory.remove(object_ref);
+                if !segment.has_blob_columns() {
+                    state.object_directory.remove(object_ref);
+                }
                 if let Some(rows) = state.collection_rows.get_mut(&schema) {
                     rows.remove(&id);
                     if rows.is_empty() {
@@ -9230,7 +9236,7 @@ fn add_carried_segment_indexes(
         }
     }
     for field in &compiled.fields {
-        if segment.column(field.id).is_some_and(|column| column.is_reference()) {
+        if segment.any_column(field.id).is_some_and(|column| column.holds_references()) {
             wanted.insert(field.name.clone());
         }
     }
@@ -9320,22 +9326,27 @@ fn flush_compaction_typed_chunk(
             (None, None) => Err(OQLError::storage_error("a compaction row holds no row", None)),
         })
         .collect::<OQLResult<Vec<_>>>()?;
-    let segment = TypedSegment::build_from(compiled, schema, &rows)?;
+    let segments = TypedSegment::build_within(compiled, schema, &rows, SEGMENT_BLOB_LIMIT)?;
     drop(rows);
-    if segment.authoritative {
-        typed_segments.push(&segment.encode()?)?;
-        // A row the pages list as a record is one no longer.
-        for row in chunk.iter().filter(|row| row.in_pages == Some(true)) {
-            gone.push(
-                ids_number,
-                &id_index_key(row.object_ref.collection_id(), row.id()),
-                row.object_ref,
-            )?;
-        }
-    } else {
-        for row in chunk.iter() {
-            note_row_is_record(ids, ids_number, row)?;
-            push_row_record(records, row, compiled)?;
+    let mut taken = 0;
+    for segment in segments {
+        let held = &chunk[taken..taken + segment.row_count()];
+        taken += segment.row_count();
+        if segment.authoritative {
+            typed_segments.push(&segment.encode()?)?;
+            // A row the pages list as a record is one no longer.
+            for row in held.iter().filter(|row| row.in_pages == Some(true)) {
+                gone.push(
+                    ids_number,
+                    &id_index_key(row.object_ref.collection_id(), row.id()),
+                    row.object_ref,
+                )?;
+            }
+        } else {
+            for row in held {
+                note_row_is_record(ids, ids_number, row)?;
+                push_row_record(records, row, compiled)?;
+            }
         }
     }
     chunk.clear();
@@ -9387,6 +9398,30 @@ fn checkpoint_metadata_from_state(state: &State) -> CheckpointMetadata {
         scalar_indexes,
         vector_indexes,
     }
+}
+
+/// The most bytes of blob values a column segment is built with.
+const SEGMENT_BLOB_LIMIT: usize = 64 << 20;
+
+fn push_checkpoint_chunk(
+    compiled: &CompiledSchema,
+    schema: &Schema,
+    chunk: &[(ObjRef, Arc<Document>)],
+    encoded: &mut Vec<Arc<[u8]>>,
+    authoritative_rows: &mut HashSet<ObjRef>,
+) -> OQLResult<()> {
+    use crate::storage_engine::column_segment::SegmentRow;
+    let rows = chunk
+        .iter()
+        .map(|(object_ref, document)| SegmentRow::Document(*object_ref, document.as_ref()))
+        .collect::<Vec<_>>();
+    for segment in TypedSegment::build_within(compiled, schema, &rows, SEGMENT_BLOB_LIMIT)? {
+        if segment.authoritative {
+            authoritative_rows.extend(segment.object_refs.iter().copied());
+        }
+        encoded.push(Arc::from(segment.encode()?));
+    }
+    Ok(())
 }
 
 fn build_typed_checkpoint_segments(
@@ -9447,20 +9482,12 @@ fn build_typed_checkpoint_segments(
             };
             chunk.push((object_ref, document));
             if chunk.len() == TARGET_ROWS {
-                let segment = TypedSegment::build(compiled, schema, &chunk)?;
-                if segment.authoritative {
-                    authoritative_rows.extend(segment.object_refs.iter().copied());
-                }
-                encoded.push(Arc::from(segment.encode()?));
+                push_checkpoint_chunk(compiled, schema, &chunk, &mut encoded, &mut authoritative_rows)?;
                 chunk.clear();
             }
         }
         if !chunk.is_empty() {
-            let segment = TypedSegment::build(compiled, schema, &chunk)?;
-            if segment.authoritative {
-                authoritative_rows.extend(segment.object_refs.iter().copied());
-            }
-            encoded.push(Arc::from(segment.encode()?));
+            push_checkpoint_chunk(compiled, schema, &chunk, &mut encoded, &mut authoritative_rows)?;
         }
     }
     Ok((encoded, authoritative_rows))
@@ -12400,6 +12427,10 @@ fn compile_typed_scan_predicate(
                         .iter()
                         .find(|candidate| candidate.name == *field)
                         .map(|field| field.id);
+                    // A path into a field is read from the decoded row.
+                    if field_id.is_none() && field.contains('.') {
+                        return None;
+                    }
                     if field_id.is_some_and(|field_id| {
                         segments
                             .iter()
@@ -12973,11 +13004,13 @@ fn scan_typed_base_with_row_delta(
             .iter()
             .find(|field| field.name == *name)
             .map(|field| field.id);
-        if field_id.is_some_and(|field_id| {
-            segments
-                .iter()
-                .any(|segment| segment.column(field_id).is_none())
-        }) {
+        if (field_id.is_none() && name.contains('.'))
+            || field_id.is_some_and(|field_id| {
+                segments
+                    .iter()
+                    .any(|segment| segment.column(field_id).is_none())
+            })
+        {
             typed_projection_supported = false;
             break;
         }
@@ -14505,11 +14538,13 @@ impl DocumentStore for RustStore {
                                 .iter()
                                 .find(|field| field.name == *name)
                                 .map(|field| field.id);
-                            if field_id.is_some_and(|field_id| {
-                                segments
-                                    .iter()
-                                    .any(|segment| segment.column(field_id).is_none())
-                            }) {
+                            if (field_id.is_none() && name.contains('.'))
+                                || field_id.is_some_and(|field_id| {
+                                    segments
+                                        .iter()
+                                        .any(|segment| segment.column(field_id).is_none())
+                                })
+                            {
                                 typed_projection_supported = false;
                                 break;
                             }
@@ -15270,7 +15305,12 @@ fn derive_reverse_references(
             }
         }
     }
+    // A row of a column segment is decoded only as far as the columns
+    // that may hold a reference, and then read as any other row is.
     for (segment_index, segment_handle) in state.typed_segments.iter().enumerate() {
+        if !segment_handle.authoritative() {
+            continue;
+        }
         let compiled = state
             .compiled_schemas
             .get(&(
@@ -15278,54 +15318,27 @@ fn derive_reverse_references(
                 segment_handle.schema_version(),
             ))
             .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-        let schema = state
-            .schemas
-            .get(compiled.name.as_str())
-            .ok_or_else(|| OQLError::storage_error("logical schema is missing", None))?;
-        if !schema
-            .fields
-            .values()
-            .any(|field_type| field_type.referenced_schema().is_some())
-        {
-            continue;
-        }
         let segment = segment_handle.load()?;
-        let reference_columns = segment
-            .columns
+        let wanted = compiled
+            .fields
             .iter()
-            .filter(|column| column.is_reference())
-            .map(|column| {
-                let field = compiled
-                    .fields
-                    .iter()
-                    .find(|field| field.id == column.field_id)
-                    .ok_or_else(|| {
-                        OQLError::storage_error(
-                            "typed reference column has no compiled field",
-                            None,
-                        )
-                    })?;
-                Ok((column, field))
+            .filter(|field| {
+                segment
+                    .any_column(field.id)
+                    .is_some_and(|column| column.holds_references())
             })
-            .collect::<OQLResult<Vec<_>>>()?;
-        if reference_columns.is_empty() {
+            .map(|field| field.name.clone())
+            .collect::<HashSet<_>>();
+        if wanted.is_empty() {
             continue;
         }
         for (row, object_ref) in segment.object_refs.iter().copied().enumerate() {
             if state.typed_row_locations.get(&object_ref)? != Some((segment_index, row)) {
                 continue;
             }
-            for (column, field) in &reference_columns {
-                if let TypedCell::Reference(target) = column.cell(row)? {
-                    targets
-                        .entry(target)
-                        .or_default()
-                        .push(ReverseReferenceEntry {
-                            source_schema: compiled.name.to_string(),
-                            source_id: segment.document_ids[row].clone(),
-                            field_path: field.name.clone(),
-                        });
-                }
+            let document = segment.decode_document_reading(row, compiled, Some(&wanted))?;
+            for (field, value) in &document.fields {
+                collect_reference_targets(value, field, &document, &mut targets);
             }
         }
     }
@@ -16648,7 +16661,7 @@ mod tests {
     }
 
     #[test]
-    fn full_checkpoint_stores_scalar_rows_once_and_keeps_nested_rows_as_overflow() {
+    fn full_checkpoint_stores_scalar_and_nested_rows_once() {
         let fs = Arc::new(SimulatedFileSystem::new(120));
         let store = RustStore::new_with_fs("authoritative.owl", 1024 * 1024, fs.clone()).unwrap();
         let scalar_schema = Schema::new(
@@ -16689,34 +16702,13 @@ mod tests {
 
         let state = store.core.state.read().unwrap();
         let image = store.core.checkpoint_image_from_state(&state, 1).unwrap();
-        assert_eq!(
-            image.records.len(),
-            1,
-            "only the nested overflow row should retain OWLR"
-        );
-        assert_eq!(
-            RecordCodec::decode(
-                &image.records[0].1,
-                state
-                    .compiled_schemas
-                    .get(&(
-                        image.records[0].0.collection_id(),
-                        RecordCodec::header(&image.records[0].1)
-                            .unwrap()
-                            .schema_version,
-                    ))
-                    .unwrap()
-            )
-            .unwrap(),
-            nested
-        );
+        assert!(image.records.is_empty(), "no row should need a record");
         let segments = image
             .typed_segments
             .iter()
             .map(|bytes| TypedSegment::decode(bytes).unwrap())
             .collect::<Vec<_>>();
-        assert!(segments.iter().any(|segment| segment.authoritative));
-        assert!(segments.iter().any(|segment| !segment.authoritative));
+        assert!(segments.iter().all(|segment| segment.authoritative));
         drop(state);
 
         store.checkpoint().unwrap();
@@ -16725,13 +16717,13 @@ mod tests {
         let scalar_layout = reopened.storage_layout_stats("logs").unwrap();
         assert_eq!(scalar_layout.typed_authoritative_rows, 1);
         assert_eq!(scalar_layout.row_overflow_rows, 0);
-        // Opening decodes nothing: the nested row is read from its record
-        // when it is first asked for, as the scalar one is from its segment.
+        // Opening decodes nothing: each row is read from its segment when
+        // it is first asked for.
         assert_eq!(scalar_layout.resident_documents, 0);
-        assert_eq!(scalar_layout.lazy_typed_rows, 1);
+        assert_eq!(scalar_layout.lazy_typed_rows, 2);
         let nested_layout = reopened.storage_layout_stats("payloads").unwrap();
-        assert_eq!(nested_layout.typed_authoritative_rows, 0);
-        assert_eq!(nested_layout.row_overflow_rows, 1);
+        assert_eq!(nested_layout.typed_authoritative_rows, 1);
+        assert_eq!(nested_layout.row_overflow_rows, 0);
         assert_eq!(
             reopened
                 .get_document("logs", &"scalar".to_string())
@@ -16740,7 +16732,7 @@ mod tests {
         );
         let materialized_layout = reopened.storage_layout_stats("logs").unwrap();
         assert_eq!(materialized_layout.resident_documents, 1);
-        assert_eq!(materialized_layout.lazy_typed_rows, 0);
+        assert_eq!(materialized_layout.lazy_typed_rows, 1);
         assert_eq!(
             reopened
                 .get_document("payloads", &"nested".to_string())

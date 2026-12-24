@@ -796,6 +796,10 @@ impl TypedSegmentHandle {
         self.descriptor.row_count
     }
 
+    pub(crate) fn has_blob_columns(&self) -> bool {
+        TypedSegment::has_blob_columns(&self.descriptor)
+    }
+
     pub(crate) fn column_count(&self) -> usize {
         self.descriptor.column_count
     }
