@@ -1,6 +1,6 @@
 # Column segments for rows with nested fields
 
-Status: steps 1 to 3 implemented, steps 4 and 5 proposed. Measured on `0c69d3a`,
+Status: all five steps done; results under "Results". Measured on `0c69d3a`,
 2026-12-23.
 
 ## Problem
@@ -183,6 +183,47 @@ not misread; add a test.
 4. Run the workspace tests, `index_variation_test` over 1,000 seeds (its
    `meta` object field then lives in segments), gauntlet and storefront.
 5. Measure load time, size, first single-row read and resident memory.
+
+## Results
+
+`2b616cc` against `e8cc913`, the build before anything wrote blob columns, on
+the Linux machine, 2026-12-24. Gauntlet `scale --people 10000` is 371,012
+rows; storefront at 100,000 orders is 247,048.
+
+| | Before | After |
+|---|---:|---:|
+| Storefront on disk | 99.9 MiB | 59.3 MiB |
+| Gauntlet on disk, compacted | 152 MB | 85 MB |
+| Storefront load | 7.5, 8.4 s | 8.0, 7.9 s |
+| Gauntlet load | 13.7, 17.0 s | 16.0, 15.7 s |
+| Gauntlet first checkpoint after load | 0.14, 0.20 s | 1.27, 1.27 s |
+| Gauntlet compaction | 1.8, 1.9 s | 0.8, 0.9 s |
+| First read of a person by id after opening | 0.136, 0.139 ms | 0.108, 0.108 ms |
+| First read of a task by id after opening | 0.139, 0.142 ms | 0.160, 0.163 ms |
+| Later read of a person by id | 3.7, 3.9 us | 2.7, 2.8 us |
+| Storefront memory after reopening and querying | 430, 460 MiB | 376, 401 MiB |
+| Gauntlet memory held just after loading | 277, 277 MB | 451, 393 MB |
+| Gauntlet most held during loading | 608, 604 MB | 537, 537 MB |
+
+Query times:
+
+- Warm, no storefront or compacted gauntlet query got much worse; the total of
+  the 44 gauntlet medians went from 451 to 443 ms.
+- Reopened, the gauntlet total went from 826 to 515 ms. Queries that read a
+  whole nested collection gained most: `h01` from 91 to 7 ms.
+- Reopened, the first run of a query that reads a few scattered rows is slower:
+  storefront `q01` went from 0.11 to 0.54 ms and `q02` from 0.40 to 2.0 ms,
+  over three runs. Later runs are unchanged. Each row read decodes a block of
+  256 rows with their blobs.
+
+The slower checkpoint is probably a full rewrite, which starts once the data
+written since the base passes half the base's size; the base is now much
+smaller, and the disk size right after it (87 MB against 183 MB) fits. This
+was not confirmed from a trace.
+
+The first read by id comes from a timing added to `gauntlet scale`, the median
+of nine opens with the file cache warm. The reopened query times used a
+temporary switch that closes and opens the database after loading.
 
 ## Not covered
 

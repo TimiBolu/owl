@@ -579,7 +579,14 @@ fn scale(
     let generator = resident_megabytes() - base;
     let mut kept_back: Vec<Row> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
+    let mut task_id: Option<String> = None;
     for table in &mut tables {
+        if table.name == "tasks" {
+            task_id = table.rows.get(table.rows.len() / 2).and_then(|row| match &row[0].1 {
+                Cell::Text(id) => Some(id.clone()),
+                _ => None,
+            });
+        }
         if table.name == "events" && table.rows.len() > 2 * SINGLE_COMMITS {
             kept_back = table.rows.split_off(table.rows.len() - SINGLE_COMMITS);
         }
@@ -680,6 +687,28 @@ fn scale(
     );
 
     drop(owl);
+
+    // One row read by id from a database just opened: the median of nine
+    // opens, for a person and for a task with its work log.
+    for (collection, id) in [("people", ids.get(ids.len() / 2)), ("tasks", task_id.as_ref())] {
+        let Some(id) = id else { continue };
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let owl = Owl::open_with(&path, include_str!("../schema.oql"))?;
+            let started = Instant::now();
+            let row = owl
+                .store()
+                .get_document(collection, id)
+                .map_err(|error| anyhow!("{error}"))?;
+            times.push(started.elapsed().as_secs_f64() * 1e3);
+            if row.is_none() {
+                return Err(anyhow!("{collection} {id} was not found"));
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!("first read of one of {collection:<10} {:>8.3} ms after opening", times[4]);
+    }
+
     held();
     let started = Instant::now();
     let owl = Owl::open_with(&path, include_str!("../schema.oql"))?;
