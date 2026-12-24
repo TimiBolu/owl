@@ -3029,6 +3029,57 @@ impl RustStore {
             .ok_or_else(|| Self::not_open(id))
     }
 
+    /// What the open transaction last did to the document a reference
+    /// names: what it put there, or `Some(None)` when it deleted it. `None`
+    /// when it has not written that document, or there is no transaction.
+    fn own_write(&self, object_ref: ObjRef) -> OQLResult<Option<Option<Document>>> {
+        let Some(id) = self.current_transaction() else {
+            return Ok(None);
+        };
+        let stored = logical_object_identity(
+            &*self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?,
+            object_ref,
+        )?;
+        let active = self
+            .transactions
+            .lock()
+            .map_err(|_| OQLError::generic("transaction lock poisoned"))?;
+        let transaction = active.get(&id).ok_or_else(|| Self::not_open(id))?;
+        if transaction.operations.is_empty() {
+            return Ok(None);
+        }
+        // A document not yet committed is known by the reference promised
+        // to it.
+        let Some((schema, document_id)) = stored.or_else(|| {
+            transaction
+                .reserved
+                .iter()
+                .find(|(_, promised)| **promised == object_ref)
+                .map(|(key, _)| key.clone())
+        }) else {
+            return Ok(None);
+        };
+        Ok(transaction
+            .operations
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
+                WriteOperation::PutDocument(document)
+                    if document.schema == schema && document.id == document_id =>
+                {
+                    Some(Some(document.clone()))
+                }
+                WriteOperation::DeleteDocument {
+                    schema: deleted,
+                    id,
+                } if *deleted == schema && *id == document_id => Some(None),
+                _ => None,
+            }))
+    }
+
     pub fn new<P: AsRef<Path>>(path: P, max_size_bytes: usize) -> OQLResult<Self> {
         Self::new_with_fs(
             path,
@@ -14937,12 +14988,47 @@ impl DocumentStore for RustStore {
         field_path: Option<&str>,
     ) -> OQLResult<Vec<ReverseReferenceEntry>> {
         let lookup_started = Instant::now();
+        // What this transaction has done to each document it has written:
+        // what it last put there, or nothing when it deleted it. With each,
+        // where in the transaction that write came and the reference the
+        // document was promised. The index knows none of this yet.
+        let mut written = HashMap::<(String, DocumentId), (usize, Option<Document>)>::new();
+        for (place, operation) in self.pending_operations()?.into_iter().enumerate() {
+            match operation {
+                WriteOperation::PutDocument(document) => {
+                    let key = (document.schema.to_string(), document.id.clone());
+                    written.insert(key, (place, Some(document)));
+                }
+                WriteOperation::DeleteDocument { schema, id } => {
+                    written.insert((schema, id), (place, None));
+                }
+                _ => {}
+            }
+        }
+        let promised = match self.current_transaction() {
+            Some(id) if !written.is_empty() => self
+                .transactions
+                .lock()
+                .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+                .get(&id)
+                .map(|transaction| transaction.reserved.clone())
+                .unwrap_or_default(),
+            _ => ReservedRefs::new(),
+        };
         let state = self
             .state
             .read()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        let Some(target) = lookup_object_ref(&state, target_schema, target_id)? else {
+        let target_key = (target_schema.to_string(), target_id.clone());
+        if matches!(written.get(&target_key), Some((_, None))) {
             return Ok(Vec::new());
+        }
+        let target = match lookup_object_ref(&state, target_schema, target_id)? {
+            Some(target) => target,
+            None => match promised.get(&target_key) {
+                Some(target) => *target,
+                None => return Ok(Vec::new()),
+            },
         };
         let prefix = target.packed().to_be_bytes().to_vec();
         let end = target
@@ -14957,6 +15043,9 @@ impl DocumentStore for RustStore {
         let index_elapsed = lookup_started.elapsed();
         let posting_count = rows.len();
         let mut references = Vec::with_capacity(rows.len());
+        // The order a committed index would give them in: by field, then by
+        // the source's reference, and as written where it has none yet.
+        let mut order = Vec::new();
         for (key, source) in rows {
             let persisted_path =
                 std::str::from_utf8(key.get(8..).unwrap_or_default()).map_err(|_| {
@@ -14972,11 +15061,55 @@ impl DocumentStore for RustStore {
             if source_schema.is_some_and(|expected| expected != persisted_schema) {
                 continue;
             }
+            // A document this transaction wrote is answered from what it
+            // wrote, not from what the index held.
+            if !written.is_empty() {
+                if written.contains_key(&(persisted_schema.clone(), source_id.clone())) {
+                    continue;
+                }
+                order.push((persisted_path.to_owned(), source.packed(), 0));
+            }
             references.push(ReverseReferenceEntry {
                 source_schema: persisted_schema,
                 source_id,
                 field_path: persisted_path.to_owned(),
             });
+        }
+        if !written.is_empty() {
+            let mut ordered: Vec<_> = order.into_iter().zip(references).collect();
+            let wanted = target.packed().to_be_bytes();
+            for (key, (place, document)) in &written {
+                let Some(document) = document else { continue };
+                if source_schema.is_some_and(|expected| expected != key.0) {
+                    continue;
+                }
+                let at = match lookup_object_ref(&state, &key.0, &key.1)?
+                    .or_else(|| promised.get(key).copied())
+                {
+                    Some(source) => source.packed(),
+                    None => u64::MAX,
+                };
+                for reverse in document_reverse_keys(document) {
+                    let path = std::str::from_utf8(&reverse[8..]).map_err(|_| {
+                        OQLError::storage_error("reverse-reference path is not UTF-8", None)
+                    })?;
+                    if reverse[..8] != wanted
+                        || field_path.is_some_and(|expected| expected != path)
+                    {
+                        continue;
+                    }
+                    ordered.push((
+                        (path.to_owned(), at, *place),
+                        ReverseReferenceEntry {
+                            source_schema: key.0.clone(),
+                            source_id: key.1.clone(),
+                            field_path: path.to_owned(),
+                        },
+                    ));
+                }
+            }
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+            references = ordered.into_iter().map(|(_, entry)| entry).collect();
         }
         tracing::debug!(
             target: "owl_db::storage_engine::reverse_lookup",
@@ -15190,6 +15323,9 @@ impl DocumentStore for RustStore {
         if object_ref.is_null() {
             return Ok(None);
         }
+        if let Some(written) = self.own_write(*object_ref)? {
+            return Ok(written.map(Arc::new));
+        }
         let mut decoded = Vec::new();
         let document = {
             let state = self
@@ -15203,6 +15339,12 @@ impl DocumentStore for RustStore {
     }
 
     fn navigate_references(&self, object_refs: &[ObjRef]) -> OQLResult<Vec<Option<Document>>> {
+        if self.current_transaction().is_some() {
+            return object_refs
+                .iter()
+                .map(|object_ref| self.navigate_reference(object_ref))
+                .collect();
+        }
         let mut decoded = Vec::new();
         let documents = {
             let state = self
@@ -15226,6 +15368,13 @@ impl DocumentStore for RustStore {
         object_ref: &ObjRef,
         fields: &[String],
     ) -> OQLResult<Option<Document>> {
+        if let Some(written) = self.own_write(*object_ref)? {
+            let wanted = fields.iter().cloned().collect::<HashSet<_>>();
+            return Ok(written.map(|mut document| {
+                document.fields.retain(|name, _| wanted.contains(&**name));
+                document
+            }));
+        }
         if !object_is_live(
             &*self
                 .state
@@ -15262,6 +15411,12 @@ impl DocumentStore for RustStore {
     ) -> OQLResult<Vec<Option<Document>>> {
         if object_refs.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.current_transaction().is_some() {
+            return object_refs
+                .iter()
+                .map(|object_ref| self.navigate_reference_projection(object_ref, fields))
+                .collect();
         }
 
         let live = {
