@@ -193,6 +193,29 @@ impl Fields {
         }
     }
 
+    /// The fields `pairs` would make if inserted in turn, taking `pairs`
+    /// and leaving it empty. Rows given the same names in the same order,
+    /// as the rows of a batch are, share `layout` and are not built a name
+    /// at a time.
+    pub fn laid_out_as(pairs: &mut Vec<(String, Value)>, layout: &mut Option<Arc<Shape>>) -> Self {
+        if let Some(shape) = layout {
+            if shape.names.len() == pairs.len()
+                && shape.names.iter().zip(pairs.iter()).all(|(known, (name, _))| known == name)
+            {
+                return Self {
+                    shape: shape.clone(),
+                    values: pairs.drain(..).map(|(_, value)| Some(value)).collect(),
+                };
+            }
+        }
+        let mut fields = Self::with_capacity(pairs.len());
+        for (name, value) in pairs.drain(..) {
+            fields.insert(name, value);
+        }
+        *layout = Some(fields.shape.clone());
+        fields
+    }
+
     /// Fields of a known shape, one value for each of its names.
     pub fn from_shape(shape: Arc<Shape>, values: Vec<Value>) -> Self {
         debug_assert_eq!(shape.names.len(), values.len());

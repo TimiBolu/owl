@@ -13332,9 +13332,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // Get schema once for all documents
         let schema = self.store.get_schema(collection).ok().flatten();
 
-        for row in rows {
-            let mut fields = crate::document::Fields::default();
+        // The names of the last row laid out, and the row in hand.
+        let mut layout = None;
+        let mut pairs = Vec::new();
 
+        for row in rows {
             for field in row {
                 let (name, mut value) = field?;
                 Self::refuse_written_system_time(&name)?;
@@ -13358,8 +13360,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }
                 }
 
-                fields.insert(name, value);
+                pairs.push((name, value));
             }
+            let mut fields = crate::document::Fields::laid_out_as(&mut pairs, &mut layout);
 
             if let Some(ref schema) = schema {
                 self.apply_defaults(schema, &mut fields)?;

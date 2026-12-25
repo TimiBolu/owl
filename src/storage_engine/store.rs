@@ -3894,7 +3894,7 @@ impl RustStore {
                 })?;
                 let mutations = Self::plan_mutations(&state, operations, &reserved)?;
                 let batch = WalBatch { lsn, mutations };
-                Self::validate_batch(&state, &batch)?;
+                let decoded = Self::validate_batch(&state, &batch)?;
                 let payload = bincode::serialize(&batch).map_err(|e| {
                     OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
                 })?;
@@ -3905,7 +3905,7 @@ impl RustStore {
                     ));
                 }
                 self.append_frame_at(&wal, lsn, &payload)?;
-                Self::apply_batch(&mut state, batch)
+                Self::apply_batch(&mut state, batch, decoded)
                     .expect("a validated logged batch must remain applicable");
                 if let Some(id) = transaction {
                     state.conflicts.open.remove(&id);
@@ -4395,7 +4395,7 @@ impl RustStore {
                     None,
                 ));
             }
-            Self::apply_batch(&mut state, batch)?;
+            Self::apply_batch(&mut state, batch, Vec::new())?;
             applied_any = true;
         }
         let lsn = state.committed_lsn;
@@ -7292,23 +7292,26 @@ impl RustStore {
                         None,
                     ));
                 }
-                Self::apply_batch_with_index_mode(&mut state, batch, index_mode)?;
+                Self::apply_batch_with_index_mode(&mut state, batch, index_mode, Vec::new())?;
             }
             valid_len = valid_len.saturating_add(frame_len);
         }
         Ok((state, valid_len))
     }
 
-    fn apply_batch(state: &mut State, batch: WalBatch) -> OQLResult<()> {
-        Self::apply_batch_with_index_mode(state, batch, IndexReplayMode::Maintain)
+    /// `decoded` holds the documents [`Self::validate_batch`] made of the
+    /// batch's records, or nothing when the records are still to be read.
+    fn apply_batch(state: &mut State, batch: WalBatch, decoded: Vec<Document>) -> OQLResult<()> {
+        Self::apply_batch_with_index_mode(state, batch, IndexReplayMode::Maintain, decoded)
     }
 
     fn apply_batch_with_index_mode(
         state: &mut State,
         batch: WalBatch,
         index_mode: IndexReplayMode,
+        decoded: Vec<Document>,
     ) -> OQLResult<()> {
-        Self::apply_mutations(state, batch, index_mode)?;
+        Self::apply_mutations(state, batch, index_mode, decoded)?;
         enforce_decoded_budget(state)
     }
 
@@ -7316,8 +7319,10 @@ impl RustStore {
         state: &mut State,
         batch: WalBatch,
         index_mode: IndexReplayMode,
+        decoded: Vec<Document>,
     ) -> OQLResult<()> {
         let batch_lsn = batch.lsn;
+        let mut decoded = decoded.into_iter();
         for mutation in batch.mutations {
             match mutation {
                 Mutation::PutCompiledSchema(compiled) => {
@@ -7366,7 +7371,10 @@ impl RustStore {
                                 None,
                             )
                         })?;
-                    let document = RecordCodec::decode(&record, compiled)?;
+                    let document = match decoded.next() {
+                        Some(document) => document,
+                        None => RecordCodec::decode(&record, compiled)?,
+                    };
                     let next_object_id =
                         object_ref.object_id().checked_add(1).ok_or_else(|| {
                             OQLError::storage_error("object identifier space exhausted", None)
@@ -7526,7 +7534,10 @@ impl RustStore {
 
     /// Perform every fallible record/catalog check before the WAL durability
     /// boundary without cloning document data or the object directory.
-    fn validate_batch(state: &State, batch: &WalBatch) -> OQLResult<()> {
+    /// Refuse a batch that could not be applied, before it is logged. Gives
+    /// back the document of each record it writes, in order.
+    fn validate_batch(state: &State, batch: &WalBatch) -> OQLResult<Vec<Document>> {
+        let mut decoded = Vec::new();
         let mut compiled_schemas = state.compiled_schemas.clone();
         let mut collection_ids = state.collection_ids.clone();
         for mutation in &batch.mutations {
@@ -7570,7 +7581,7 @@ impl RustStore {
                                 None,
                             )
                         })?;
-                    let _ = RecordCodec::decode(record, compiled)?;
+                    decoded.push(RecordCodec::decode(record, compiled)?);
                     object_ref.object_id().checked_add(1).ok_or_else(|| {
                         OQLError::storage_error("object identifier space exhausted", None)
                     })?;
@@ -7578,7 +7589,7 @@ impl RustStore {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(decoded)
     }
 }
 

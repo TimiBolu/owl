@@ -1,6 +1,7 @@
 use crate::storage_engine::checkpoint::IndexPageBound;
 use crate::storage_engine::object_ref::ObjRefHasher;
 use crate::storage_engine::ObjRef;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
@@ -688,21 +689,20 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
-        if !inner.entries.contains_key(&key) && !inner.tombstones.contains(&key) {
-            let base_postings = inner
-                .base
-                .as_ref()
-                .map(|base| base.search_key(&key))
-                .transpose()?
-                .unwrap_or_default();
-            if !base_postings.is_empty() {
-                inner
-                    .entries
-                    .insert(key.clone(), base_postings.into_iter().collect());
+        let BTreeIndexInner { entries, tombstones, base, .. } = &mut *inner;
+        let postings = match entries.entry(key.clone()) {
+            Entry::Occupied(held) => held.into_mut(),
+            // A key first touched since the checkpoint starts from what the
+            // checkpoint holds for it.
+            Entry::Vacant(place) => {
+                let held = match base {
+                    Some(base) if !tombstones.contains(&key) => base.search_key(&key)?,
+                    _ => Vec::new(),
+                };
+                place.insert(held.into_iter().collect())
             }
-        }
-        inner.tombstones.remove(&key);
-        let postings = inner.entries.entry(key.clone()).or_default();
+        };
+        tombstones.remove(&key);
         if unique && !postings.is_empty() && !postings.contains(&value) {
             return Err("unique index key already belongs to another object".to_string());
         }
