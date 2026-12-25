@@ -2089,6 +2089,21 @@ impl IndexPageBound {
     pub(crate) fn held(&self) -> usize {
         self.held.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Count `bytes` kept by something other than a page, if they fit.
+    pub(crate) fn take(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let most = self.bytes.load(Relaxed);
+        if most > 0 && self.held.load(Relaxed) + bytes > most {
+            return false;
+        }
+        self.held.fetch_add(bytes, Relaxed);
+        true
+    }
+
+    pub(crate) fn give_back(&self, bytes: usize) {
+        self.held.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// About what a decoded page takes in memory.

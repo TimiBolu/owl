@@ -23,7 +23,7 @@ mod store;
 mod vector_index;
 
 pub(crate) use arena::Arena;
-pub use btree::BTreeIndex;
+pub use btree::{referrer_maps_built, set_referrer_maps, BTreeIndex};
 pub use checkpoint::CheckpointInfo;
 pub(crate) use column_segment::{
     BodyReader, ColumnBuilder, ColumnValues, SegmentBlocks, TypedCell, TypedColumn, TypedSegment, TypedSegmentDescriptor,

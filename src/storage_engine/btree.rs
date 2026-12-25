@@ -1,7 +1,70 @@
+use crate::storage_engine::checkpoint::IndexPageBound;
+use crate::storage_engine::object_ref::ObjRefHasher;
 use crate::storage_engine::ObjRef;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasherDefault;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// The rows that refer to each row of one collection through one field.
+pub(crate) type ReferrerMap = HashMap<ObjRef, Postings, BuildHasherDefault<ObjRefHasher>>;
+
+/// A second reading of a reverse reference index, whose keys are a target's
+/// eight bytes and then the field: what one field's keys say about one
+/// collection, found by the target instead of by searching.
+struct FieldMap {
+    collection: u16,
+    field: Box<[u8]>,
+    /// Lookups made of this field while there was no map.
+    asked: AtomicUsize,
+    built: Built,
+}
+
+enum Built {
+    NotYet,
+    /// It would not have fitted the memory allowed.
+    TooLarge,
+    Map {
+        map: ReferrerMap,
+        /// What it was counted as taking, given back when it goes.
+        bytes: usize,
+        bound: Arc<IndexPageBound>,
+    },
+}
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        if let Built::Map { bytes, bound, .. } = self {
+            bound.give_back(*bytes);
+        }
+    }
+}
+
+thread_local! {
+    static REFERRER_MAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static REFERRER_MAPS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Turn the maps off for this thread. For tests and measurements.
+#[doc(hidden)]
+pub fn set_referrer_maps(enabled: bool) {
+    REFERRER_MAPS.with(|current| current.set(enabled));
+}
+
+/// How many maps this thread has built. For tests.
+#[doc(hidden)]
+pub fn referrer_maps_built() -> u64 {
+    REFERRER_MAPS_BUILT.with(std::cell::Cell::get)
+}
+
+/// The collection a reverse reference key's target is in, its target and
+/// its field.
+fn referrer_key(key: &[u8]) -> Option<(u16, ObjRef, &[u8])> {
+    let (target, field) = key.split_first_chunk::<8>()?;
+    let target = ObjRef::new(u64::from_be_bytes(*target));
+    Some((target.collection_id(), target, field))
+}
 
 pub(crate) trait OrderedIndexBase: Send + Sync {
     fn search_key(&self, key: &[u8]) -> Result<Vec<ObjRef>, String>;
@@ -254,6 +317,112 @@ struct BTreeIndexInner {
     tombstones: BTreeSet<Vec<u8>>,
     dirty: BTreeSet<Vec<u8>>,
     base: Option<Arc<dyn OrderedIndexBase>>,
+    /// Empty for every index but the reverse reference index.
+    maps: Vec<FieldMap>,
+}
+
+impl BTreeIndexInner {
+    /// Keep any map of this key's field in step with a change to it.
+    fn map_changed(&mut self, key: &[u8], value: ObjRef, added: bool) {
+        if self.maps.is_empty() {
+            return;
+        }
+        let Some((collection, target, field)) = referrer_key(key) else {
+            return;
+        };
+        for held in &mut self.maps {
+            if held.collection != collection || *held.field != *field {
+                continue;
+            }
+            let Built::Map { map, .. } = &mut held.built else {
+                continue;
+            };
+            if added {
+                map.entry(target).or_default().insert(value);
+            } else if let Some(postings) = map.get_mut(&target) {
+                postings.remove(&value);
+                if postings.is_empty() {
+                    map.remove(&target);
+                }
+            }
+        }
+    }
+
+    /// What the index holds between `start` and `end`, the entries in memory
+    /// over the checkpoint beneath them.
+    fn visit_range(
+        &self,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        visitor: &mut dyn FnMut(&[u8], ObjRef),
+    ) -> Result<(), String> {
+        // The entries in memory are newer than the checkpoint beneath them:
+        // a key held here replaces the checkpointed one, and a tombstone
+        // removes it. The two are walked together, in key order.
+        let mut newer = self
+            .entries
+            .range((start.clone(), end.clone()))
+            .peekable();
+        if let Some(base) = &self.base {
+            base.visit_range(start, end, &mut |key, postings| {
+                while let Some((newer_key, newer_postings)) =
+                    newer.next_if(|(newer_key, _)| newer_key.as_slice() < key)
+                {
+                    for object_ref in newer_postings {
+                        visitor(newer_key, *object_ref);
+                    }
+                }
+                if newer
+                    .peek()
+                    .is_some_and(|(newer_key, _)| newer_key.as_slice() == key)
+                    || self.tombstones.contains(key)
+                {
+                    return;
+                }
+                for object_ref in postings {
+                    visitor(key, *object_ref);
+                }
+            })?;
+        }
+        for (key, postings) in newer {
+            for object_ref in postings {
+                visitor(key, *object_ref);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every target of `collection` and what refers to it through `field`.
+    fn referrers_of_field(&self, collection: u16, field: &[u8]) -> Result<ReferrerMap, String> {
+        let start = Bound::Included(collection.to_be_bytes().to_vec());
+        let end = collection
+            .checked_add(1)
+            .map_or(Bound::Unbounded, |next| Bound::Excluded(next.to_be_bytes().to_vec()));
+        let mut map = ReferrerMap::default();
+        self.visit_range(start, end, &mut |key, row| {
+            if let Some((_, target, held)) = referrer_key(key) {
+                if held == field {
+                    map.entry(target).or_default().insert(row);
+                }
+            }
+        })?;
+        Ok(map)
+    }
+}
+
+/// About what a map takes: an entry and its spare room for each target, and
+/// what its postings hold apart from it.
+fn referrer_map_bytes(map: &ReferrerMap) -> usize {
+    let entry = std::mem::size_of::<(ObjRef, Postings)>() + 1;
+    map.capacity() * entry
+        + map
+            .values()
+            .map(|postings| match postings {
+                Postings::Empty | Postings::One(_) => 0,
+                Postings::Few(list) => list.capacity() * 8,
+                Postings::Many(tree) => tree.len() * 16,
+            })
+            .sum::<usize>()
 }
 
 impl std::fmt::Debug for BTreeIndex {
@@ -292,8 +461,79 @@ impl BTreeIndex {
         let dirty = inner.dirty.clone();
         inner.entries.retain(|key, _| dirty.contains(key));
         inner.tombstones.retain(|key| dirty.contains(key));
+        // The maps stay: a checkpoint moves the postings and does not
+        // change them.
         inner.base = Some(base);
         Ok(())
+    }
+
+    /// Read the map from each row of `collection` to what refers to it
+    /// through `field`. It is built once the lookups made of that field
+    /// pass `worth`, `lookups` of them now among those. `None` while there
+    /// is no map.
+    pub(crate) fn with_referrers<Answer>(
+        &self,
+        collection: u16,
+        field: &[u8],
+        lookups: usize,
+        worth: usize,
+        bound: &Arc<IndexPageBound>,
+        read: impl FnOnce(&ReferrerMap) -> Answer,
+    ) -> Result<Option<Answer>, String> {
+        if !REFERRER_MAPS.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        let held = |held: &FieldMap| held.collection == collection && *held.field == *field;
+        {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| "B-tree read lock poisoned".to_string())?;
+            if let Some(known) = inner.maps.iter().find(|known| held(known)) {
+                match &known.built {
+                    Built::Map { map, .. } => return Ok(Some(read(map))),
+                    Built::TooLarge => return Ok(None),
+                    Built::NotYet => {
+                        let asked = known.asked.fetch_add(lookups, Ordering::Relaxed);
+                        if asked.saturating_add(lookups) <= worth {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| "B-tree write lock poisoned".to_string())?;
+        let at = match inner.maps.iter().position(held) {
+            Some(at) => at,
+            None => {
+                inner.maps.push(FieldMap {
+                    collection,
+                    field: field.into(),
+                    asked: AtomicUsize::new(lookups),
+                    built: Built::NotYet,
+                });
+                inner.maps.len() - 1
+            }
+        };
+        if matches!(inner.maps[at].built, Built::NotYet)
+            && inner.maps[at].asked.load(Ordering::Relaxed) > worth
+        {
+            let map = inner.referrers_of_field(collection, field)?;
+            let bytes = referrer_map_bytes(&map);
+            inner.maps[at].built = if bound.take(bytes) {
+                REFERRER_MAPS_BUILT.with(|built| built.set(built.get() + 1));
+                Built::Map { map, bytes, bound: bound.clone() }
+            } else {
+                Built::TooLarge
+            };
+        }
+        Ok(match &inner.maps[at].built {
+            Built::Map { map, .. } => Some(read(map)),
+            _ => None,
+        })
     }
 
     /// How many keys are held in memory over the base, and roughly what
@@ -326,6 +566,7 @@ impl BTreeIndex {
         inner.entries.clear();
         inner.tombstones.clear();
         inner.dirty.clear();
+        inner.maps.clear();
         Ok(())
     }
 
@@ -338,6 +579,7 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
+        inner.maps.clear();
         inner.entries.remove(&key);
         inner.tombstones.remove(&key);
         match postings {
@@ -465,6 +707,7 @@ impl BTreeIndex {
             return Err("unique index key already belongs to another object".to_string());
         }
         if postings.insert(value) {
+            inner.map_changed(&key, value, true);
             inner.dirty.insert(key);
         }
         Ok(())
@@ -515,6 +758,7 @@ impl BTreeIndex {
             inner.tombstones.insert(key.to_vec());
         }
         if removed {
+            inner.map_changed(key, value, false);
             inner.dirty.insert(key.to_vec());
         }
         Ok(removed)
@@ -584,40 +828,7 @@ impl BTreeIndex {
             .inner
             .read()
             .map_err(|_| "B-tree read lock poisoned".to_string())?;
-        // The entries in memory are newer than the checkpoint beneath them:
-        // a key held here replaces the checkpointed one, and a tombstone
-        // removes it. The two are walked together, in key order.
-        let mut newer = inner
-            .entries
-            .range((start.clone(), end.clone()))
-            .peekable();
-        if let Some(base) = &inner.base {
-            base.visit_range(start, end, &mut |key, postings| {
-                while let Some((newer_key, newer_postings)) =
-                    newer.next_if(|(newer_key, _)| newer_key.as_slice() < key)
-                {
-                    for object_ref in newer_postings {
-                        visitor(newer_key, *object_ref);
-                    }
-                }
-                if newer
-                    .peek()
-                    .is_some_and(|(newer_key, _)| newer_key.as_slice() == key)
-                    || inner.tombstones.contains(key)
-                {
-                    return;
-                }
-                for object_ref in postings {
-                    visitor(key, *object_ref);
-                }
-            })?;
-        }
-        for (key, postings) in newer {
-            for object_ref in postings {
-                visitor(key, *object_ref);
-            }
-        }
-        Ok(())
+        inner.visit_range(start, end, visitor)
     }
 
     pub(crate) fn range_entry_page(

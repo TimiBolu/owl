@@ -13736,16 +13736,36 @@ impl RustStore {
         // The postings under this target, through the wanted field when one
         // is named. The keys are only looked at, never kept.
         let mut rows = Vec::new();
-        state
-            .reverse_reference_index
-            .visit_range(Bound::Included(prefix), end, &mut |key, source| {
-                if field_path.is_none_or(|expected| {
-                    key.get(8..).unwrap_or_default() == expected.as_bytes()
-                }) {
-                    rows.push(source);
-                }
-            })
-            .map_err(|error| OQLError::storage_error(&error, None))?;
+        let mapped = match (field_path, source_schema) {
+            (Some(field), Some(source)) => state
+                .reverse_reference_index
+                .with_referrers(
+                    target.collection_id(),
+                    field.as_bytes(),
+                    1,
+                    lookups_worth_a_map(&state, source),
+                    &state.index_page_limit,
+                    |map| {
+                        if let Some(postings) = map.get(&target) {
+                            rows.extend(postings.iter().copied());
+                        }
+                    },
+                )
+                .map_err(|error| OQLError::storage_error(&error, None))?,
+            _ => None,
+        };
+        if mapped.is_none() {
+            state
+                .reverse_reference_index
+                .visit_range(Bound::Included(prefix), end, &mut |key, source| {
+                    if field_path.is_none_or(|expected| {
+                        key.get(8..).unwrap_or_default() == expected.as_bytes()
+                    }) {
+                        rows.push(source);
+                    }
+                })
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+        }
         let mut found = Vec::with_capacity(rows.len());
         let mut documents = Vec::with_capacity(rows.len());
         // A reference says which collection its document is in, so a
@@ -15326,6 +15346,38 @@ impl DocumentStore for RustStore {
         let Some(collection) = state.collection_ids.get(source).copied() else {
             return Ok(Some(vec![Vec::new(); targets.len()]));
         };
+        // The targets of one walk are rows of one collection.
+        if let (Some(field), Some(first)) = (field, targets.first()) {
+            if targets.iter().all(|target| target.collection_id() == first.collection_id()) {
+                let mapped = state
+                    .reverse_reference_index
+                    .with_referrers(
+                        first.collection_id(),
+                        field.as_bytes(),
+                        targets.len(),
+                        lookups_worth_a_map(&state, source),
+                        &state.index_page_limit,
+                        |map| {
+                            targets
+                                .iter()
+                                .map(|target| {
+                                    map.get(target).map_or_else(Vec::new, |postings| {
+                                        postings
+                                            .iter()
+                                            .copied()
+                                            .filter(|row| row.collection_id() == collection)
+                                            .collect()
+                                    })
+                                })
+                                .collect::<Vec<Vec<ObjRef>>>()
+                        },
+                    )
+                    .map_err(|error| OQLError::storage_error(&error, None))?;
+                if mapped.is_some() {
+                    return Ok(mapped);
+                }
+            }
+        }
         let mut referrers = Vec::with_capacity(targets.len());
         for target in targets {
             let prefix = target.packed().to_be_bytes().to_vec();
@@ -15856,6 +15908,13 @@ fn document_reverse_keys(document: &Document) -> HashSet<Vec<u8>> {
         keys(value, &mut path, &mut output);
     }
     output
+}
+
+/// How many lookups of one field's referrers pay for mapping them all. A
+/// posting costs about a tenth of what a lookup in the map saves, and the
+/// field has about one posting for each row of the referring collection.
+fn lookups_worth_a_map(state: &State, source: &str) -> usize {
+    logical_collection_count(state, source) / 10
 }
 
 fn update_reverse_reference_index(

@@ -1,6 +1,6 @@
 # Faster reverse lookups
 
-Status: step 1 built, step 2 proposed. Figures were taken at `ff3f1df`, 2026-12-25.
+Status: both steps built. Figures were taken at `ff3f1df`, 2026-12-25.
 
 ## Problem
 
@@ -113,6 +113,38 @@ measuring it.
 - **Writes.** One hash map update for each posting added or removed, only for
   maps that exist.
 
+### Step 2, as built
+
+The map is kept inside `BTreeIndex`, one for each target collection and field,
+as proposed. Two things differ. The threshold is a tenth of the rows of the
+referring collection, which is about the field's postings and is known without
+reading them. And the maps a walk may use are those of one target collection,
+which every walk's targets are.
+
+Building takes 30–40 ns a posting with 20,000 of them and 57–72 ns with
+500,000, against 400–900 ns saved by each lookup, so a tenth holds.
+
+Gauntlet, 2,000 people, median of five alternated runs:
+
+| Query | Before, ms | After, ms |
+|---|---|---|
+| `h20` blocked two hops | 7.53 | 3.29 |
+| `h03` deep forward filter | 4.52 | 3.02 |
+| `g06` subtree headcount | 0.354 | 0.251 |
+| `g04` owners or managers | 0.273 | 0.197 |
+| `g20` routes to blockers | 0.684 | 0.494 |
+| `g09` two levels of reports | 0.128 | 0.095 |
+| `h09` outearned managers | 0.265 | 0.203 |
+| `h21` rollup by depth | 0.190 | 0.157 |
+| `g19` budget down the tree | 0.252 | 0.213 |
+
+No query read more than 7% slower, and over all of them the time is down 7%.
+Run once in a fresh process, those above were as fast or faster, except `g09`
+(0.32 ms to 0.37, medians of seven).
+
+Not measured: what the maps add to the cost of a write, and their memory at a
+million targets.
+
 ## What to expect
 
 At most the shares above: 10–36% of those six queries, if a lookup became free.
@@ -142,7 +174,6 @@ process.
 
 ## Open questions
 
-1. Is a tenth the right point to build, once the build is measured?
-2. Object ids are handed out in order within a collection, so the map could be
+1. Object ids are handed out in order within a collection, so the map could be
    a plain array indexed by id. It would be faster and larger where targets are
    sparse. Measure both before choosing.
