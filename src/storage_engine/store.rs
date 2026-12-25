@@ -1353,6 +1353,36 @@ struct PendingTransaction {
     /// References promised to documents this transaction has written, so
     /// that its later writes can point at them before it commits.
     reserved: ReservedRefs,
+    /// Where in `operations` each document was last written, by collection
+    /// and then id, so that reading one does not walk them all.
+    latest: HashMap<String, HashMap<DocumentId, usize>>,
+}
+
+impl PendingTransaction {
+    fn extend(&mut self, operations: Vec<WriteOperation>) {
+        for operation in operations {
+            let written = match &operation {
+                WriteOperation::PutDocument(document) => {
+                    Some((document.schema.to_string(), document.id.clone()))
+                }
+                WriteOperation::DeleteDocument { schema, id } => Some((schema.clone(), id.clone())),
+                _ => None,
+            };
+            if let Some((schema, id)) = written {
+                self.latest.entry(schema).or_default().insert(id, self.operations.len());
+            }
+            self.operations.push(operation);
+        }
+    }
+
+    /// What the transaction last did to a document: what it put there, or
+    /// `Some(None)` when it deleted it.
+    fn last_write(&self, schema: &str, id: &DocumentId) -> Option<Option<&Document>> {
+        match &self.operations[*self.latest.get(schema)?.get(id)?] {
+            WriteOperation::PutDocument(document) => Some(Some(document)),
+            _ => Some(None),
+        }
+    }
 }
 
 /// The reference each not-yet-committed document will be stored under.
@@ -2960,19 +2990,7 @@ impl RustStore {
                 return Ok(Some(*promised));
             }
             // The last thing the transaction did to the document decides.
-            let written = pending.operations.iter().rev().find_map(|operation| match operation {
-                WriteOperation::PutDocument(document)
-                    if document.schema == schema && document.id == *id =>
-                {
-                    Some(true)
-                }
-                WriteOperation::DeleteDocument { schema: deleted, id: deleted_id }
-                    if deleted == schema && deleted_id == id =>
-                {
-                    Some(false)
-                }
-                _ => None,
-            });
+            let written = pending.last_write(schema, id).map(|document| document.is_some());
             if written != Some(true) {
                 return Ok(None);
             }
@@ -3018,6 +3036,8 @@ impl RustStore {
     /// Outside a transaction there is nothing: other transactions' writes
     /// are theirs alone.
     fn pending_operations(&self) -> OQLResult<Vec<WriteOperation>> {
+        // A copy of them all: ask `has_pending_writes` or `pending_write`
+        // where that is enough.
         let Some(id) = self.current_transaction() else {
             return Ok(Vec::new());
         };
@@ -3027,6 +3047,22 @@ impl RustStore {
             .get(&id)
             .map(|transaction| transaction.operations.clone())
             .ok_or_else(|| Self::not_open(id))
+    }
+
+    /// What the open transaction last did to one document, as
+    /// `PendingTransaction::last_write` gives it.
+    fn pending_write(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Option<Document>>> {
+        let Some(transaction) = self.current_transaction() else {
+            return Ok(None);
+        };
+        Ok(self
+            .transactions
+            .lock()
+            .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+            .get(&transaction)
+            .ok_or_else(|| Self::not_open(transaction))?
+            .last_write(schema, id)
+            .map(|document| document.cloned()))
     }
 
     /// What the open transaction last did to the document a reference
@@ -3063,21 +3099,8 @@ impl RustStore {
             return Ok(None);
         };
         Ok(transaction
-            .operations
-            .iter()
-            .rev()
-            .find_map(|operation| match operation {
-                WriteOperation::PutDocument(document)
-                    if document.schema == schema && document.id == document_id =>
-                {
-                    Some(Some(document.clone()))
-                }
-                WriteOperation::DeleteDocument {
-                    schema: deleted,
-                    id,
-                } if *deleted == schema && *id == document_id => Some(None),
-                _ => None,
-            }))
+            .last_write(&schema, &document_id)
+            .map(|document| document.cloned()))
     }
 
     pub fn new<P: AsRef<Path>>(path: P, max_size_bytes: usize) -> OQLResult<Self> {
@@ -6321,7 +6344,6 @@ impl RustStore {
             .map_err(|_| OQLError::generic("transaction lock poisoned"))?
             .get_mut(&id)
             .ok_or_else(|| Self::not_open(id))?
-            .operations
             .extend(operations);
         Ok(())
     }
@@ -13323,7 +13345,7 @@ impl RustStore {
         for_once: bool,
         vectors: bool,
     ) -> OQLResult<Option<(Option<Arc<Vec<Arc<Document>>>>, ColumnBatch)>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         // Held for the whole of this, so that every column is of the same
@@ -13710,7 +13732,7 @@ impl RustStore {
         field_path: Option<&str>,
         read: Option<&HashSet<String>>,
     ) -> OQLResult<Vec<Arc<Document>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(self
                 .scan_referencing_documents(target_schema, target_id, source_schema, field_path)?
                 .into_iter()
@@ -13861,8 +13883,12 @@ impl DocumentStore for RustStore {
     }
 
     fn get_document(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Document>> {
+        // A document the open transaction has written is what it last did.
+        if let Some(written) = self.pending_write(schema, id)? {
+            return Ok(written);
+        }
         let mut decoded = Vec::new();
-        let mut document = {
+        let document = {
             let state = self
                 .state
                 .read()
@@ -13875,22 +13901,6 @@ impl DocumentStore for RustStore {
                 .map(|document| document.as_ref().clone())
         };
         self.keep_decoded(decoded)?;
-        for operation in self.pending_operations()? {
-            match operation {
-                WriteOperation::PutDocument(pending)
-                    if pending.schema == schema && pending.id == *id =>
-                {
-                    document = Some(pending);
-                }
-                WriteOperation::DeleteDocument {
-                    schema: pending_schema,
-                    id: pending_id,
-                } if pending_schema == schema && pending_id == *id => {
-                    document = None;
-                }
-                _ => {}
-            }
-        }
         Ok(document)
     }
 
@@ -14071,7 +14081,7 @@ impl DocumentStore for RustStore {
     }
 
     fn collection_len(&self, schema: &str) -> OQLResult<Option<usize>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -14097,7 +14107,7 @@ impl DocumentStore for RustStore {
         limit: usize,
     ) -> OQLResult<Option<Vec<Document>>> {
         // Uncommitted writes are overlaid by the general route.
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -14158,7 +14168,7 @@ impl DocumentStore for RustStore {
         /// more each time up to this many.
         const CHUNK: usize = 1_024;
         const FIRST_CHUNK: usize = 32;
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let written = |state: &State| state.collection_stamps.get(schema).copied().unwrap_or(0);
@@ -14212,7 +14222,7 @@ impl DocumentStore for RustStore {
     }
 
     fn scan_documents_shared(&self, schema: &str) -> OQLResult<Option<Vec<Arc<Document>>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -14291,7 +14301,7 @@ impl DocumentStore for RustStore {
         // Falling back while a transaction has queued writes preserves the
         // established overlay behavior without duplicating transaction merge
         // logic in the pushed scan.
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
 
@@ -14589,7 +14599,7 @@ impl DocumentStore for RustStore {
         exact: bool,
         compare: Option<usize>,
     ) -> OQLResult<Option<(Vec<(Arc<Document>, f32)>, crate::storage_engine::VectorSearched)>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         // Held throughout: nothing is committed while the index is read,
@@ -14620,7 +14630,7 @@ impl DocumentStore for RustStore {
         among: crate::storage::VectorCandidates<'_>,
     ) -> OQLResult<Option<(Vec<(Arc<Document>, f32)>, crate::storage_engine::VectorSearched)>> {
         use crate::storage::VectorCandidates;
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -14722,7 +14732,7 @@ impl DocumentStore for RustStore {
         fields: &[String],
         batch_rows: usize,
     ) -> OQLResult<Option<Vec<ProjectedRowBatch>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -14985,7 +14995,7 @@ impl DocumentStore for RustStore {
         // Declaring an index that already exists exactly as declared changes
         // nothing. Writing it again would build it afresh in memory beside
         // the copy a checkpoint already holds.
-        if self.pending_operations()?.is_empty() {
+        if !self.has_pending_writes()? {
             let state = self
                 .state
                 .read()
@@ -15336,7 +15346,7 @@ impl DocumentStore for RustStore {
         source: &str,
         field: Option<&str>,
     ) -> OQLResult<Option<Vec<Vec<ObjRef>>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let state = self
@@ -15416,7 +15426,7 @@ impl DocumentStore for RustStore {
         rows: &[ObjRef],
         field: &str,
     ) -> OQLResult<Option<Vec<Option<ObjRef>>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let mut decoded = Vec::new();
@@ -15449,7 +15459,7 @@ impl DocumentStore for RustStore {
         rows: &[ObjRef],
         wanted: Option<&[String]>,
     ) -> OQLResult<Option<Vec<Document>>> {
-        if !self.pending_operations()?.is_empty() {
+        if self.has_pending_writes()? {
             return Ok(None);
         }
         let mut decoded = Vec::new();
