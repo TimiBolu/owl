@@ -1062,6 +1062,23 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Show `visit` each row of `source` that refers to the target through
+    /// `field`, in the order `scan_referencing_documents` gives them, where
+    /// the store holds it: nothing is listed or copied. `false` when the
+    /// store cannot show them all, and whatever was shown is then to be
+    /// disregarded. `field` holds one reference, so no row refers twice.
+    /// `visit` must not read the store.
+    fn visit_referrers(
+        &self,
+        _target_schema: &str,
+        _target_id: &DocumentId,
+        _source: &str,
+        _field: &str,
+        _visit: &mut dyn FnMut(&Document) -> OQLResult<()>,
+    ) -> OQLResult<bool> {
+        Ok(false)
+    }
+
     /// For each of `rows`, the live row its `field` refers to, if any.
     /// `None` when the store cannot say, or a row holds something else there.
     fn walk_references(

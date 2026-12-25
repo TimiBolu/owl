@@ -9407,6 +9407,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         };
 
+        // One aggregate of one field of the rows that refer straight back:
+        // taken where the store holds them.
+        if let ([segment], Some(name), true) = (path, measured, conditions.is_empty()) {
+            if let Some(value) = self.reduce_referrers(row, segment, function, kind, name)? {
+                return Ok(Some(value));
+            }
+        }
+
         // Follow each step from every row reached so far. A step must be a
         // relationship: a stored field of that name is read differently.
         let mut reached: Option<Vec<Arc<Document>>> = None;
@@ -9533,6 +9541,62 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Operation::Exists => Value::Boolean(accumulator.count > 0),
             _ => accumulator.finish(),
         }))
+    }
+
+    /// An aggregate of the field `measured` over the rows that refer to
+    /// `row` through the relationship `name`, without listing or copying
+    /// them. `None` when the relationship is not through one plain
+    /// reference, the field's type does not suit, or the store does not
+    /// hold the rows.
+    fn reduce_referrers(
+        &self,
+        row: &Document,
+        name: &str,
+        function: &str,
+        kind: AggregateKind,
+        measured: &str,
+    ) -> OQLResult<Option<Value>> {
+        if self
+            .schema_of(&row.schema)?
+            .is_none_or(|schema| schema.fields.contains_key(name))
+        {
+            return Ok(None);
+        }
+        let ReverseRelationship::Declared { source, field: Some(field) } =
+            self.reverse_relationship(&row.schema, name)?
+        else {
+            return Ok(None);
+        };
+        let Some(schema) = self.schema_of(&source)? else {
+            return Ok(None);
+        };
+        fn bare(mut field_type: Option<&FieldType>) -> Option<&FieldType> {
+            while let Some(FieldType::Optional(inner)) = field_type {
+                field_type = Some(inner);
+            }
+            field_type
+        }
+        if !matches!(bare(schema.fields.get(&field)), Some(FieldType::Reference(_))) {
+            return Ok(None);
+        }
+        let fits = match bare(schema.fields.get(measured)) {
+            Some(FieldType::Integer | FieldType::Float) => true,
+            Some(FieldType::String | FieldType::DateTime) => matches!(function, "min" | "max"),
+            _ => false,
+        };
+        if !fits {
+            return Ok(None);
+        }
+        let mut accumulator = Accumulator::new(kind);
+        let reader = crate::fields::FieldReader::new(measured);
+        let shown = self.store.visit_referrers(&row.schema, &row.id, &source, &field, &mut |related| {
+            accumulator.push(reader.read(&related.fields).map(ProjectedValueRef::Value))
+        })?;
+        if !shown {
+            return Ok(None);
+        }
+        REDUCTIONS_IN_PLACE_RUN.with(|count| count.set(count.get() + 1));
+        Ok(Some(accumulator.finish()))
     }
 
     /// How many rows are reached from `row` by following each relationship
@@ -19503,6 +19567,7 @@ pub fn selects_in_place_run() -> u64 {
 }
 
 thread_local! {
+    static REDUCTIONS_IN_PLACE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static COLUMN_FOLDS_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -19549,6 +19614,13 @@ thread_local! {
 #[doc(hidden)]
 pub fn reference_counts_run() -> u64 {
     REFERENCE_COUNTS_RUN.with(std::cell::Cell::get)
+}
+
+/// How many aggregates of related rows this thread has taken where the
+/// rows are held; for tests.
+#[doc(hidden)]
+pub fn reductions_in_place_run() -> u64 {
+    REDUCTIONS_IN_PLACE_RUN.with(std::cell::Cell::get)
 }
 
 pub fn column_folds_run() -> u64 {

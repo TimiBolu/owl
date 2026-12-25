@@ -15530,6 +15530,71 @@ impl DocumentStore for RustStore {
         Ok(Some(targets))
     }
 
+    fn visit_referrers(
+        &self,
+        target_schema: &str,
+        target_id: &DocumentId,
+        source: &str,
+        field: &str,
+        visit: &mut dyn FnMut(&Document) -> OQLResult<()>,
+    ) -> OQLResult<bool> {
+        if self.has_pending_writes()? {
+            return Ok(false);
+        }
+        let state = self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let Some(target) = lookup_object_ref(&state, target_schema, target_id)? else {
+            return Ok(true);
+        };
+        let Some(collection) = state.collection_ids.get(source).copied() else {
+            return Ok(true);
+        };
+        let mut shown = Ok(true);
+        let mut show = |row: ObjRef| {
+            if row.collection_id() != collection || !matches!(shown, Ok(true)) {
+                return;
+            }
+            shown = match state.object_directory.get(&row) {
+                Some(document) => visit(document).map(|()| true),
+                None => Ok(false),
+            };
+        };
+        let mapped = state
+            .reverse_reference_index
+            .with_referrers(
+                target.collection_id(),
+                field.as_bytes(),
+                1,
+                lookups_worth_a_map(&state, source),
+                &state.index_page_limit,
+                |map| {
+                    for row in map.get(&target).into_iter().flat_map(|postings| postings.iter()) {
+                        show(*row);
+                    }
+                },
+            )
+            .map_err(|error| OQLError::storage_error(&error, None))?;
+        if mapped.is_none() {
+            let prefix = target.packed().to_be_bytes().to_vec();
+            let end = target
+                .packed()
+                .checked_add(1)
+                .map(|next| Bound::Excluded(next.to_be_bytes().to_vec()))
+                .unwrap_or(Bound::Unbounded);
+            state
+                .reverse_reference_index
+                .visit_range(Bound::Included(prefix), end, &mut |key, row| {
+                    if key.get(8..).unwrap_or_default() == field.as_bytes() {
+                        show(row);
+                    }
+                })
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+        }
+        shown
+    }
+
     fn walk_rows(
         &self,
         rows: &[ObjRef],
