@@ -1449,26 +1449,26 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// `customer`. The second form is the one every shortcut knows. `None` when the
     /// operations are not such a reduction.
     fn reduction_naming(field: &str, operations: &[Operation]) -> Option<Vec<Operation>> {
-        let named = FieldAccess { path: vec![field.to_string()] };
+        let named = || FieldAccess { path: vec![field.to_string()] };
         let itself = |expression: &Expression| {
             matches!(expression, Expression::FieldAccess(access) if access.path.is_empty())
         };
         Some(vec![match operations {
             [Operation::Distinct, Operation::Count] => Operation::AggregateExpr {
                 function: DISTINCT_COUNT.to_string(),
-                input: Expression::FieldAccess(named),
+                input: Expression::FieldAccess(named()),
             },
             [Operation::AggregateExpr { function, input }]
                 if itself(input) && Self::is_aggregate_name(function) =>
             {
                 match function.as_str() {
-                    "sum" => Operation::Sum(named),
-                    "avg" => Operation::Avg(named),
-                    "min" => Operation::Min(named),
-                    "max" => Operation::Max(named),
+                    "sum" => Operation::Sum(named()),
+                    "avg" => Operation::Avg(named()),
+                    "min" => Operation::Min(named()),
+                    "max" => Operation::Max(named()),
                     _ => Operation::AggregateExpr {
                         function: function.clone(),
-                        input: Expression::FieldAccess(named),
+                        input: Expression::FieldAccess(named()),
                     },
                 }
             }
@@ -1478,7 +1478,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 Operation::AggregateExpr {
                     function: function.clone(),
                     input: Expression::ArrayLiteral(vec![
-                        Expression::FieldAccess(named),
+                        Expression::FieldAccess(named()),
                         pair[1].clone(),
                     ]),
                 }
@@ -8691,7 +8691,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         scope_document: &Document,
         path: &[String],
         operations: &[Operation],
-    ) -> OQLResult<Option<Vec<Document>>> {
+    ) -> OQLResult<Option<Vec<Arc<Document>>>> {
         let Some(Operation::Where(block)) = operations.first() else {
             return Ok(None);
         };
@@ -8803,12 +8803,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 by_holder
             }
         };
-        Ok(Some(
-            by_holder
-                .get(&holder.id)
-                .map(|rows| rows.iter().map(|row| row.as_ref().clone()).collect())
-                .unwrap_or_default(),
-        ))
+        Ok(Some(by_holder.get(&holder.id).cloned().unwrap_or_default()))
     }
 
     /// Whether an operation reads the enclosing row by naming its
@@ -8984,6 +8979,18 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             _ => None,
         };
+        // The rows were found by the one equality the filter asks, so
+        // whether there are any, or how many, needs none of them copied.
+        if let (Some(rows), [Operation::Where(block), last @ (Operation::Exists | Operation::Count)]) =
+            (&from_other_side, operations)
+        {
+            if matches!(block.condition, Condition::Comparison { .. }) {
+                return Ok(match last {
+                    Operation::Exists => Value::Boolean(!rows.is_empty()),
+                    _ => Value::Integer(rows.len() as i64),
+                });
+            }
+        }
         let (documents, single) = match source {
             // An operation written with no receiver, evaluated for a group
             // row, applies to that group's rows.
@@ -9108,7 +9115,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 (reached, false)
             }
             Expression::FieldAccess(_) if from_other_side.is_some() => {
-                (from_other_side.unwrap_or_default(), false)
+                let rows = from_other_side.unwrap_or_default();
+                (rows.iter().map(|row| row.as_ref().clone()).collect(), false)
             }
             Expression::FieldAccess(field) if field.path != ["*"] => {
                 // What the operations read of the rows they are given.
@@ -18229,8 +18237,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             rows.first().and_then(|row| Self::ordered_by_calling_row(following, &row.schema))
         {
             let mut keyed = Vec::with_capacity(rows.len());
+            let access = FieldAccess { path: vec![field] };
             for row in rows {
-                let key = self.get_field_value(&row, &FieldAccess { path: vec![field.clone()] })?;
+                let key = self.get_field_value(&row, &access)?;
                 keyed.push((key, row));
             }
             // Where a row without a value sorts is the sort's to decide.
