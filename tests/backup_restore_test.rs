@@ -205,7 +205,7 @@ fn a_backup_taken_during_writes_is_one_moment_of_the_database() {
                 while !stop.load(Ordering::Acquire) {
                     round += 1;
                     let (from, to) = (accounts[round % 3], accounts[(round + 1) % 3]);
-                    store
+                    let transfer = store
                         .in_transaction(1_000, || {
                             executor.execute_query(&parse_oql(&format!(
                                 "accounts.where {{ .id == \"{from}\" }}.update {{ balance: .balance - 7 }}"
@@ -214,8 +214,14 @@ fn a_backup_taken_during_writes_is_one_moment_of_the_database() {
                                 "accounts.where {{ .id == \"{to}\" }}.update {{ balance: .balance + 7 }}"
                             )).unwrap())?;
                             Ok(())
-                        })
-                        .unwrap();
+                        });
+                    // Nothing makes a transfer's turn come: the others can
+                    // get there first every time it is tried. One given up
+                    // on has moved no money, so the worker goes on.
+                    match transfer {
+                        Err(error) if !error.is_transaction_conflict() => panic!("{error}"),
+                        _ => {}
+                    }
                 }
             })
         })
