@@ -142,8 +142,14 @@ No query read more than 7% slower, and over all of them the time is down 7%.
 Run once in a fresh process, those above were as fast or faster, except `g09`
 (0.32 ms to 0.37, medians of seven).
 
-Not measured: what the maps add to the cost of a write, and their memory at a
-million targets.
+What the maps add to a write is within the noise of measuring it. Batches of
+10,000 rows with two mapped reference fields, over 200,000 rows, read 2–9%
+slower for inserts and 1–7% slower for updates in two runs, while two stores
+with no maps differed by up to 8%. Deletes read 5–9% slower, but vary as
+much, and are slow with or without maps: 6 to 7 seconds for 10,000 rows,
+which has not been looked into.
+
+Not measured: the maps' memory at a million targets.
 
 ## What to expect
 
