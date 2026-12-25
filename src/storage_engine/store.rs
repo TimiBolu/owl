@@ -1356,9 +1356,53 @@ struct PendingTransaction {
     /// Where in `operations` each document was last written, by collection
     /// and then id, so that reading one does not walk them all.
     latest: HashMap<String, HashMap<DocumentId, usize>>,
+    /// For each row referred to, where in `operations` the writes are that
+    /// refer to it. Filled in as far as `referring_read` when asked for, so
+    /// a transaction that never asks pays nothing. A write since replaced
+    /// stays listed, and is passed over.
+    referring: HashMap<ObjRef, Vec<usize>>,
+    referring_read: usize,
 }
 
 impl PendingTransaction {
+    /// The documents this transaction last wrote with a reference to
+    /// `target`, with where in the transaction each write came.
+    fn referring_to(&mut self, target: ObjRef) -> Vec<(usize, &Document)> {
+        for place in self.referring_read..self.operations.len() {
+            let WriteOperation::PutDocument(document) = &self.operations[place] else {
+                continue;
+            };
+            for key in document_reverse_keys(document) {
+                let Some((bytes, _)) = key.split_first_chunk::<8>() else {
+                    continue;
+                };
+                let places = self.referring.entry(ObjRef::new(u64::from_be_bytes(*bytes))).or_default();
+                if places.last() != Some(&place) {
+                    places.push(place);
+                }
+            }
+        }
+        self.referring_read = self.operations.len();
+        self.referring
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .filter_map(|&place| match &self.operations[place] {
+                WriteOperation::PutDocument(document)
+                    if self.latest.get(&*document.schema).and_then(|ids| ids.get(&document.id))
+                        == Some(&place) =>
+                {
+                    Some((place, document))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_written(&self, schema: &str, id: &DocumentId) -> bool {
+        self.latest.get(schema).is_some_and(|ids| ids.contains_key(id))
+    }
+
     fn extend(&mut self, operations: Vec<WriteOperation>) {
         for operation in operations {
             let written = match &operation {
@@ -15155,48 +15199,57 @@ impl DocumentStore for RustStore {
         field_path: Option<&str>,
     ) -> OQLResult<Vec<ReverseReferenceEntry>> {
         let lookup_started = Instant::now();
-        // What this transaction has done to each document it has written:
-        // what it last put there, or nothing when it deleted it. With each,
-        // where in the transaction that write came and the reference the
-        // document was promised. The index knows none of this yet.
-        let mut written = HashMap::<(String, DocumentId), (usize, Option<Document>)>::new();
-        for (place, operation) in self.pending_operations()?.into_iter().enumerate() {
-            match operation {
-                WriteOperation::PutDocument(document) => {
-                    let key = (document.schema.to_string(), document.id.clone());
-                    written.insert(key, (place, Some(document)));
-                }
-                WriteOperation::DeleteDocument { schema, id } => {
-                    written.insert((schema, id), (place, None));
-                }
-                _ => {}
-            }
-        }
-        let promised = match self.current_transaction() {
-            Some(id) if !written.is_empty() => self
+        let target_key = (target_schema.to_string(), target_id.clone());
+        let stored = {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            lookup_object_ref(&state, target_schema, target_id)?
+        };
+        // What the open transaction adds, which the index knows none of yet:
+        // the rows it wrote that refer to the target, each with where in the
+        // transaction the write came and the reference it was promised.
+        let mut own = Vec::new();
+        let mut writes = false;
+        let mut target = stored;
+        if let Some(id) = self.current_transaction() {
+            let mut active = self
                 .transactions
                 .lock()
-                .map_err(|_| OQLError::generic("transaction lock poisoned"))?
-                .get(&id)
-                .map(|transaction| transaction.reserved.clone())
-                .unwrap_or_default(),
-            _ => ReservedRefs::new(),
+                .map_err(|_| OQLError::generic("transaction lock poisoned"))?;
+            let transaction = active.get_mut(&id).ok_or_else(|| Self::not_open(id))?;
+            writes = !transaction.latest.is_empty();
+            if matches!(transaction.last_write(target_schema, target_id), Some(None)) {
+                return Ok(Vec::new());
+            }
+            target = target.or_else(|| transaction.reserved.get(&target_key).copied());
+            if let Some(target) = target {
+                let wanted = target.packed().to_be_bytes();
+                for (place, document) in transaction.referring_to(target) {
+                    let schema = document.schema.to_string();
+                    if source_schema.is_some_and(|expected| expected != schema) {
+                        continue;
+                    }
+                    let paths: Vec<Vec<u8>> = document_reverse_keys(document)
+                        .into_iter()
+                        .filter(|key| key[..8] == wanted)
+                        .map(|mut key| key.split_off(8))
+                        .collect();
+                    own.push(((schema, document.id.clone()), place, paths, None));
+                }
+                for (key, _, _, promised) in &mut own {
+                    *promised = transaction.reserved.get(key).copied();
+                }
+            }
+        }
+        let Some(target) = target else {
+            return Ok(Vec::new());
         };
         let state = self
             .state
             .read()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        let target_key = (target_schema.to_string(), target_id.clone());
-        if matches!(written.get(&target_key), Some((_, None))) {
-            return Ok(Vec::new());
-        }
-        let target = match lookup_object_ref(&state, target_schema, target_id)? {
-            Some(target) => target,
-            None => match promised.get(&target_key) {
-                Some(target) => *target,
-                None => return Ok(Vec::new()),
-            },
-        };
         let prefix = target.packed().to_be_bytes().to_vec();
         let end = target
             .packed()
@@ -15228,12 +15281,7 @@ impl DocumentStore for RustStore {
             if source_schema.is_some_and(|expected| expected != persisted_schema) {
                 continue;
             }
-            // A document this transaction wrote is answered from what it
-            // wrote, not from what the index held.
-            if !written.is_empty() {
-                if written.contains_key(&(persisted_schema.clone(), source_id.clone())) {
-                    continue;
-                }
+            if writes {
                 order.push((persisted_path.to_owned(), source.packed(), 0));
             }
             references.push(ReverseReferenceEntry {
@@ -15242,39 +15290,44 @@ impl DocumentStore for RustStore {
                 field_path: persisted_path.to_owned(),
             });
         }
-        if !written.is_empty() {
+        if writes {
             let mut ordered: Vec<_> = order.into_iter().zip(references).collect();
-            let wanted = target.packed().to_be_bytes();
-            for (key, (place, document)) in &written {
-                let Some(document) = document else { continue };
-                if source_schema.is_some_and(|expected| expected != key.0) {
-                    continue;
-                }
-                let at = match lookup_object_ref(&state, &key.0, &key.1)?
-                    .or_else(|| promised.get(key).copied())
-                {
-                    Some(source) => source.packed(),
-                    None => u64::MAX,
-                };
-                for reverse in document_reverse_keys(document) {
-                    let path = std::str::from_utf8(&reverse[8..]).map_err(|_| {
+            let mut added = Vec::new();
+            for (key, place, paths, promised) in own {
+                let source = lookup_object_ref(&state, &key.0, &key.1)?
+                    .or(promised)
+                    .map_or(u64::MAX, |source| source.packed());
+                for path in paths {
+                    let path = String::from_utf8(path).map_err(|_| {
                         OQLError::storage_error("reverse-reference path is not UTF-8", None)
                     })?;
-                    if reverse[..8] != wanted
-                        || field_path.is_some_and(|expected| expected != path)
-                    {
+                    if field_path.is_some_and(|expected| expected != path) {
                         continue;
                     }
-                    ordered.push((
-                        (path.to_owned(), at, *place),
+                    added.push((
+                        (path.clone(), source, place),
                         ReverseReferenceEntry {
                             source_schema: key.0.clone(),
                             source_id: key.1.clone(),
-                            field_path: path.to_owned(),
+                            field_path: path,
                         },
                     ));
                 }
             }
+            drop(state);
+            // A document this transaction wrote is answered from what it
+            // wrote, not from what the index held.
+            if let Some(id) = self.current_transaction() {
+                let active = self
+                    .transactions
+                    .lock()
+                    .map_err(|_| OQLError::generic("transaction lock poisoned"))?;
+                let transaction = active.get(&id).ok_or_else(|| Self::not_open(id))?;
+                ordered.retain(|(_, entry)| {
+                    !transaction.has_written(&entry.source_schema, &entry.source_id)
+                });
+            }
+            ordered.extend(added);
             ordered.sort_by(|a, b| a.0.cmp(&b.0));
             references = ordered.into_iter().map(|(_, entry)| entry).collect();
         }
@@ -15301,35 +15354,23 @@ impl DocumentStore for RustStore {
     }
 
     fn document_exists(&self, schema: &str, id: &DocumentId) -> OQLResult<bool> {
-        let mut exists = {
+        let stored = {
             let state = self
                 .state
                 .read()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             lookup_object_ref(&state, schema, id)?.is_some()
         };
-        let active = self
+        let Some(transaction) = self.current_transaction() else {
+            return Ok(stored);
+        };
+        Ok(self
             .transactions
             .lock()
-            .map_err(|_| OQLError::generic("transaction lock poisoned"))?;
-        let own = self.current_transaction().and_then(|id| active.get(&id));
-        for operation in own.iter().flat_map(|transaction| &transaction.operations) {
-            match operation {
-                WriteOperation::PutDocument(pending)
-                    if pending.schema == schema && pending.id == *id =>
-                {
-                    exists = true;
-                }
-                WriteOperation::DeleteDocument {
-                    schema: pending_schema,
-                    id: pending_id,
-                } if pending_schema == schema && pending_id == id => {
-                    exists = false;
-                }
-                _ => {}
-            }
-        }
-        Ok(exists)
+            .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+            .get(&transaction)
+            .and_then(|own| own.last_write(schema, id))
+            .map_or(stored, |written| written.is_some()))
     }
 
     fn object_ref_of(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<ObjRef>> {
