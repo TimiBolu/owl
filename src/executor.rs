@@ -15779,8 +15779,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 every,
                 paths,
                 None,
-                None,
-            )? {
+                None, None)? {
                 WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
                 return Ok(reached);
             }
@@ -15924,6 +15923,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         paths: bool,
         answer: Option<(Option<&FieldAccess>, &Operation)>,
         mut on_path: Option<&mut KeptOnPath>,
+        carried: Option<&[(String, Carried)]>,
     ) -> OQLResult<Option<Vec<Document>>> {
         let Some(first) = documents.first() else {
             return Ok(None);
@@ -16114,6 +16114,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .map(Some);
         }
 
+        if let Some(carried) = carried {
+            return self.carried_down(documents, &reached, &depths, carried);
+        }
+
         // Each row is read once, however many routes reach it.
         let mut places = HashMap::with_capacity(reached.len());
         let mut unique = Vec::new();
@@ -16144,6 +16148,166 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 .fields
                 .insert(WALK_DEPTH_FIELD.to_string(), Value::Integer(depth));
             result.push(document);
+        }
+        Ok(Some(result))
+    }
+
+    /// What a `select` after a walk asks of each row, when all of it is the
+    /// row's own plain fields, `._depth`, and reductions of `._path` that
+    /// can be had from the row before: `count()`, and `sum`, `avg`, `min`
+    /// or `max` of a field. At least one has to be a reduction.
+    fn carried_by(
+        &self,
+        select: &SelectBlock,
+        collection: &str,
+    ) -> OQLResult<Option<Vec<(String, Carried)>>> {
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
+            return Ok(None);
+        }
+        let Some(schema) = self.schema_of(collection)? else {
+            return Ok(None);
+        };
+        let mut carried: Vec<(String, Carried)> = Vec::with_capacity(select.fields.len());
+        let mut reduces = false;
+        for field in &select.fields {
+            let (name, asked) = match &field.expression {
+                Expression::FieldAccess(access) => {
+                    let [name] = access.path.as_slice() else {
+                        return Ok(None);
+                    };
+                    let asked = if name == WALK_DEPTH_FIELD {
+                        Carried::Depth
+                    } else if schema.fields.contains_key(name) {
+                        Carried::Field(name.clone())
+                    } else {
+                        return Ok(None);
+                    };
+                    (Some(name.clone()), asked)
+                }
+                Expression::CollectionExpression { source, operations } => {
+                    let Expression::FieldAccess(access) = source.as_ref() else {
+                        return Ok(None);
+                    };
+                    let asked = match access.path.as_slice() {
+                        [way] if way == WALK_PATH_FIELD && matches!(operations.as_slice(), [Operation::Count]) => {
+                            Carried::Entries
+                        }
+                        [way, leaf] if way == WALK_PATH_FIELD && schema.fields.contains_key(leaf) => {
+                            let kind = match Self::reduction_naming(leaf, operations).as_deref() {
+                                Some([Operation::Sum(_)]) => AggregateKind::Sum,
+                                Some([Operation::Avg(_)]) => AggregateKind::Avg,
+                                Some([Operation::Min(_)]) => AggregateKind::Min,
+                                Some([Operation::Max(_)]) => AggregateKind::Max,
+                                _ => return Ok(None),
+                            };
+                            Carried::Reduced(kind, leaf.clone())
+                        }
+                        _ => return Ok(None),
+                    };
+                    reduces = true;
+                    (None, asked)
+                }
+                _ => return Ok(None),
+            };
+            let Some(name) = field.alias.clone().or(name) else {
+                return Ok(None);
+            };
+            if carried.iter().any(|(known, _)| *known == name) {
+                return Ok(None);
+            }
+            carried.push((name, asked));
+        }
+        Ok(reduces.then_some(carried))
+    }
+
+    /// The rows a walk reached, shaped as `carried` asks. Each reduction of
+    /// the way to a row is the one of the row before with this row taken
+    /// in, in the order the way has them.
+    fn carried_down(
+        &self,
+        documents: &[Document],
+        reached: &[(crate::document::ObjRef, Came)],
+        depths: &[i64],
+        carried: &[(String, Carried)],
+    ) -> OQLResult<Option<Vec<Document>>> {
+        // A starting row that already has a way behind it, or an origin to
+        // pass on, is for the other route.
+        if documents.iter().any(|document| {
+            document.fields.contains_key(WALK_PATH_FIELD) || document.fields.contains_key(ORIGIN_FIELD)
+        }) {
+            return Ok(None);
+        }
+        let reductions: Vec<(AggregateKind, &str)> = carried
+            .iter()
+            .filter_map(|(_, asked)| match asked {
+                Carried::Reduced(kind, leaf) => Some((*kind, leaf.as_str())),
+                _ => None,
+            })
+            .collect();
+        // `false` when the field holds what the reduction is not taken of
+        // here.
+        let take = |into: &mut [Accumulator], row: &Document| -> bool {
+            into.iter_mut().zip(&reductions).all(|(accumulator, (_, leaf))| {
+                match row.fields.get(*leaf) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::List(_) | Value::Object(_) | Value::Reference(_) | Value::GlobalReference(_)) => false,
+                    Some(value) => accumulator.push(Some(ProjectedValueRef::Value(value))).is_ok(),
+                }
+            })
+        };
+        let fresh: Vec<Accumulator> = reductions.iter().map(|(kind, _)| Accumulator::new(*kind)).collect();
+        let mut starts = Vec::with_capacity(documents.len());
+        for document in documents {
+            let mut accumulators = fresh.clone();
+            if !take(&mut accumulators, document) {
+                return Ok(None);
+            }
+            starts.push(accumulators);
+        }
+        let refs: Vec<_> = reached.iter().map(|(row, _)| *row).collect();
+        let Some(rows) = self.store.walk_rows_shared(&refs)? else {
+            return Ok(None);
+        };
+        // The reductions of every row reached, one after another.
+        let width = reductions.len();
+        let mut running: Vec<Accumulator> = Vec::with_capacity(rows.len() * width);
+        let mut result = Vec::with_capacity(rows.len());
+        for (((_, came), depth), row) in reached.iter().zip(depths).zip(&rows) {
+            let at = running.len();
+            match came {
+                Came::Start(start) => running.extend_from_slice(&starts[*start]),
+                Came::Row(before) => running.extend_from_within(before * width..(before + 1) * width),
+            }
+            if !take(&mut running[at..], row) {
+                return Ok(None);
+            }
+            let mut fields = crate::document::Fields::default();
+            let mut reduced = running[at..].iter();
+            for (name, asked) in carried {
+                let value = match asked {
+                    Carried::Depth => Value::Integer(*depth),
+                    // The starting row and one row for each step.
+                    Carried::Entries => Value::Integer(*depth + 1),
+                    Carried::Field(field) => match row.fields.get(field) {
+                        None => Value::Null,
+                        Some(
+                            value @ (Value::String(_)
+                            | Value::Integer(_)
+                            | Value::Float(_)
+                            | Value::Boolean(_)
+                            | Value::DateTime(_)
+                            | Value::Null),
+                        ) => value.clone(),
+                        Some(_) => return Ok(None),
+                    },
+                    Carried::Reduced(..) => match reduced.next() {
+                        Some(accumulator) => accumulator.clone().finish(),
+                        None => return Ok(None),
+                    },
+                };
+                fields.insert(name.clone(), value);
+            }
+            result.push(row.with_projected_fields(fields));
         }
         Ok(Some(result))
     }
@@ -16189,12 +16353,27 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if let Some((step, _)) = question {
             let limit = limit(self)?;
             let answer = self.walk_by_reference(
-                documents, &path.path, limit, None, *every, false, question, None,
+                documents, &path.path, limit, None, *every, false, question, None, None,
             )?;
             if let Some(answer) = answer {
                 WALKS_ANSWERED_RUN.with(|run| run.set(run.get() + 1));
                 WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
                 return Ok(Some((answer, 1 + usize::from(step.is_some()))));
+            }
+        }
+        // A value carried down the walk, `._path.budget.sum()`, is added to
+        // row by row: no row then holds the way to it.
+        if let (true, [Operation::Select(select), ..]) = (*paths, after) {
+            if let Some(carried) = self.carried_by(select, collection)? {
+                let limit = limit(self)?;
+                let rows = self.walk_by_reference(
+                    documents, &path.path, limit, None, *every, true, None, None, Some(&carried),
+                )?;
+                if let Some(rows) = rows {
+                    WALKS_CARRIED_RUN.with(|run| run.set(run.get() + 1));
+                    WALKS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+                    return Ok(Some((rows, 1)));
+                }
             }
         }
         let Some(mut wanted) = self.fields_read_by_operations(collection, after) else {
@@ -16224,6 +16403,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             *paths,
             None,
             on_path.as_mut(),
+            None,
         )?;
         Ok(rows.map(|rows| {
             WALKS_NARROWED_RUN.with(|run| run.set(run.get() + 1));
@@ -19376,6 +19556,17 @@ pub fn walks_narrowed_run() -> u64 {
     WALKS_NARROWED_RUN.with(std::cell::Cell::get)
 }
 
+/// How many walks this thread has answered by carrying what was asked of
+/// the way down it; for tests.
+#[doc(hidden)]
+pub fn walks_carried_run() -> u64 {
+    WALKS_CARRIED_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static WALKS_CARRIED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// How many walks this thread has taken by reference.
 #[doc(hidden)]
 pub fn walks_by_reference_run() -> u64 {
@@ -19834,6 +20025,7 @@ impl AggregateKind {
 
 /// The running state of one aggregate. Its results must equal what
 /// `aggregate_rows` computes for the same inputs.
+#[derive(Clone)]
 struct Accumulator {
     kind: AggregateKind,
     count: i64,
@@ -20526,6 +20718,16 @@ enum Hop {
         source: String,
         field: Option<String>,
     },
+}
+
+/// What a `select` asks of a row a walk reached, when the way to the row
+/// need not be kept to answer it.
+enum Carried {
+    Depth,
+    /// How many rows are on the way, `._path.count()`.
+    Entries,
+    Field(String),
+    Reduced(AggregateKind, String),
 }
 
 /// Where a walk reached a row from: a starting row, or a row it had reached.

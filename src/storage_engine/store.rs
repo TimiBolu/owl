@@ -15595,6 +15595,28 @@ impl DocumentStore for RustStore {
         shown
     }
 
+    fn walk_rows_shared(&self, rows: &[ObjRef]) -> OQLResult<Option<Vec<Arc<Document>>>> {
+        if self.has_pending_writes()? {
+            return Ok(None);
+        }
+        let mut decoded = Vec::new();
+        let mut documents = Vec::with_capacity(rows.len());
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            for row in rows {
+                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                    return Ok(None);
+                };
+                documents.push(document);
+            }
+        }
+        self.keep_decoded(decoded)?;
+        Ok(Some(documents))
+    }
+
     fn walk_rows(
         &self,
         rows: &[ObjRef],

@@ -1089,6 +1089,15 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The rows themselves, lent where the store holds them. `None` when
+    /// the store cannot give every one of them.
+    fn walk_rows_shared(
+        &self,
+        _rows: &[crate::document::ObjRef],
+    ) -> OQLResult<Option<Vec<std::sync::Arc<Document>>>> {
+        Ok(None)
+    }
+
     /// The rows themselves, with only the fields `wanted` when some are
     /// named. `None` when the store cannot give every one of them.
     fn walk_rows(
