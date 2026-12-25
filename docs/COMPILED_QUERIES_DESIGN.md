@@ -1,6 +1,7 @@
 # Compiled queries
 
-Status: steps 1 and 2 implemented, step 3 only where it paid, the rest proposed. Figures are from gauntlet with 2,000
+Status: steps 1 and 2 implemented, step 3 only where it paid, window selects
+as well, the rest proposed. Figures are from gauntlet with 2,000
 people at `40489bf`, 2026-12-24.
 
 ## Problem
@@ -169,6 +170,20 @@ What did cost was the filters inside grouped aggregates, as in
 `opened_late: where { .closed != null }.count()`, each given to the evaluator
 for every row. Those on fields against constants are now compiled, including
 `contains` on a list of text. `h11` went from 28.5 ms to 19.6 (SQLite 25.7).
+
+### Window selects, as built
+
+The window expressions left over from step 3 were the largest phase of `g12`
+and `g13`: 44–49% of samples. An entry of a `select` over stored rows that
+follows `sort` and `partition_by` is now a closure when it is made of the
+row's fields, `prev` and `next`, a reference's `.id`, `seconds_until`,
+`row_number()`, comparisons, and `so_far().where { .. }.count()`. Entries are
+compiled one at a time, and any other is evaluated as before. A closure reads
+a neighbouring row where it is, so a value that is only compared is not
+copied.
+
+`g12` went from 74 ms to 51 and `g13` from 66 to 52 (SQLite 118 and 88).
+Ranks, the other running reductions and `last(n)` are not compiled.
 
 ## Checks
 

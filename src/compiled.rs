@@ -12,7 +12,9 @@ use crate::parser::{ComparisonOperator, Condition, Expression, Literal, Operatio
 use crate::schema::{FieldType, Schema};
 use crate::storage_engine::ByObjRef;
 use crate::DocumentSystemField;
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Whether a set of fields passes, or `None` to leave it to the evaluator.
@@ -442,5 +444,234 @@ fn count_test<'a>(
             false => Value::Integer(count),
         };
         compare(&answer, &operator, &wanted)
+    }))
+}
+
+/// The rows of a select that follows `sort` and `partition_by`, by where
+/// they are among them.
+pub(crate) trait Window {
+    fn row(&self, at: usize) -> &Document;
+    /// The row's partition, and its place within it.
+    fn place(&self, at: usize) -> (usize, usize);
+    /// A partition's rows, in order.
+    fn members(&self, partition: usize) -> &[usize];
+}
+
+/// What compiling a window's select asks of the query around it.
+pub(crate) struct WindowScope<'a> {
+    /// The schema of the rows.
+    pub schema: Option<Arc<Schema>>,
+    pub literal: &'a dyn Fn(&Literal) -> Value,
+    /// The id of the row a reference leads to, when it leads to one.
+    pub id_of: &'a dyn Fn(&ObjRef) -> Option<Value>,
+    /// Whether an operation names the row it is asked of.
+    pub names_row: &'a dyn Fn(&Operation) -> bool,
+    /// Whether the user has a function of this name.
+    pub user_defined: &'a dyn Fn(&str) -> bool,
+}
+
+/// What an expression gives for the row at a position, or `None` to leave
+/// it to the evaluator. The rows are lent, so a value that is only compared
+/// is not copied.
+pub(crate) type WindowValue<'a> =
+    Box<dyn for<'r> Fn(&'r dyn Window, usize) -> Option<Cow<'r, Value>> + 'a>;
+
+type WindowTest<'a> = Box<dyn Fn(&dyn Window, usize) -> Option<bool> + 'a>;
+
+fn owned<'r>(value: Value) -> Option<Cow<'r, Value>> {
+    Some(Cow::Owned(value))
+}
+
+/// Whether a value is one that two sides are compared by as they are.
+fn scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::String(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::DateTime(_)
+            | Value::Null
+    )
+}
+
+/// An expression of a window's select: fields of the row and of its
+/// neighbours, the id a reference leads to, `seconds_until`, `row_number`,
+/// comparisons, and counts of the rows so far.
+pub(crate) fn window_value<'a>(
+    expression: &Expression,
+    scope: &WindowScope<'a>,
+) -> Option<WindowValue<'a>> {
+    Some(match expression {
+        Expression::Literal(literal) => {
+            let value = (scope.literal)(literal);
+            Box::new(move |_, _| owned(value.clone()))
+        }
+        Expression::FieldAccess(access) => window_field(&access.path, scope)?,
+        Expression::ConditionExpr(condition) => {
+            let test = window_test(condition, scope)?;
+            Box::new(move |window, at| owned(Value::Boolean(test(window, at)?)))
+        }
+        Expression::FunctionCall { name, args } => match (name.as_str(), args.as_slice()) {
+            ("prev" | "next", [of]) if !(scope.user_defined)(name) => {
+                let of = window_value(of, scope)?;
+                let back = name == "prev";
+                Box::new(move |window, at| {
+                    let (partition, place) = window.place(at);
+                    let target = if back { place.checked_sub(1) } else { place.checked_add(1) };
+                    match target.and_then(|target| window.members(partition).get(target)) {
+                        Some(row) => of(window, *row),
+                        None => owned(Value::Null),
+                    }
+                })
+            }
+            ("row_number", []) if !(scope.user_defined)(name) => {
+                Box::new(|window, at| owned(Value::Integer(window.place(at).1 as i64 + 1)))
+            }
+            // A built-in of this name comes before one of the user's.
+            ("seconds_until", [from, to]) => {
+                let from = window_value(from, scope)?;
+                let to = window_value(to, scope)?;
+                Box::new(move |window, at| {
+                    let from = from(window, at)?;
+                    let to = to(window, at)?;
+                    match (&*from, &*to) {
+                        (Value::DateTime(from), Value::DateTime(to)) => {
+                            owned(Value::Integer((*to - *from).num_seconds()))
+                        }
+                        (Value::Null, _) | (_, Value::Null) => owned(Value::Null),
+                        _ => None,
+                    }
+                })
+            }
+            _ => return None,
+        },
+        Expression::CollectionExpression { source, operations } => {
+            if !matches!(source.as_ref(), Expression::Identifier(name) if name == crate::parser::ROWS_SO_FAR)
+            {
+                return None;
+            }
+            count_so_far(operations, scope)?
+        }
+        _ => return None,
+    })
+}
+
+/// `.field`, `.id`, or `.reference.id`.
+fn window_field<'a>(path: &[String], scope: &WindowScope<'a>) -> Option<WindowValue<'a>> {
+    match path {
+        [name] if name == "id" => Some(Box::new(|window, at| {
+            owned(Value::String(window.row(at).id.clone().into()))
+        })),
+        [name] if DocumentSystemField::from_name(name).is_none() => {
+            let declared = scope
+                .schema
+                .as_ref()
+                .is_some_and(|schema| schema.fields.contains_key(name));
+            let reader = FieldReader::new(name);
+            Some(Box::new(move |window, at| match reader.read(&window.row(at).fields) {
+                Some(value) => Some(Cow::Borrowed(value)),
+                None if declared => owned(Value::Null),
+                None => None,
+            }))
+        }
+        [name, id] if id == "id" && DocumentSystemField::from_name(name).is_none() => {
+            let reader = FieldReader::new(name);
+            let id_of = scope.id_of;
+            // Many rows refer to the same one.
+            let known = RefCell::new(ByObjRef::<Value>::default());
+            Some(Box::new(move |window, at| {
+                let Value::Reference(target) = reader.read(&window.row(at).fields)? else {
+                    return None;
+                };
+                if let Some(id) = known.borrow().get(target) {
+                    return owned(id.clone());
+                }
+                let id = id_of(target)?;
+                known.borrow_mut().insert(*target, id.clone());
+                owned(id)
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn window_test<'a>(condition: &Condition, scope: &WindowScope<'a>) -> Option<WindowTest<'a>> {
+    Some(match condition {
+        Condition::Comparison {
+            left,
+            operator,
+            right,
+        } => {
+            let left = window_value(left, scope)?;
+            let right = window_value(right, scope)?;
+            let operator = operator.clone();
+            Box::new(move |window, at| {
+                let left = left(window, at)?;
+                let right = right(window, at)?;
+                (scalar(&left) && scalar(&right))
+                    .then(|| crate::value_semantics::matches(&left, &operator, &right))
+            })
+        }
+        Condition::And(left, right) => {
+            let left = window_test(left, scope)?;
+            let right = window_test(right, scope)?;
+            Box::new(move |window, at| match left(window, at)? {
+                true => right(window, at),
+                false => Some(false),
+            })
+        }
+        Condition::Or(left, right) => {
+            let left = window_test(left, scope)?;
+            let right = window_test(right, scope)?;
+            Box::new(move |window, at| match left(window, at)? {
+                true => Some(true),
+                false => right(window, at),
+            })
+        }
+        Condition::Not(inner) => {
+            let inner = window_test(inner, scope)?;
+            Box::new(move |window, at| inner(window, at).map(|passed| !passed))
+        }
+    })
+}
+
+/// `so_far().where { .. }.count()`, carried from row to row.
+fn count_so_far<'a>(operations: &[Operation], scope: &WindowScope<'a>) -> Option<WindowValue<'a>> {
+    let (Operation::Count, filters) = operations.split_last()? else {
+        return None;
+    };
+    let mut tests = Vec::with_capacity(filters.len());
+    for operation in filters {
+        match operation {
+            Operation::Where(block) if !(scope.names_row)(operation) => {
+                tests.push(window_test(&block.condition, scope)?)
+            }
+            _ => return None,
+        }
+    }
+    // For each partition, how many of its rows have been taken in and how
+    // many of those passed.
+    let running = RefCell::new(HashMap::<usize, (usize, i64)>::new());
+    Some(Box::new(move |window, at| {
+        let (partition, place) = window.place(at);
+        let mut running = running.borrow_mut();
+        let state = running.entry(partition).or_default();
+        // A partition's first row starts it, whatever was counted before.
+        if place == 0 || state.0 > place + 1 {
+            *state = (0, 0);
+        }
+        let members = window.members(partition);
+        'rows: while state.0 <= place {
+            for test in &tests {
+                if !test(window, members[state.0])? {
+                    state.0 += 1;
+                    continue 'rows;
+                }
+            }
+            state.0 += 1;
+            state.1 += 1;
+        }
+        owned(Value::Integer(state.1))
     }))
 }

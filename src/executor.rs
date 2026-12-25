@@ -11955,7 +11955,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // The rows of one frame are shaped, each with the others in reach,
         // and the frame is let go.
         let shape = |rows: Vec<Document>, projected: &mut Vec<Document>| -> OQLResult<()> {
-            self.shape_frame(WindowFrame::new(rows)?, select_block, projected)
+            self.shape_frame(WindowFrame::new(rows)?, select_block, &[], projected)
         };
         let mut documents = documents;
         let mut projected = Vec::with_capacity(documents.len());
@@ -11988,6 +11988,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         &self,
         frame: WindowFrame,
         select_block: &SelectBlock,
+        compiled: &[Option<crate::compiled::WindowValue<'_>>],
         projected: &mut Vec<Document>,
     ) -> OQLResult<()> {
         let frame = std::rc::Rc::new(frame);
@@ -11998,6 +11999,18 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let row = &frame.rows[position];
             frame.position.set(position);
             let fields = match &planned {
+                Some(shape) if !compiled.is_empty() => {
+                    let mut values = Vec::with_capacity(select_block.fields.len());
+                    for (field, compiled) in select_block.fields.iter().zip(compiled) {
+                        let known = compiled.as_ref().and_then(|value| value(&*frame, position));
+                        values.push(match known {
+                            Some(value) => value.into_owned(),
+                            None => self.evaluate_expression(row, &field.expression)?,
+                        });
+                    }
+                    COMPILED_ROWS.with(|count| count.set(count.get() + 1));
+                    crate::document::Fields::from_shape(shape.clone(), values)
+                }
                 Some(shape) => self.select_row_planned(row, select_block, shape)?,
                 None => self.select_row(row, select_block)?,
             };
@@ -12080,17 +12093,43 @@ impl<S: DocumentStore> QueryExecutor<S> {
             numbers.push(number);
         }
         let mut projected = Vec::with_capacity(sorted.len());
+        // The select's entries, turned into closures where they can be.
+        let literal = |literal: &Literal| self.literal_to_value(literal);
+        let id_of = |reference: &ObjRef| {
+            let target = self.referenced_document(reference).ok().flatten()?;
+            Some(Value::String(target.id.clone().into()))
+        };
+        let names_row = |operation: &Operation| Self::operation_names(operation, collection);
+        let user_defined = |name: &str| self.functions.get_user_function(name).is_some();
+        let scope = crate::compiled::WindowScope {
+            schema: self.schema_of(collection)?,
+            literal: &literal,
+            id_of: &id_of,
+            names_row: &names_row,
+            user_defined: &user_defined,
+        };
+        let mut compiled: Vec<Option<crate::compiled::WindowValue<'_>>> = Vec::new();
+        if COMPILED_FILTERS.with(std::cell::Cell::get) && !CallFrame::any_active() {
+            compiled = select_block
+                .fields
+                .iter()
+                .map(|field| crate::compiled::window_value(&field.expression, &scope))
+                .collect();
+            if compiled.iter().all(Option::is_none) {
+                compiled.clear();
+            }
+        }
         // Numbers are given in the order partitions are first met, so they
         // only rise when each partition's rows are together.
         if numbers.is_sorted() {
             let mut rows = sorted.into_iter();
             for run in numbers.chunk_by(|left, right| left == right) {
                 let frame = WindowFrame::over_stored(rows.by_ref().take(run.len()).collect(), run);
-                self.shape_frame(frame, select_block, &mut projected)?;
+                self.shape_frame(frame, select_block, &compiled, &mut projected)?;
             }
         } else {
             let frame = WindowFrame::over_stored(sorted, &numbers);
-            self.shape_frame(frame, select_block, &mut projected)?;
+            self.shape_frame(frame, select_block, &compiled, &mut projected)?;
         }
         SELECTS_IN_PLACE_RUN.with(|count| count.set(count.get() + 1));
         Ok(Some(projected))
@@ -18751,6 +18790,20 @@ struct WindowFrame {
     together: std::cell::RefCell<HashMap<usize, Arc<Vec<Document>>>>,
     /// What each aggregate gave for each partition, per call.
     totals: std::cell::RefCell<HashMap<(usize, usize), Value>>,
+}
+
+impl crate::compiled::Window for WindowFrame {
+    fn row(&self, at: usize) -> &Document {
+        &self.rows[at]
+    }
+
+    fn place(&self, at: usize) -> (usize, usize) {
+        self.place[at]
+    }
+
+    fn members(&self, partition: usize) -> &[usize] {
+        &self.members[partition]
+    }
 }
 
 /// The rows a frame reaches: the query's own, or the stored rows where they
