@@ -9332,6 +9332,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if row.fields.contains_key(&path[0]) {
             return Ok(None);
         }
+        // How many there are, with nothing asked of them, is in the index:
+        // no related row need be read.
+        if conditions.is_empty() && measured.is_none() {
+            if let Some(count) = self.count_referrers(row, path)? {
+                return Ok(Some(match last {
+                    Operation::Exists => Value::Boolean(count > 0),
+                    _ => Value::Integer(count as i64),
+                }));
+            }
+        }
         let Some(kind) = AggregateKind::named(function, measured.is_none()) else {
             return Ok(None);
         };
@@ -9462,6 +9472,44 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Operation::Exists => Value::Boolean(accumulator.count > 0),
             _ => accumulator.finish(),
         }))
+    }
+
+    /// How many rows are reached from `row` by following each relationship
+    /// of `path` backwards, counted from their references alone. `None` when
+    /// a step is not a relationship or the store cannot say.
+    fn count_referrers(&self, row: &Document, path: &[String]) -> OQLResult<Option<usize>> {
+        let mut collection = row.schema.to_string();
+        let mut reached = Vec::new();
+        for (step, segment) in path.iter().enumerate() {
+            // A declared field is read as itself, and no row holds a field
+            // its schema does not declare.
+            if DocumentSystemField::from_name(segment).is_some()
+                || !self
+                    .schema_of(&collection)?
+                    .is_some_and(|schema| !schema.fields.contains_key(segment))
+            {
+                return Ok(None);
+            }
+            let ReverseRelationship::Declared { source, field } =
+                self.reverse_relationship(&collection, segment)?
+            else {
+                return Ok(None);
+            };
+            if step == 0 {
+                let Some(at) = self.store.object_ref_of(&collection, &row.id)? else {
+                    return Ok(None);
+                };
+                reached.push(at);
+            }
+            let Some(referrers) = self.store.walk_referrers(&reached, &source, field.as_deref())?
+            else {
+                return Ok(None);
+            };
+            reached = referrers.into_iter().flatten().collect();
+            collection = source;
+        }
+        REFERENCE_COUNTS_RUN.with(|count| count.set(count.get() + 1));
+        Ok(Some(reached.len()))
     }
 
     /// Count, or aggregate one field of, the documents that refer to each
@@ -10155,10 +10203,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
     /// Decide what an absent name on a stored row means.
     fn reverse_relationship(&self, schema: &str, name: &str) -> OQLResult<ReverseRelationship> {
-        let key = (schema.to_string(), name.to_string());
-        if let Some(known) =
-            STATEMENT.with(|scope| scope.borrow().reverse_relationships.get(&key).cloned())
-        {
+        if let Some(known) = STATEMENT.with(|scope| {
+            scope
+                .borrow()
+                .reverse_relationships
+                .get(schema)
+                .and_then(|names| names.get(name))
+                .cloned()
+        }) {
             return Ok(known);
         }
         let relationship = self.resolve_reverse_relationship(schema, name)?;
@@ -10167,7 +10219,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 scope
                     .borrow_mut()
                     .reverse_relationships
-                    .insert(key, relationship.clone())
+                    .entry(schema.to_string())
+                    .or_default()
+                    .insert(name.to_string(), relationship.clone())
             });
         }
         Ok(relationship)
@@ -19421,6 +19475,17 @@ pub fn index_order_plans_made() -> u64 {
     PLANS_MADE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static REFERENCE_COUNTS_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has counted related rows from their
+/// references. For tests.
+#[doc(hidden)]
+pub fn reference_counts_run() -> u64 {
+    REFERENCE_COUNTS_RUN.with(std::cell::Cell::get)
+}
+
 pub fn column_folds_run() -> u64 {
     COLUMN_FOLDS_RUN.with(std::cell::Cell::get)
 }
@@ -19878,7 +19943,8 @@ struct StatementScope {
     group_rows: HashMap<String, Arc<Vec<Document>>>,
     /// Documents reached through a reference.
     referenced: crate::storage_engine::ByObjRef<Option<Arc<Document>>>,
-    reverse_relationships: HashMap<(String, String), ReverseRelationship>,
+    /// By the collection asked from, then the name.
+    reverse_relationships: HashMap<String, HashMap<String, ReverseRelationship>>,
     /// Per relationship and filter: how many referring documents each
     /// document has.
     related_counts: HashMap<Arc<str>, RelatedCounts>,
