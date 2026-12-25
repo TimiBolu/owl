@@ -342,6 +342,10 @@ cargo test --lib storage_engine
 cargo test --test oql_language_conformance_test --test oql_dual_representation_test
 ```
 
+For a faster server and `owl-admin`, `tools/pgo_build.sh` builds them guided by
+a profile recorded from the gauntlet and the storefront, into
+`target/pgo/release`. It needs `rustup component add llvm-tools` once.
+
 The focused storage invariant tests and the OQL conformance suites are the
 release gate. The wider historical
 test suite contains known failures in experimental features (distributed,
