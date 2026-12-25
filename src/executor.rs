@@ -2364,6 +2364,44 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             }
         }
+        // A sort by id alone that is cut to a few rows: the rows come in
+        // order of id, so they are read a bounded number at a time and the
+        // reading stops once enough have passed the filter. Without this
+        // every row would be listed and sorted, however early the first few
+        // pass.
+        let first_by_id = || -> OQLResult<Option<(Vec<Document>, usize)>> {
+            let Some((_, offset, limit, taken)) = cut else {
+                return Ok(None);
+            };
+            let wanted_rows = offset.saturating_add(limit);
+            let mut kept = Vec::new();
+            let mut passed = 0usize;
+            let shown = self.store.scan_documents_in_chunks(&query.collection, wanted.as_deref(), &mut |rows| {
+                for row in rows {
+                    if passed >= wanted_rows {
+                        return Ok(false);
+                    }
+                    if passes(row)? {
+                        if passed >= offset {
+                            kept.push(keep(row));
+                        }
+                        passed += 1;
+                    }
+                }
+                Ok(passed < wanted_rows)
+            })?;
+            Ok(shown.map(|_| (kept, filters + taken)))
+        };
+        // Where no filter can be decided from a column and one is costly,
+        // that reading is the way even when the store holds every row.
+        if cut.is_some_and(|(sort, ..)| Self::sorts_by_id(sort))
+            && prepared.iter().all(|(_, plain, _, _)| plain.is_none())
+            && conditions.iter().any(|condition| Self::condition_is_nested(condition))
+        {
+            if let Some(answer) = first_by_id()? {
+                return Ok(Some(answer));
+            }
+        }
         // The parts of the filter that are a field against a constant are
         // decided from the fields' columns, a pass over each, and only the
         // rows they leave are read for anything else.
@@ -2494,36 +2532,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     // number at a time and the reading stops once enough
                     // have passed the filter. Without this every row would
                     // be read and judged, however early the first few pass.
-                    None if cut.is_some_and(|(sort, ..)| {
-                        matches!(
-                            sort.fields.as_slice(),
-                            [key] if matches!(key.direction, crate::parser::SortDirection::Asc)
-                                && matches!(&key.expression, Expression::FieldAccess(field) if field.path == ["id"])
-                        )
-                    }) =>
-                    {
-                        let (_, offset, limit, taken) = cut.expect("checked just above");
-                        let wanted_rows = offset.saturating_add(limit);
-                        let mut kept = Vec::new();
-                        let mut passed = 0usize;
-                        let shown = self.store.scan_documents_in_chunks(&query.collection, wanted.as_deref(), &mut |rows| {
-                            for row in rows {
-                                if passed >= wanted_rows {
-                                    return Ok(false);
-                                }
-                                if passes(row)? {
-                                    if passed >= offset {
-                                        kept.push(keep(row));
-                                    }
-                                    passed += 1;
-                                }
-                            }
-                            Ok(passed < wanted_rows)
-                        })?;
-                        if shown.is_none() {
-                            return Ok(None);
-                        }
-                        return Ok(Some((kept, filters + taken)));
+                    None if cut.is_some_and(|(sort, ..)| Self::sorts_by_id(sort)) => {
+                        return first_by_id();
                     }
                     None if matches!((next, operations.get(filters + 1)), (Some(Operation::Count), None)) => {
                         let mut count = 0usize;
@@ -2669,6 +2679,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 Ok(Some((kept, filters)))
             }
         }
+    }
+
+    /// Whether a sort is `.id.asc` and nothing else, the order in which a
+    /// collection's rows are listed.
+    fn sorts_by_id(sort: &SortBlock) -> bool {
+        matches!(
+            sort.fields.as_slice(),
+            [key] if matches!(key.direction, crate::parser::SortDirection::Asc)
+                && matches!(&key.expression, Expression::FieldAccess(field) if field.path == ["id"])
+        )
     }
 
     /// Whether a condition runs a query or walks a collection for each row

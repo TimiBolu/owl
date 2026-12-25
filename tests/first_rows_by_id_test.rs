@@ -4,7 +4,7 @@
 //! one or written since.
 
 use owl_db::storage::RustStore;
-use owl_db::{parse_oql, Document, QueryExecutor, Value};
+use owl_db::{execute_oql_file, parse_oql, parse_oql_file, Document, QueryExecutor, Value};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -85,4 +85,43 @@ fn a_related_row_keeps_its_own_times() {
         format!("{related:?}").contains(&format!("{written:?}")),
         "written {written:?}, read through the relationship {related:?}"
     );
+}
+
+/// A filter that asks about related rows is read the same way, even with
+/// every row held: in order of id, until enough have passed.
+#[test]
+fn a_costly_filter_stops_once_enough_rows_pass() {
+    let home = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(home.path().join("nested.owl"), 64 << 20).unwrap());
+    let executor = QueryExecutor::new_with_real_clock(store.clone());
+    let schema = parse_oql_file(
+        "schema owners { id: String, n: Integer }\nschema pets { owner: Ref(owners) as pets, age: Integer }",
+    )
+    .unwrap();
+    let report = execute_oql_file(&schema, &executor).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    for number in 0..1_500 {
+        run(&executor, &format!(r#"owners.insert {{ id: "o{number:05}", n: {number} }}"#));
+    }
+    // Owners 3, 10 and every one from 1200 have a pet older than themselves.
+    for number in (0..1_500).filter(|number| [3, 10].contains(number) || *number >= 1_200) {
+        run(
+            &executor,
+            &format!(r#"pets.insert {{ owner: "o{number:05}", age: {} }}"#, number + 1),
+        );
+    }
+    let query = "owners.where { .pets.max(.age) > .n }.sort { .id.asc }";
+    let named = |numbers: &[usize]| -> Vec<String> {
+        numbers.iter().map(|number| format!("o{number:05}")).collect()
+    };
+    let check = || {
+        assert_eq!(ids(&run(&executor, &format!("{query}.limit(4)"))), named(&[3, 10, 1200, 1201]));
+        assert_eq!(ids(&run(&executor, &format!("{query}.offset(2).limit(2)"))), named(&[1200, 1201]));
+        assert_eq!(ids(&run(&executor, &format!("{query}.limit(5000)"))).len(), 302);
+    };
+    check();
+    store.checkpoint().unwrap();
+    check();
+    store.compact().unwrap();
+    check();
 }

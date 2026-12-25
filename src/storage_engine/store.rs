@@ -13785,7 +13785,7 @@ impl RustStore {
         target_id: &DocumentId,
         source_schema: Option<&str>,
         field_path: Option<&str>,
-        read: Option<&HashSet<String>>,
+        read: Option<&[String]>,
     ) -> OQLResult<Vec<Arc<Document>>> {
         if self.has_pending_writes()? {
             return Ok(self
@@ -13854,6 +13854,9 @@ impl RustStore {
             },
             None => None,
         };
+        // The set of names a partial decode asks by, made for the first
+        // row that needs it: rows held decoded need none.
+        let mut names: Option<HashSet<String>> = None;
         for source in rows {
             if wanted_collection.is_some_and(|collection| collection != source.collection_id()) {
                 continue;
@@ -13877,7 +13880,8 @@ impl RustStore {
                     match live_record(&state, source)? {
                         Some(record) => {
                             let compiled = schema_of_record(&state, source, &record)?;
-                            Some(Arc::new(RecordCodec::decode_projection(&record, compiled, Some(read))?))
+                            let names = names.get_or_insert_with(|| read.iter().cloned().collect());
+                            Some(Arc::new(RecordCodec::decode_projection(&record, compiled, Some(names))?))
                         }
                         None => None,
                     }
@@ -14227,18 +14231,38 @@ impl DocumentStore for RustStore {
             return Ok(None);
         }
         let written = |state: &State| state.collection_stamps.get(schema).copied().unwrap_or(0);
-        let (object_refs, stamp) = {
+        // Rows are listed only as far as they are likely to be read, and
+        // listed further if the reading goes on: a caller that stops early
+        // does not pay for the whole collection.
+        let mut most = FIRST_CHUNK * 8;
+        let (mut object_refs, stamp) = {
             let state = self
                 .state
                 .read()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            (logical_collection_object_refs(&state, schema)?, written(&state))
+            (first_collection_object_refs(&state, schema, most)?, written(&state))
         };
-        let mut remaining = object_refs.as_slice();
+        let mut done = 0usize;
         let mut size = FIRST_CHUNK;
-        while !remaining.is_empty() {
-            let (chunk, rest) = remaining.split_at(size.min(remaining.len()));
-            remaining = rest;
+        loop {
+            // Fewer than were asked for is all there are.
+            if done + size > object_refs.len() && object_refs.len() >= most {
+                most = most.saturating_mul(8);
+                let state = self
+                    .state
+                    .read()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                if written(&state) != stamp {
+                    return Ok(None);
+                }
+                object_refs = first_collection_object_refs(&state, schema, most)?;
+                continue;
+            }
+            if done == object_refs.len() {
+                break;
+            }
+            let chunk = &object_refs[done..object_refs.len().min(done + size)];
+            done += chunk.len();
             size = (size * 2).min(CHUNK);
             // The state is read for one chunk and let go before the
             // documents are shown, since what is done with them may read
@@ -15556,8 +15580,7 @@ impl DocumentStore for RustStore {
         field_path: Option<&str>,
         read: &[String],
     ) -> OQLResult<Vec<Arc<Document>>> {
-        let read: HashSet<String> = read.iter().cloned().collect();
-        self.referencing_documents(target_schema, target_id, source_schema, field_path, Some(&read))
+        self.referencing_documents(target_schema, target_id, source_schema, field_path, Some(read))
     }
 
 
