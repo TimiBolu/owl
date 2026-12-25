@@ -3941,6 +3941,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 (Shape::Terminal(function.clone()), 1)
             }
             [Operation::GroupBy(group), after @ ..] => {
+                plan.statistics = STATISTICS
+                    .iter()
+                    .map(|(name, _, _)| *name)
+                    .filter(|name| {
+                        self.functions.get_user_function(name).is_some_and(|function| function.library)
+                    })
+                    .collect();
                 // The names a group row answers to, as `group_by` assigns
                 // them: later assignments of a name win, except that a
                 // path's last segment never displaces an earlier name.
@@ -4493,6 +4500,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             })
             .collect::<OQLResult<_>>()?;
         ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        if ordered.iter().any(|(_, group)| group.accumulators.iter().any(|one| one.declined)) {
+            return Ok(None);
+        }
 
         let mut documents = Vec::with_capacity(ordered.len());
         for (index, (_, group)) in ordered.into_iter().enumerate() {
@@ -4921,6 +4931,29 @@ impl<S: DocumentStore> QueryExecutor<S> {
         expression: &Expression,
     ) -> Option<usize> {
         let aggregate = match expression {
+            Expression::FunctionCall { name, args } if plan.statistics.contains(&name.as_str()) => {
+                // One plain field declared a number: a row holds a number
+                // there or nothing, which is all the definition skips.
+                let [Expression::FieldAccess(FieldAccess { path })] = args.as_slice() else {
+                    return None;
+                };
+                let [field] = path.as_slice() else {
+                    return None;
+                };
+                let mut declared = schema.fields.get(field);
+                while let Some(FieldType::Optional(inner)) = declared {
+                    declared = Some(inner);
+                }
+                if !matches!(declared, Some(FieldType::Integer | FieldType::Float)) {
+                    return None;
+                }
+                let &(_, whole, root) = STATISTICS.iter().find(|(known, _, _)| known == name)?;
+                FoldAggregate {
+                    kind: AggregateKind::Spread { whole, root },
+                    input: plan.input(schema, path)?,
+                    filters: Vec::new(),
+                }
+            }
             Expression::FunctionCall { name, args } => {
                 let input = match Self::aggregate_input(name, args).ok()?? {
                     AggregateInput::AllRows => RowInput::Rows,
@@ -19576,6 +19609,9 @@ struct FoldPlan {
     aggregates: Vec<FoldAggregate>,
     outputs: Vec<(String, FoldOutput)>,
     having: Option<FoldCondition>,
+    /// The names in [`STATISTICS`] that are still the library's own, and so
+    /// may be computed here.
+    statistics: Vec<&'static str>,
     /// How many `RowInput::Through` inputs there are.
     memos: usize,
 }
@@ -19676,7 +19712,19 @@ enum AggregateKind {
     Avg,
     Min,
     Max,
+    /// `variance` and `stddev` of a number field, over a sample or, `whole`,
+    /// over all of it; `root` for the two standard deviations.
+    Spread { whole: bool, root: bool },
 }
+
+/// The standard library's statistics that a fold computes, with what
+/// [`AggregateKind::Spread`] is for each.
+const STATISTICS: [(&str, bool, bool); 4] = [
+    ("variance", false, false),
+    ("stddev", false, true),
+    ("variance_pop", true, false),
+    ("stddev_pop", true, true),
+];
 
 impl AggregateKind {
     fn named(function: &str, counts_rows: bool) -> Option<Self> {
@@ -19701,6 +19749,11 @@ struct Accumulator {
     float_sum: f64,
     has_float: bool,
     extreme: Option<Value>,
+    /// The values of a `Spread`, which needs their mean before it can use them.
+    numbers: Vec<f64>,
+    /// A `Spread` met something the library's definition has to judge: the
+    /// whole query is for the general way.
+    declined: bool,
 }
 
 impl Accumulator {
@@ -19712,6 +19765,8 @@ impl Accumulator {
             float_sum: 0.0,
             has_float: false,
             extreme: None,
+            numbers: Vec::new(),
+            declined: false,
         }
     }
 
@@ -19730,6 +19785,20 @@ impl Accumulator {
             _ => None,
         };
         match self.kind {
+            AggregateKind::Spread { .. } => match number {
+                Some(Ok(integer)) => match self.integer_sum.checked_add(integer) {
+                    Some(sum) => {
+                        self.integer_sum = sum;
+                        self.numbers.push(integer as f64);
+                    }
+                    None => self.declined = true,
+                },
+                Some(Err(float)) => {
+                    self.float_sum += float;
+                    self.numbers.push(float);
+                }
+                None => self.declined = true,
+            },
             AggregateKind::Rows => self.count += 1,
             AggregateKind::NonNull => self.count += 1,
             AggregateKind::Sum => match number {
@@ -19823,6 +19892,21 @@ impl Accumulator {
                 }
             }
             AggregateKind::Min | AggregateKind::Max => self.extreme.unwrap_or(Value::Null),
+            // In the order of `library_statistic`, so that the rounding is
+            // its rounding.
+            AggregateKind::Spread { whole, root } => {
+                let count = self.numbers.len();
+                if count < if whole { 1 } else { 2 } {
+                    return Value::Null;
+                }
+                let mean = (self.float_sum + self.integer_sum as f64) / count as f64;
+                let mut spread = 0.0;
+                for number in &self.numbers {
+                    spread += (number - mean) * (number - mean);
+                }
+                let variance = spread / (if whole { count } else { count - 1 }) as f64;
+                Value::Float(if root { variance.sqrt() } else { variance })
+            }
         }
     }
 }
