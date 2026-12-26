@@ -254,25 +254,30 @@ Tuned was run twice, and both runs are given.
 
 | Suite | PostgreSQL | Owl, total ms | PostgreSQL, total ms | Owl slower on |
 |---|---|---|---|---|
-| Gauntlet, 44 queries | as installed | 262 | 372 | 10 |
-| Gauntlet, 44 queries | tuned | 277, 280 | 351, 357 | 14, 11 |
-| Storefront, 16 queries | as installed | 599 | 899 | 7 |
-| Storefront, 16 queries | tuned | 592, 601 | 608, 613 | 8, 7 |
+| Gauntlet, 44 queries | as installed | 218 | 403 | 9 |
+| Gauntlet, 44 queries | tuned | 249, 242 | 383, 385 | 11, 11 |
+| Storefront, 16 queries | as installed | 614 | 987 | 7 |
+| Storefront, 16 queries | tuned | 522, 529 | 666, 677 | 8, 8 |
 
-The totals rest on a few long queries. Without the storefront's
-q11_above_own_average, about 300 ms on Owl and 434 on tuned PostgreSQL,
-PostgreSQL's total is well under Owl's.
+The storefront totals rest on one long query. Without q11_above_own_average,
+about 330 ms on Owl and 477 on tuned PostgreSQL, the two totals are about level.
+PostgreSQL's totals moved by about 10% from one session to another on the same
+day.
 
 Where Owl is furthest behind (tuned, first run):
 
 | Query | Owl ms | PostgreSQL ms |
 |---|---|---|
-| q09_units_by_product | 180.0 | 47.4 |
-| q02_recent_paid | 0.102 | 0.040 |
-| g14_unwind_with_parent | 61.2 | 25.9 |
-| g17_pairs_at_one_level | 0.80 | 0.37 |
-| g10_running_total | 2.09 | 0.98 |
-| g18_moving_window | 2.15 | 1.03 |
+| q02_recent_paid | 0.125 | 0.047 |
+| g18_moving_window | 2.00 | 1.02 |
+| h16_worklog_by_author | 25.7 | 13.8 |
+| h06_overallocated | 2.60 | 1.41 |
+| g05_owner_and_manager | 0.87 | 0.53 |
+| q16_best_reviewed | 12.8 | 8.2 |
+| q09_units_by_product | 71.0 | 53.0 |
+
+A query's first run is not timed. On a server that has just opened its database
+that run decodes the rows it reads, which are then held.
 
 This is one client asking one query at a time. It says nothing about many at
 once.

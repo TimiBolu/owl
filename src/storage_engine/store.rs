@@ -14328,13 +14328,14 @@ impl DocumentStore for RustStore {
             }
         }
         let object_refs = logical_collection_object_refs(&state, schema)?;
-        // Under a budget, a collection that is small beside it is worth
-        // holding: its rows are decoded here and kept, within the budget,
-        // so the next statement finds them held. Without that, every scan
-        // of it decodes every row and lets it go again.
+        // With no budget every row stays decoded, and under one a
+        // collection that is small beside it is worth holding: its rows
+        // are decoded here and kept, so the next statement finds them
+        // held. Without that a database that has been reopened decodes
+        // every row of it again for every statement.
         let worth_holding = state
             .decoded_budget
-            .is_some_and(|budget| object_refs.len() <= budget / 4);
+            .is_none_or(|budget| object_refs.len() <= budget / 4);
         let mut decoded = Vec::new();
         let mut documents = Vec::with_capacity(object_refs.len());
         for object_ref in object_refs {

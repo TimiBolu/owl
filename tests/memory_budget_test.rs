@@ -186,6 +186,26 @@ fn a_budget_bounds_what_is_decoded_and_changes_no_answer() {
 }
 
 #[test]
+fn a_reopened_database_with_no_budget_keeps_the_rows_a_statement_decodes() {
+    let home = TempDir::new().unwrap();
+    let (store, _) = reference(home.path());
+    // A fold over the lists of many rows: the shape that used to decode
+    // every row afresh each time it ran.
+    let question = r#"orders.where { .status == "void" }.items.group_by { .sku }.select { sku, units: sum(.qty) }"#;
+    let expected = rows(&store, question);
+    store.checkpoint().unwrap();
+    store.compact().unwrap();
+    drop(store);
+
+    let store = Arc::new(RustStore::new(home.path().join("reference.owl"), SIZE).unwrap());
+    let opened = store.decoded_documents();
+    assert!(opened < ORDERS, "{opened}");
+    assert_eq!(rows(&store, question), expected);
+    assert!(store.decoded_documents() >= ORDERS, "{opened} then {}", store.decoded_documents());
+    assert_eq!(rows(&store, question), expected);
+}
+
+#[test]
 fn rows_held_as_records_are_written_to_like_any_other() {
     let home = TempDir::new().unwrap();
     let (unbounded, _) = reference(home.path());
