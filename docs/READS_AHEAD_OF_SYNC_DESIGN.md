@@ -1,0 +1,166 @@
+# Reads that do not wait for unrelated writes
+
+Status: proposed, nothing built. Figures are from the storefront `load` command
+at 100,000 orders, one request in ten a write, by the binary protocol, at
+`049cc60` on 2026-12-26.
+
+## Problem
+
+A commit is applied to memory before it is on disk, so that commits made
+together share one sync. A read that ran in that moment may hold a row a crash
+would take back. So `owl-server` holds every answer until everything committed
+is on disk (`settled`, which calls `wait_until_durable`), whatever the answer
+was made from. A lookup of one order waits for the sync of a write to another.
+
+Where the log is shipped to an object store, durable means shipped too, and the
+same wait covers the upload. That case has not been timed.
+
+PostgreSQL shows a commit to others only once it is on disk, so its reads do
+not wait.
+
+## What it is worth
+
+Temporary edits let chosen statements answer without waiting. This is unsafe
+and shows only the most that can be gained. Two runs each; requests a second.
+
+| Answered without waiting | 8 clients | 64 clients |
+|---|---|---|
+| nothing (as now) | 19,600, 19,600 | 22,200, 23,300 |
+| order by id | 23,900, 22,400 | 23,400, 22,900 |
+| and a customer's history | 25,700, 24,300 | 23,800, 24,300 |
+| and the recent paid list (all reads) | 25,200, 25,700 | 24,400, 24,400 |
+
+- At 8 clients the most is about 30%. Lookup by id alone gets most of it.
+- At 64 clients throughput hardly moves. The middle read falls from about
+  2.6 ms to 1.0, and the 99th percentile of all requests rises from 7 ms to
+  18–27, so waiting moves to the writes.
+- PostgreSQL did about 40,000 at 8 clients on the same day. This change does
+  not close that gap. What limits Owl past it has not been traced.
+
+## Rule
+
+An answer may be given at once if nothing it was made from could be lost:
+
+1. every row it read is as it is on disk, and
+2. no commit still unsynced changed **which** rows it would have read: none
+   added, removed or moved.
+
+The second matters as much as the first. A row moved out of `status == "paid"`
+is missing from the list, and the client has been told of the move by its
+absence.
+
+When Owl cannot tell, it waits, as now.
+
+## Why not keep the old versions
+
+Showing readers only what is on disk, as PostgreSQL does, needs either:
+
+- **old versions** of rows, indexes and counts until the sync. Owl keeps one
+  version of each.
+- **applying after the sync.** The next commit is checked and planned against
+  the state the last one left (unique indexes, updates computed from the old
+  value, conflicts). Logged but unapplied commits would have to be laid over
+  the state for writers, which is old versions the other way round.
+
+Both reach into every path of the store. Neither is proposed.
+
+## Design
+
+### What is unsynced
+
+The store keeps, under the state lock, what commits past `synced_lsn` wrote:
+
+- for each `(collection, id)`, the last commit that wrote it;
+- for each collection, the last commit that wrote it.
+
+A commit adds its entries in the same hold of the lock that applies it, so no
+reader can see a write before its entry. Entries are dropped after the sync
+that covers them. A reader that finds no entry has therefore either read a row
+never written since, or one already on disk. With writes in flight the maps
+hold a few entries.
+
+### What a read depends on
+
+While a statement runs for the server, the store notes on its thread what was
+read, as `BOUND_TRANSACTION` is kept now:
+
+- **rows**: `(collection, id)`, for a lookup by id, found or not;
+- **collections**: for everything else.
+
+Afterwards the answer waits for the latest commit among its entries, or not at
+all if there is none.
+
+The default must be the safe one. A statement starts as depending on the whole
+database, which is today's behaviour. Only statement shapes known to be covered
+start empty. A store read method that records nothing precise records its
+collection. `DocumentStore` has some forty ways of reading, so this is where a
+mistake would hide.
+
+### Stages
+
+1. **Lookups by id and references by id.** Covers order detail: the order, its
+   customer and its products. Rows are recorded precisely, and everything else
+   records a collection. Worth up to about 18% at 8 clients here.
+2. **Selections made wholly by one index**, such as a customer's history. The
+   rows returned are recorded, and the index key ranges read. A commit records
+   the index keys it added and removed. A read waits if either meets. Worth up
+   to about 8% more.
+3. Nothing else. Scans, counts, aggregates, reverse lookups, vector and text
+   search and functions that read other collections wait on their collections.
+
+Stage 2 should be built only if stage 1 earns it.
+
+### Unchanged
+
+- A failed sync poisons the store, and every answer is refused, precise or not.
+- A lapsed lease refuses as before.
+- Writes are acknowledged only once durable.
+- Statements inside a client's transaction, and answers kept for idempotency
+  keys, keep the full wait.
+- A read-only copy never waits.
+
+## Testing
+
+A wrong answer here shows only if power fails in a window of under a
+millisecond, so ordinary tests will not find one.
+
+- **A held sync.** On the simulated filesystem, stop the sync, commit, and run
+  queries from the random query checker. Every query that answers without
+  waiting must give exactly what a second store holding only the synced commits
+  gives. This checks the rule itself, over thousands of query shapes.
+- The same with inserts, deletes, moves between index keys, and rows that enter
+  and leave a filter.
+- A test per store read method that it records something, so that a new method
+  cannot be added silently.
+- The crash tests, with readers running: nothing a reader was told may be
+  missing after recovery.
+
+## Recommendation
+
+Do not build this yet. It is a delicate change to the promise that a client is
+never told of a row a restart would not have, for at most 30% at 8 clients and
+little at 64. It would be worth more where the log is shipped to an object
+store, where each wait is far longer.
+
+With no read waiting, what holds Owl back on this machine is mostly processor
+time. It has four cores, and the clients run on them too. Profiled and timed
+later the same day, with the same temporary edit:
+
+| Server processor time a request, µs | Owl | PostgreSQL |
+|---|---|---|
+| reads, 1 client | 50, 57 | 50, 47 |
+| reads, 8 clients | 150, 146 | 128, 107 |
+| one write in ten, 1 client | 83, 71 | 51, 52 |
+| one write in ten, 8 clients | 203, 178 | 170, 137 |
+
+Skipping the transaction a read is run in changed little. The profile showed no
+single hotspot. What it led to, measured one at a time:
+
+- Writing a reply straight from its values, without building a JSON tree
+  first, took about 10% off the server's processor time on reads by the binary
+  protocol. HTTP replies are still built as a tree.
+- Checking a query's paths against the schema on every request costs 1.4 to
+  3 µs, not the 6% the profile suggested, and was left.
+- A checkpoint mostly costs in proportion to what changed: 20 to 90 ms after
+  10,000 updates. Now and then it rewrites the whole database, 0.4 s at 100,000
+  rows and 3 s at 400,000.
