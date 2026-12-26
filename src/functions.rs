@@ -26,7 +26,7 @@ pub struct UserDefinedFunction {
 
 /// Registry of all functions (built-in and user-defined)
 pub struct FunctionRegistry {
-    builtin_functions: HashMap<String, BuiltinFunction>,
+    builtin_functions: Arc<HashMap<String, BuiltinFunction>>,
     /// Functions written in OQL: the standard library and whatever has
     /// been defined since. Shared, so that everything running against one
     /// database connection sees a function as soon as it is defined.
@@ -90,8 +90,26 @@ fn standard_library() -> &'static [FunctionDefinition] {
 impl FunctionRegistry {
     /// Create a new function registry with all built-in functions
     pub fn new() -> Self {
+        // Registering the standard library costs more than a small query,
+        // and an executor is made for every request, so it is done once
+        // and the tables it leaves are copied.
+        static SHIPPED: std::sync::OnceLock<FunctionRegistry> = std::sync::OnceLock::new();
+        let shipped = SHIPPED.get_or_init(Self::build);
+        let functions = shipped
+            .user_functions
+            .read()
+            .map(|functions| functions.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        Self {
+            builtin_functions: shipped.builtin_functions.clone(),
+            user_functions: Arc::new(RwLock::new(functions)),
+            unreadable: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn build() -> Self {
         let mut registry = Self {
-            builtin_functions: HashMap::new(),
+            builtin_functions: Arc::new(HashMap::new()),
             user_functions: Arc::new(RwLock::new(HashMap::new())),
             unreadable: Arc::new(RwLock::new(HashMap::new())),
         };
@@ -209,7 +227,7 @@ impl FunctionRegistry {
 
     /// Register a built-in function
     fn register(&mut self, name: &str, func: BuiltinFunction) {
-        self.builtin_functions.insert(name.to_string(), func);
+        Arc::make_mut(&mut self.builtin_functions).insert(name.to_string(), func);
     }
 
     /// Register a user-defined function

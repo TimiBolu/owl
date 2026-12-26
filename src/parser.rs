@@ -8078,30 +8078,17 @@ pub fn resolve_query_with_value_bindings(
 /// the `$`. The parser's own markers (`so_far()`, the rows in hand, an
 /// omitted field) are carried the same way and are not parameters.
 pub fn query_parameters(query: &OQLQuery) -> std::collections::BTreeSet<String> {
-    // Parameters are carried as `Identifier("$name")` nodes. Walking the
-    // serialized tree finds them wherever the grammar can place an
-    // expression, without a second hand-maintained traversal of the AST.
-    fn collect(node: &serde_json::Value, found: &mut std::collections::BTreeSet<String>) {
-        match node {
-            serde_json::Value::Object(fields) => {
-                if let Some(serde_json::Value::String(name)) = fields.get("Identifier") {
-                    if let Some(parameter) = name.strip_prefix('$') {
-                        if !PARSER_NAMES.contains(&name.as_str()) {
-                            found.insert(parameter.to_string());
-                        }
-                    }
-                }
-                fields.values().for_each(|value| collect(value, found));
-            }
-            serde_json::Value::Array(items) => items.iter().for_each(|item| collect(item, found)),
-            _ => {}
-        }
-    }
-
+    // Parameters are carried as `Identifier("$name")` nodes. Visiting what
+    // the query would serialize finds them wherever the grammar can place
+    // an expression, without a second hand-maintained traversal of the AST.
     let mut found = std::collections::BTreeSet::new();
-    if let Ok(tree) = serde_json::to_value(query) {
-        collect(&tree, &mut found);
-    }
+    crate::identifiers::visit(query, &mut |name| {
+        if let Some(parameter) = name.strip_prefix('$') {
+            if !PARSER_NAMES.contains(&name) {
+                found.insert(parameter.to_string());
+            }
+        }
+    });
     found
 }
 

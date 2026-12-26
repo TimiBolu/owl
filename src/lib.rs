@@ -12,6 +12,7 @@ pub mod execution;
 mod compiled;
 pub mod executor;
 pub mod functions;
+mod identifiers;
 pub mod hot_path_optimizations;
 pub mod index_manager;
 pub mod lockfree_concurrency;
