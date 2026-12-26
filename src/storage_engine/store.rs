@@ -1003,17 +1003,6 @@ impl State {
     /// Whether the checkpoint holds rows that are found through its files
     /// and not through `collection_rows`, so that a change to one must be
     /// noted in `typed_delta_rows`.
-    /// A row of the collection was written or deleted: its count is no
-    /// longer known.
-    fn forget_count(&mut self, schema: &str) {
-        match self.collection_counts.get_mut() {
-            Ok(counts) => {
-                counts.remove(schema);
-            }
-            Err(poisoned) => poisoned.into_inner().clear(),
-        }
-    }
-
     /// What rows are listed where has changed: no count is known.
     fn forget_counts(&mut self) {
         match self.collection_counts.get_mut() {
@@ -7408,7 +7397,7 @@ impl RustStore {
                     let delta_schema = document.schema.to_string();
                     let delta_id = document.id.clone();
                     state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
-                    state.forget_count(&delta_schema);
+                    count_written(state, &delta_schema, &delta_id, true);
                     state
                         .collection_rows
                         .entry(document.schema.to_string())
@@ -7458,7 +7447,7 @@ impl RustStore {
                     }
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
                     state.collection_stamps.insert(schema.clone(), batch_lsn);
-                    state.forget_count(&schema);
+                    count_written(state, &schema, &id, false);
                     if let Some(rows) = state.collection_rows.get_mut(&schema) {
                         rows.remove(&id);
                         if rows.is_empty() {
@@ -9935,6 +9924,40 @@ fn logical_live_count(state: &State) -> usize {
         .keys()
         .map(|schema| logical_collection_count(state, schema))
         .sum()
+}
+
+/// The row under `id` is about to be written, or deleted when `stays` is
+/// false: move its collection's count by what that adds or takes away.
+/// Counting again instead reads every row written since the last
+/// checkpoint, which after many writes is far more than the write itself.
+///
+/// Call this before the maps the row is listed in are changed.
+fn count_written(state: &mut State, schema: &str, id: &DocumentId, stays: bool) {
+    let counted = match state.collection_counts.get_mut() {
+        Ok(counts) => counts.contains_key(schema),
+        Err(poisoned) => {
+            poisoned.into_inner().clear();
+            false
+        }
+    };
+    // Nobody has asked for this count: there is nothing to keep.
+    if !counted {
+        return;
+    }
+    let was = lookup_object_ref(state, schema, id).map(|found| found.is_some());
+    let Ok(counts) = state.collection_counts.get_mut() else {
+        return;
+    };
+    match (was, counts.get_mut(schema)) {
+        (Ok(false), Some(count)) if stays => *count += 1,
+        (Ok(true), Some(count)) if !stays => *count -= 1,
+        (Ok(_), _) => {}
+        // Whether the row was there cannot be told, so neither can the
+        // count.
+        (Err(_), _) => {
+            counts.remove(schema);
+        }
+    }
 }
 
 fn logical_collection_count(state: &State, schema: &str) -> usize {
