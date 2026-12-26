@@ -995,14 +995,46 @@ impl Drop for KeyInHand {
 
 /// An answer, and whether it was kept from the first time the request was
 /// made.
-type Kept = Result<(Json, bool), Failure>;
+type Kept<B = Json> = Result<(B, bool), Failure>;
+
+/// The body of an answer: a tree still to be written, or a query's rows
+/// already written out, which spares building the tree.
+enum Body {
+    Tree(Json),
+    Written(Vec<u8>),
+}
+
+impl From<Json> for Body {
+    fn from(tree: Json) -> Self {
+        Body::Tree(tree)
+    }
+}
+
+impl IntoResponse for Body {
+    fn into_response(self) -> Response {
+        match self {
+            Body::Tree(tree) => axum::Json(tree).into_response(),
+            Body::Written(text) => ([(header::CONTENT_TYPE, "application/json")], text).into_response(),
+        }
+    }
+}
+
+/// `{"rows": [...]}` written out.
+fn written_rows(executor: &QueryExecutor<RustStore>, rows: &[owl_db::Document]) -> Result<Body, Failure> {
+    let mut text = b"{\"rows\":".to_vec();
+    reply::write_rows(executor, rows, &mut text)?;
+    text.push(b'}');
+    Ok(Body::Written(text))
+}
 
 /// Run database work off the async threads and shape its outcome, saying
 /// when the answer is one kept from before.
-async fn blocking_keyed(work: impl FnOnce() -> Kept + Send + 'static) -> Response {
+async fn blocking_keyed<B: Into<Body> + Send + 'static>(
+    work: impl FnOnce() -> Kept<B> + Send + 'static,
+) -> Response {
     match tokio::task::spawn_blocking(work).await {
-        Ok(Ok((body, false))) => axum::Json(body).into_response(),
-        Ok(Ok((body, true))) => ([(REPLAYED_HEADER, "true")], axum::Json(body)).into_response(),
+        Ok(Ok((body, false))) => body.into().into_response(),
+        Ok(Ok((body, true))) => ([(REPLAYED_HEADER, "true")], body.into()).into_response(),
         Ok(Err(failure)) => failure.into_response(),
         Err(error) => Failure::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1119,6 +1151,24 @@ impl Server {
         if alone {
             body["lsn"] = json!(self.store.get().committed_lsn());
         }
+        Ok((body, kept))
+    }
+
+    /// [`Self::numbered`] for a query's answer, which may be written out.
+    fn numbered_body(&self, alone: bool, answered: Kept<Body>) -> Kept<Body> {
+        let (body, kept) = answered?;
+        let body = match body {
+            Body::Tree(tree) => return self.numbered(alone, Ok((tree, kept))).map(|(tree, kept)| (tree.into(), kept)),
+            Body::Written(mut text) => {
+                self.settled()?;
+                if alone {
+                    // In place of the closing brace.
+                    text.pop();
+                    text.extend_from_slice(format!(",\"lsn\":{}}}", self.store.get().committed_lsn()).as_bytes());
+                }
+                Body::Written(text)
+            }
+        };
         Ok((body, kept))
     }
 
@@ -1270,7 +1320,7 @@ async fn query(
 ) -> Response {
     blocking_keyed(move || {
         let alone = request.transaction.is_none();
-        let answered: Kept = (|| {
+        let answered: Kept<Body> = (|| {
         if let Some(min_lsn) = request.min_lsn {
             let current_lsn = server.store.get().committed_lsn();
             if current_lsn < min_lsn {
@@ -1298,29 +1348,29 @@ async fn query(
         // write, and the transaction stays the client's to end.
         if request.read_only && request.transaction.is_none() {
             let rows = server.read(&executor, &bound, budget)?;
-            return Ok((json!({ "rows": rows_to_json(&executor, &rows)? }), false));
+            return Ok((written_rows(&executor, &rows)?, false));
         }
         if request.read_only && QueryExecutor::<RustStore>::writes(&bound) {
             return Err(Failure::would_write());
         }
-        let run = || {
-            let rows = owl_db::with_budget(budget, || executor.execute_query(&bound))
-                .map_err(|error| Failure::of_statement(error, &executor))?;
-            Ok(json!({ "rows": rows_to_json(&executor, &rows)? }))
+        let rows = || {
+            owl_db::with_budget(budget, || executor.execute_query(&bound))
+                .map_err(|error| Failure::of_statement(error, &executor))
         };
+        let run = || written_rows(&executor, &rows()?);
         // A read may be asked again as it is, so only a write is kept. A
         // client can then send a key with every statement without knowing
         // which of them write.
-        if !QueryExecutor::<RustStore>::writes(&bound) {
-            return Ok((server.within(request.transaction, run)?, false));
-        }
-        if key.is_none() {
+        if !QueryExecutor::<RustStore>::writes(&bound) || key.is_none() {
             return Ok((server.within(request.transaction, run)?, false));
         }
         let what = json!({ "query": request.query, "params": request.params });
-        server.once(key, &what, || server.within(request.transaction, run))
+        // A kept answer is stored as it is made, so it is made as a tree.
+        let tree = || Ok(json!({ "rows": rows_to_json(&executor, &rows()?)? }));
+        let (answer, kept) = server.once(key, &what, || server.within(request.transaction, tree))?;
+        Ok((answer.into(), kept))
         })();
-        server.numbered(alone, answered)
+        server.numbered_body(alone, answered)
     })
     .await
 }
