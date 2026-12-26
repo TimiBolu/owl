@@ -870,8 +870,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         && !Self::starts_in_scan_order(written, query)
                         && COLUMN_AGGREGATION.with(|enabled| enabled.get())
                         && Self::plan_select(select).is_some()
-                        && !select.fields.iter().any(|field| {
-                            Self::expression_contains_aggregate(&field.expression)
+                        && select.fields.iter().all(|field| {
+                            Self::is_row_or_partition_total(&field.expression)
                         }) =>
                 {
                     self.select_over_stored(&query.collection, sort, partition, select)?
@@ -9062,10 +9062,17 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 // The group's rows are shared by everything asked of the
                 // group. Leading filters run against them where they are,
                 // so only rows that pass are copied, and none for a count.
-                let rows = match partition {
-                    Some((frame, partition)) => frame.rows_of(partition),
-                    None => Self::group_rows(scope_document)?,
-                };
+                // A filtered total of a partition is the same for every
+                // row in it, so it is worked out once, as `sum(.n)` is.
+                let remembered = partition.as_ref().and_then(|(frame, partition)| {
+                    let call = operations.as_ptr() as usize;
+                    frame.fixed.borrow().contains(&call).then(|| (frame.clone(), (call, *partition)))
+                });
+                if let Some((frame, key)) = &remembered {
+                    if let Some(known) = frame.totals.borrow().get(key) {
+                        return Ok(known.clone());
+                    }
+                }
                 let filters = operations
                     .iter()
                     .take_while(|operation| {
@@ -9073,6 +9080,33 @@ impl<S: DocumentStore> QueryExecutor<S> {
                             && !Self::operation_names(operation, &scope_document.schema)
                     })
                     .count();
+                // A count of stored rows that pass needs none of them copied.
+                if let Some((frame, partition)) = &partition {
+                    if let (FrameRows::Shared(stored), [Operation::Count]) =
+                        (&frame.rows, &operations[filters..])
+                    {
+                        let mut count = 0i64;
+                        'members: for position in &frame.members[*partition] {
+                            for operation in &operations[..filters] {
+                                if let Operation::Where(block) = operation {
+                                    if !self.evaluate_condition(&stored[*position], &block.condition)? {
+                                        continue 'members;
+                                    }
+                                }
+                            }
+                            count += 1;
+                        }
+                        let answer = Value::Integer(count);
+                        if let Some((frame, key)) = remembered {
+                            frame.totals.borrow_mut().insert(key, answer.clone());
+                        }
+                        return Ok(answer);
+                    }
+                }
+                let rows = match partition {
+                    Some((frame, partition)) => frame.rows_of(partition),
+                    None => Self::group_rows(scope_document)?,
+                };
                 if filters == 0 {
                     (rows.as_ref().clone(), false)
                 } else {
@@ -9087,16 +9121,20 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         }
                         passing.push(row);
                     }
-                    if matches!(&operations[filters..], [Operation::Count]) {
-                        return Ok(Value::Integer(passing.len() as i64));
+                    let answer = match &operations[filters..] {
+                        [Operation::Count] => Value::Integer(passing.len() as i64),
+                        rest => self.run_collection_operations(
+                            passing.into_iter().cloned().collect(),
+                            false,
+                            rest,
+                            scope_document,
+                            &collection_scope,
+                        )?,
+                    };
+                    if let Some((frame, key)) = remembered {
+                        frame.totals.borrow_mut().insert(key, answer.clone());
                     }
-                    return self.run_collection_operations(
-                        passing.into_iter().cloned().collect(),
-                        false,
-                        &operations[filters..],
-                        scope_document,
-                        &collection_scope,
-                    );
+                    return Ok(answer);
                 }
             }
             // The values of one field across a group, reduced: the same
@@ -12094,6 +12132,93 @@ impl<S: DocumentStore> QueryExecutor<S> {
         }
     }
 
+    /// Whether an entry of a partitioned select is about its own row, a
+    /// total of the partition, or arithmetic on the two.
+    fn is_row_or_partition_total(expression: &Expression) -> bool {
+        if !Self::expression_contains_aggregate(expression) {
+            return true;
+        }
+        match expression {
+            Expression::FunctionCall { name, args } => {
+                Self::is_aggregate_name(name)
+                    && !args.iter().any(Self::expression_contains_aggregate)
+                    && !args.iter().any(Self::expression_uses_position)
+            }
+            Expression::CollectionExpression { .. } => Self::fixed_total(expression).is_some(),
+            Expression::LogicalAnd(left, right)
+            | Expression::LogicalOr(left, right)
+            | Expression::BinaryOp { left, right, .. } => {
+                Self::is_row_or_partition_total(left) && Self::is_row_or_partition_total(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// Add to `found` the filtered totals written in `expression`.
+    fn fixed_totals_in(expression: &Expression, found: &mut Vec<usize>) {
+        match expression {
+            Expression::CollectionExpression { .. } => found.extend(Self::fixed_total(expression)),
+            Expression::LogicalAnd(left, right)
+            | Expression::LogicalOr(left, right)
+            | Expression::BinaryOp { left, right, .. } => {
+                Self::fixed_totals_in(left, found);
+                Self::fixed_totals_in(right, found);
+            }
+            _ => {}
+        }
+    }
+
+    /// `where { .level >= 5 }.count()`: rows of the partition, filtered on
+    /// nothing but their own values and what does not change, then reduced.
+    /// Gives where the operations are held.
+    fn fixed_total(expression: &Expression) -> Option<usize> {
+        fn value(expression: &Expression) -> bool {
+            match expression {
+                Expression::FieldAccess(_) | Expression::Identifier(_) | Expression::Literal(_) => true,
+                Expression::BinaryOp { left, right, .. } => value(left) && value(right),
+                _ => false,
+            }
+        }
+        fn condition(test: &Condition) -> bool {
+            match test {
+                Condition::Comparison { left, right, .. } => value(left) && value(right),
+                Condition::And(left, right) | Condition::Or(left, right) => {
+                    condition(left) && condition(right)
+                }
+                Condition::Not(inner) => condition(inner),
+            }
+        }
+        let Expression::CollectionExpression { source, operations } = expression else {
+            return None;
+        };
+        if !matches!(source.as_ref(), Expression::Identifier(name) if name == crate::parser::CURRENT_ROWS)
+        {
+            return None;
+        }
+        let filters = operations
+            .iter()
+            .take_while(|operation| {
+                matches!(operation, Operation::Where(block) if condition(&block.condition))
+            })
+            .count();
+        // `.count()`, `.sum(.n)`, or `.n.sum()`, which is a step and then
+        // the reduction.
+        let rest = match &operations[filters..] {
+            [Operation::Step(_), rest @ ..] => rest,
+            rest => rest,
+        };
+        let reduces = match rest {
+            [Operation::Count
+            | Operation::Sum(_)
+            | Operation::Avg(_)
+            | Operation::Min(_)
+            | Operation::Max(_)] => true,
+            [Operation::AggregateExpr { input, .. }] => value(input),
+            _ => false,
+        };
+        (reduces && filters > 0).then_some(operations.as_ptr() as usize)
+    }
+
     /// Whether an expression reads a value of the row in hand, outside any
     /// aggregate and any chain over a collection.
     fn reads_the_row(expression: &Expression) -> bool {
@@ -12171,6 +12296,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
         projected: &mut Vec<Document>,
     ) -> OQLResult<()> {
         let frame = std::rc::Rc::new(frame);
+        if frame.partitioned {
+            let mut fixed = frame.fixed.borrow_mut();
+            for field in &select_block.fields {
+                Self::fixed_totals_in(&field.expression, &mut fixed);
+            }
+        }
         WINDOWS.with(|frames| frames.borrow_mut().push(frame.clone()));
         let _guard = WindowGuard;
         let planned = Self::plan_select(select_block);
@@ -14313,12 +14444,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
         } else if let Some((frame, partition)) = WindowFrame::partition_of(document) {
             // `sum(.hours)` after `partition_by`: over the row's partition,
             // worked out once for the partition.
+            let key = (name.as_ptr() as usize, partition);
+            if let Some(known) = frame.totals.borrow().get(&key).cloned() {
+                return Ok(known);
+            }
             if let Some(input) = Self::aggregate_input(name, args)? {
-                let key = (name.as_ptr() as usize, partition);
-                if let Some(known) = frame.totals.borrow().get(&key).cloned() {
-                    return Ok(known);
-                }
-                let total = self.aggregate_rows(&frame.rows_of(partition), name, &input)?;
+                // Stored rows are totalled where they are: only the
+                // handles to them are gathered.
+                let total = match &frame.rows {
+                    FrameRows::Shared(rows) => {
+                        let members: Vec<&Document> = frame.members[partition]
+                            .iter()
+                            .map(|position| rows[*position].as_ref())
+                            .collect();
+                        self.aggregate_rows(&members, name, &input)?
+                    }
+                    FrameRows::Owned(_) => self.aggregate_rows(&frame.rows_of(partition), name, &input)?,
+                };
                 frame.totals.borrow_mut().insert(key, total.clone());
                 return Ok(total);
             }
@@ -15016,9 +15158,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// The one implementation of every aggregate, shared by the terminal
     /// form (`.sum(.x)`), the function form in a `select` or `having`, and
     /// grouped queries.
-    fn aggregate_rows(
+    fn aggregate_rows<R: std::borrow::Borrow<Document>>(
         &self,
-        documents: &[Document],
+        documents: &[R],
         function_name: &str,
         input: &AggregateInput,
     ) -> OQLResult<Value> {
@@ -15030,7 +15172,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 } else {
                     // count(field) - count non-null values
                     let mut count = 0i64;
-                    for doc in documents {
+                    for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                         let value = self.aggregate_input_value(doc, input)?;
                         if !value.is_null() {
                             count += 1;
@@ -15045,7 +15187,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let mut has_float = false;
                 let mut count = 0;
 
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
                     match value {
@@ -15092,7 +15234,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let mut sum_float = 0.0f64;
                 let mut count = 0;
 
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
                     match value {
@@ -15123,7 +15265,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             "min" => {
                 let mut min_value: Option<Value> = None;
 
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
                     if value.is_null() {
@@ -15147,7 +15289,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             "max" => {
                 let mut max_value: Option<Value> = None;
 
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
                     if value.is_null() {
@@ -15175,7 +15317,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     });
                 }
                 let mut seen = HashSet::new();
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.aggregate_input_value(doc, input)?;
                     if value.is_null() {
                         continue;
@@ -15194,7 +15336,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             "product" => {
                 let mut whole: i64 = 1;
                 let mut fraction: Option<f64> = None;
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     match self.aggregate_input_value(doc, input)? {
                         Value::Null => {}
                         Value::Integer(integer) => match &mut fraction {
@@ -15225,7 +15367,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
             "median" => {
                 let mut numbers = Vec::with_capacity(documents.len());
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
                     numbers.extend(Self::number_for_aggregate(&value)?);
                 }
@@ -15234,7 +15376,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             "percentile" => {
                 let mut numbers = Vec::with_capacity(documents.len());
                 let mut fraction = None;
-                for doc in documents {
+                for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let Value::List(pair) = self.aggregate_input_value(doc, input)? else {
                         return Err(OQLError::FunctionError {
                             message: "percentile expects a value and a fraction".to_string(),
@@ -19153,6 +19295,10 @@ struct WindowFrame {
     together: std::cell::RefCell<HashMap<usize, Arc<Vec<Document>>>>,
     /// What each aggregate gave for each partition, per call.
     totals: std::cell::RefCell<HashMap<(usize, usize), Value>>,
+    /// The filtered totals the select writes whose answer is one for each
+    /// partition, each known by where its operations are held. Only these
+    /// are remembered: they live as long as the frame does.
+    fixed: std::cell::RefCell<Vec<usize>>,
 }
 
 impl crate::compiled::Window for WindowFrame {
@@ -19368,6 +19514,7 @@ impl WindowFrame {
             running: std::cell::RefCell::new(HashMap::new()),
             together: std::cell::RefCell::new(HashMap::new()),
             totals: std::cell::RefCell::new(HashMap::new()),
+            fixed: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -19395,6 +19542,7 @@ impl WindowFrame {
             running: std::cell::RefCell::new(HashMap::new()),
             together: std::cell::RefCell::new(HashMap::new()),
             totals: std::cell::RefCell::new(HashMap::new()),
+            fixed: std::cell::RefCell::new(Vec::new()),
         }
     }
 

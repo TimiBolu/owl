@@ -28,6 +28,12 @@ const QUERIES: &[&str] = &[
     r#"events.sort { .kind.asc, .id.asc }.partition_by { .id }.select { id: .id, all: so_far().count(), some: so_far().where { .n > 5 }.count() }"#,
     r#"events.sort { .person.asc, .at.asc, .id.asc }.partition_by { .person }.select { id: .id, bad: prev(.kind).seconds_until(.at) }"#,
     r#"events.sort { .person.asc, .at.asc, .id.asc }.partition_by { .person }.select { id: .id, late: so_far().where { seconds_until(.at, .n) > 0 }.count() }"#,
+    // Totals of the partition beside each row's own values.
+    r#"events.sort { .id.asc }.partition_by { .person }.select { id: .id, c: count(), s: sum(.n), a: avg(.score), lo: min(.at), hi: max(.score), noted: count(.note), k: row_number() }"#,
+    r#"events.sort { .person.asc, .id.asc }.partition_by { .person }.select { id: .id, twice: sum(.n * 2), share: .n / sum(.n), many: where { .n > 5 }.count() + 1 }"#,
+    r#"events.sort { .id.asc }.partition_by { .kind }.select { id: .id, some: where { .n > 5 }.where { .score >= 1 || .note == "n1" }.count(), none: where { .n > 99 }.count(), total: where { !(.n <= 5) }.n.sum(), top: where { .score < .n }.score.max() }"#,
+    r#"events.sort { .id.asc }.partition_by { .person }.select { id: .id, bad: sum(.kind) }"#,
+    r#"events.sort { .id.asc }.partition_by { .person }.select { id: .id, bad: where { .kind > 3 }.count() }"#,
 ];
 
 fn script(store: &Arc<RustStore>, source: &str) {
@@ -117,6 +123,7 @@ fn shaping_stored_rows_in_place_agrees_with_copying_them() {
         assert!(compiled_rows() > compiled, "{when}: nothing was compiled");
     };
     agree("as loaded");
+    totals_are_each_partitions_own(&store);
     store.checkpoint().unwrap();
     agree("after a checkpoint");
     script(
@@ -126,4 +133,30 @@ fn shaping_stored_rows_in_place_agrees_with_copying_them() {
     agree("after a later write");
     script(&store, r#"folk.where { .id == "f3" }.delete"#);
     agree("after a row referred to is gone");
+}
+
+/// A filtered total is worked out once for a partition: what each row is
+/// given is what grouping the rows gives for its partition, and two totals
+/// written side by side are not taken for one another.
+fn totals_are_each_partitions_own(store: &Arc<RustStore>) {
+    let entries = "c: count(), big: where { .n > 5 }.count(), open: where { .kind == \"open\" }.count(), sum: where { .n > 5 }.n.sum()";
+    let run = |query: String| {
+        QueryExecutor::new_with_real_clock(store.clone())
+            .execute_query(&parse_oql(&query).unwrap())
+            .unwrap()
+    };
+    let grouped = run(format!("events.group_by {{ .person }}.select {{ person, {entries} }}"));
+    let rows = run(format!(
+        "events.sort {{ .id.asc }}.partition_by {{ .person }}.select {{ person: .person, {entries} }}"
+    ));
+    assert_eq!(rows.len(), 240);
+    for row in &rows {
+        let group = grouped
+            .iter()
+            .find(|group| group.fields.get("person") == row.fields.get("person"))
+            .unwrap();
+        for name in ["c", "big", "open", "sum"] {
+            assert_eq!(row.fields.get(name), group.fields.get(name), "{name}");
+        }
+    }
 }
