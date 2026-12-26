@@ -1745,6 +1745,7 @@ fn rows_to_json(
 /// write is refused, and every statement is run in a transaction that is
 /// rolled back. Every statement is held to [`Options::assistant_budget`].
 pub mod binary;
+mod reply;
 pub mod databases;
 
 pub mod mcp {

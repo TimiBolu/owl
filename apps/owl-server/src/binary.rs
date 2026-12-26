@@ -31,7 +31,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 
 use owl_db::{bind_parameters, parse_oql, OQLQuery, Value};
 
-use crate::{rows_to_json, Server};
+use crate::{reply::write_rows, Server};
 
 const OP_AUTH: u8 = 0x01;
 const OP_PREPARE: u8 = 0x02;
@@ -252,14 +252,13 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                 };
                 let executor = server.executor();
                 match server.read(&executor, &bound, budget) {
-                    Ok(rows) => match rows_to_json(&executor, &rows) {
-                        Ok(json_rows) => {
-                            out_buf.clear();
-                            let _ = serde_json::to_writer(&mut out_buf, &json_rows);
-                            write_frame(&mut writer, RESP_ROWS, &out_buf)?;
+                    Ok(rows) => {
+                        out_buf.clear();
+                        match write_rows(&executor, &rows, &mut out_buf) {
+                            Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
+                            Err(e) => write_err(&mut writer, &e.message)?,
                         }
-                        Err(e) => write_err(&mut writer, &e.message)?,
-                    },
+                    }
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }
             }
@@ -309,18 +308,15 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                                 Ok(_bound) => {
                                     for b in &bound_reads {
                                         match owl_db::with_budget(budget, || executor.execute_query(b)) {
-                                            Ok(rows) => match rows_to_json(&executor, &rows) {
-                                                Ok(json_rows) => {
-                                                    item_json.clear();
-                                                    let _ = serde_json::to_writer(&mut item_json, &json_rows);
-                                                    out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
-                                                    out_buf.extend_from_slice(&item_json);
-                                                }
-                                                Err(e) => {
+                                            Ok(rows) => {
+                                                item_json.clear();
+                                                if let Err(e) = write_rows(&executor, &rows, &mut item_json) {
                                                     err_msg = Some(e.message);
                                                     break;
                                                 }
-                                            },
+                                                out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
+                                                out_buf.extend_from_slice(&item_json);
+                                            }
                                             Err(e) => {
                                                 err_msg = Some(crate::Failure::of_statement(e, &executor).message);
                                                 break;
@@ -379,14 +375,11 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                 let res = server.within(None, || {
                     let rows = owl_db::with_budget(budget, || executor.execute_query(&bound))
                         .map_err(|e| crate::Failure::of_statement(e, &executor))?;
-                    rows_to_json(&executor, &rows)
+                    out_buf.clear();
+                    write_rows(&executor, &rows, &mut out_buf)
                 });
                 match res {
-                    Ok(json_rows) => {
-                        out_buf.clear();
-                        let _ = serde_json::to_writer(&mut out_buf, &json_rows);
-                        write_frame(&mut writer, RESP_ROWS, &out_buf)?;
-                    }
+                    Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }
             }
