@@ -75,6 +75,13 @@ pub trait FileHandle: Send + Sync {
     /// Sync data to durable storage (fsync)
     fn sync(&self) -> io::Result<()>;
 
+    /// Sync the data, and only as much about the file as is needed to read
+    /// it back (fdatasync). Over space already written this spares the
+    /// disk a second write.
+    fn sync_data(&self) -> io::Result<()> {
+        self.sync()
+    }
+
     /// Seek to position
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
 
@@ -1073,6 +1080,10 @@ impl FileHandle for RealFileHandle {
 
     fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {

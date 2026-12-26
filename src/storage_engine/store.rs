@@ -349,6 +349,10 @@ enum WalTail {
     /// Every byte of the file was synced before anything relied on it, so
     /// damage anywhere is corruption.
     Synced,
+    /// The file is the one being appended to, read by the store that
+    /// appends to it: every frame was synced, and past them lies the space
+    /// filled with zeros for frames to come.
+    Active,
     /// The file is the one being appended to. Its last frames may never
     /// have been synced, and a crash may have kept some of them and lost
     /// others.
@@ -369,6 +373,9 @@ fn read_wal_frame(
         WalRead::Frame(frame) => Ok(Some(frame)),
         WalRead::End => Ok(None),
         WalRead::Damaged(what) => {
+            if tail != WalTail::Synced && zeros_from(file, path, offset)? {
+                return Ok(None);
+            }
             if tail == WalTail::MayBeUnsynced && damage_is_unsynced_tail(file, path, offset)? {
                 tracing::warn!(
                     target: "owl_db::storage_engine::recovery",
@@ -380,6 +387,22 @@ fn read_wal_frame(
                 return Ok(None);
             }
             Err(OQLError::storage_error(what, None))
+        }
+    }
+}
+
+/// Whether nothing but zeros lies from `from` to the end of the file, as in
+/// space filled for frames that were never written.
+fn zeros_from(file: &mut dyn FileHandle, path: &Path, from: u64) -> OQLResult<bool> {
+    let mut chunk = [0u8; 4096];
+    let mut at = from;
+    loop {
+        match file.read_at(&mut chunk, at) {
+            Ok(0) => return Ok(true),
+            Ok(count) if chunk[..count].iter().all(|byte| *byte == 0) => at += count as u64,
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(storage_io("scan the end of the WAL", path, error)),
         }
     }
 }
@@ -454,6 +477,11 @@ fn damage_is_unsynced_tail(
     }
     Ok(true)
 }
+/// The log is filled with zeros ahead of its frames, so that a sync puts
+/// data over space the file already has instead of also recording a new
+/// length. Each fill is as large as what is already filled, within these.
+const MIN_WAL_FILL: u64 = 64 * 1024;
+const MAX_WAL_FILL: u64 = 4 * 1024 * 1024;
 const DEFAULT_AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_AUTO_CHECKPOINT_COMMITS: u64 = 10_000;
 const MIN_DELTA_COMPACTION_BYTES: u64 = 64 * 1024;
@@ -2790,6 +2818,8 @@ pub struct StoreCore {
     wal_synced_len: AtomicU64,
     /// Current byte length of the active WAL file, updated under `wal.lock()`.
     wal_written_len: AtomicU64,
+    /// How long the active log file is: its frames, then zeros.
+    wal_filled_len: AtomicU64,
     /// Leader-follower queue coalescing concurrent write batches under one
     /// lock acquisition and flush.
     commit_queue: Mutex<CommitQueue>,
@@ -3408,6 +3438,7 @@ impl RustStore {
             written_lsn: AtomicU64::new(recovered_lsn),
             wal_synced_len: AtomicU64::new(valid_wal_len),
             wal_written_len: AtomicU64::new(valid_wal_len),
+            wal_filled_len: AtomicU64::new(valid_wal_len),
             commit_queue: Mutex::new(CommitQueue::default()),
             commits_in_flight: AtomicUsize::new(0),
             next_transaction_id: AtomicU64::new(1),
@@ -3937,10 +3968,7 @@ impl RustStore {
         if policy.wal_bytes == 0 {
             return Ok(false);
         }
-        let wal_bytes = self
-            .filesystem
-            .file_size(&self.wal_path)
-            .map_err(|error| storage_io("inspect WAL", &self.wal_path, error))?;
+        let wal_bytes = self.wal_written_len.load(Ordering::Acquire);
         // A checkpoint is due at the policy's size, and one that is a
         // compaction can take a while. The writer goes on meanwhile, up
         // to a sixteenth of the memory budget in log: what that log holds
@@ -4011,7 +4039,7 @@ impl RustStore {
                     let wal = wal
                         .as_ref()
                         .ok_or_else(|| "active WAL handle is unavailable".to_string())?;
-                    wal.sync().map_err(|error| error.to_string())?;
+                    wal.sync_data().map_err(|error| error.to_string())?;
                     self.wal_synced_len.fetch_max(len, Ordering::AcqRel);
                     let pending_ship = if let Some(sink) = sink {
                         let shipped_offset = self.wal_shipped_offset.load(Ordering::Acquire);
@@ -4085,10 +4113,7 @@ impl RustStore {
     }
 
     pub fn maintenance_status(&self) -> OQLResult<MaintenanceStatus> {
-        let mut wal_bytes = self
-            .filesystem
-            .file_size(&self.wal_path)
-            .map_err(|error| storage_io("inspect WAL", &self.wal_path, error))?;
+        let mut wal_bytes = self.wal_written_len.load(Ordering::Acquire);
         if self.filesystem.exists(&self.sealed_wal_path) {
             wal_bytes = wal_bytes.saturating_add(
                 self.filesystem
@@ -4306,9 +4331,7 @@ impl RustStore {
                 .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
             if let Some(wal) = wal.as_ref() {
                 let through = self.written_lsn.load(Ordering::Acquire);
-                let len = wal
-                    .size()
-                    .map_err(|error| storage_io("measure WAL to ship it", &self.wal_path, error))?;
+                let len = self.wal_written_len.load(Ordering::Acquire);
                 if len > 0 && through > 0 {
                     let chunk = read_wal_range(wal.as_ref(), 0, len)
                         .map_err(|error| storage_io("read WAL to ship it", &self.wal_path, error))?;
@@ -5860,14 +5883,17 @@ impl StoreCore {
             .wal
             .write()
             .map_err(|_| OQLError::generic("WAL lock poisoned"))?;
-        let old_wal = wal_guard
+        let mut old_wal = wal_guard
             .take()
             .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
         // Frames may be written and not yet synced, their commits still
         // waiting. They are about to be in a file no later sync touches,
         // so put them on disk now. The commit lock keeps new frames out.
         let through = self.written_lsn.load(Ordering::Acquire);
-        if let Err(error) = old_wal.sync() {
+        // A sealed log is its frames and nothing else.
+        let written = self.wal_written_len.load(Ordering::Acquire);
+        self.wal_filled_len.store(written, Ordering::Release);
+        if let Err(error) = old_wal.set_len(written).and_then(|_| old_wal.sync()) {
             *wal_guard = Some(old_wal);
             return Err(storage_io("sync WAL before sealing it", &self.wal_path, error));
         }
@@ -5877,9 +5903,7 @@ impl StoreCore {
             .map_err(|_| OQLError::generic("WAL sink lock poisoned"))?
             .clone()
         {
-            let old_len = old_wal
-                .size()
-                .map_err(|error| storage_io("measure WAL before sealing", &self.wal_path, error))?;
+            let old_len = written;
             let shipped_offset = self.wal_shipped_offset.load(Ordering::Acquire);
             let shipped_lsn = self.wal_shipped_lsn.load(Ordering::Acquire);
             if old_len > shipped_offset && through > shipped_lsn {
@@ -5915,6 +5939,7 @@ impl StoreCore {
                 *wal_guard = Some(new_wal);
                 self.wal_synced_len.store(0, Ordering::Release);
                 self.wal_written_len.store(0, Ordering::Release);
+                self.wal_filled_len.store(0, Ordering::Release);
                 if let Ok(mut cursor) = self.wal_cursor.lock() {
                     *cursor = (through, 0);
                 }
@@ -5973,6 +5998,7 @@ impl StoreCore {
                 .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
             self.wal_synced_len.store(0, Ordering::Release);
             self.wal_written_len.store(0, Ordering::Release);
+            self.wal_filled_len.store(0, Ordering::Release);
             if let Ok(mut cursor) = self.wal_cursor.lock() {
                 *cursor = (checkpoint.checkpoint_lsn, 0);
             }
@@ -6061,10 +6087,7 @@ impl StoreCore {
         {
             return Ok(true);
         }
-        let active_bytes = self
-            .filesystem
-            .file_size(&self.wal_path)
-            .map_err(|error| storage_io("inspect WAL", &self.wal_path, error))?;
+        let active_bytes = self.wal_written_len.load(Ordering::Acquire);
         let generation_bytes = root.as_ref().map_or(0, |root| {
             root.generations
                 .iter()
@@ -6113,10 +6136,7 @@ impl StoreCore {
         if policy.wal_bytes == 0 {
             return Ok(false);
         }
-        let mut wal_bytes = self
-            .filesystem
-            .file_size(&self.wal_path)
-            .map_err(|error| storage_io("inspect WAL", &self.wal_path, error))?;
+        let mut wal_bytes = self.wal_written_len.load(Ordering::Acquire);
         if self.filesystem.exists(&self.sealed_wal_path) {
             wal_bytes = wal_bytes.saturating_add(
                 self.filesystem
@@ -6749,6 +6769,30 @@ impl RustStore {
     /// Write one frame at the end of the WAL using positional `write_at` so
     /// appends can run concurrently with `wal.sync()`. It is in the file when
     /// this returns, and on disk once a sync follows.
+    /// Fill the log with zeros ahead of a frame that ends at `end`, if it
+    /// used up what was filled. Failing to is no failure of the commit: the
+    /// frame is written, and only its sync costs more.
+    fn fill_wal_past(&self, wal: &dyn FileHandle, end: u64) {
+        let filled = self.wal_filled_len.load(Ordering::Acquire);
+        if end <= filled {
+            return;
+        }
+        let mut target = end + filled.clamp(MIN_WAL_FILL, MAX_WAL_FILL);
+        if self.max_size_bytes > 0 {
+            target = target.min(self.max_size_bytes as u64);
+        }
+        static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+        let mut at = end;
+        while at < target {
+            let count = (target - at).min(ZEROS.len() as u64) as usize;
+            if write_all_at(wal, &ZEROS[..count], at).is_err() {
+                break;
+            }
+            at += count as u64;
+        }
+        self.wal_filled_len.store(at, Ordering::Release);
+    }
+
     fn append_frame_at(
         &self,
         wal: &Option<Box<dyn FileHandle>>,
@@ -6777,11 +6821,14 @@ impl RustStore {
         let wal = wal
             .as_ref()
             .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
+        // Filled before the frame is written, so that nothing done to the
+        // disk stands between logging a commit and applying it.
+        let new_len = (current_size + frame_size) as u64;
+        self.fill_wal_past(wal.as_ref(), new_len);
         if let Err(error) = write_all_at(wal.as_ref(), &frame, current_size as u64) {
             self.poisoned.store(true, Ordering::Release);
             return Err(storage_io("append WAL batch", &self.wal_path, error));
         }
-        let new_len = (current_size + frame_size) as u64;
         self.wal_written_len.store(new_len, Ordering::Release);
         self.written_lsn.store(lsn, Ordering::Release);
         if let Ok(mut cursor) = self.wal_cursor.lock() {
@@ -12165,10 +12212,10 @@ fn inspect_integrity(
     let checkpoint_lsn = checkpoint_state.committed_lsn;
     let (checkpoint_state, sealed_len) =
         RustStore::recover(filesystem.as_ref(), &sealed_wal_path, checkpoint_state, WalTail::Synced)?;
-    require_complete_wal(filesystem.as_ref(), &sealed_wal_path, sealed_len)?;
+    require_complete_wal(filesystem.as_ref(), &sealed_wal_path, sealed_len, WalTail::Synced)?;
     let (state, active_len) =
-        RustStore::recover(filesystem.as_ref(), database_path, checkpoint_state, WalTail::Synced)?;
-    require_complete_wal(filesystem.as_ref(), database_path, active_len)?;
+        RustStore::recover(filesystem.as_ref(), database_path, checkpoint_state, WalTail::Active)?;
+    require_complete_wal(filesystem.as_ref(), database_path, active_len, WalTail::Active)?;
     validate_state_integrity(&state)?;
 
     let mut files_checked = usize::from(filesystem.exists(database_path))
@@ -12233,7 +12280,12 @@ fn inspect_integrity(
     ))
 }
 
-fn require_complete_wal(filesystem: &dyn FileSystem, path: &Path, valid_len: u64) -> OQLResult<()> {
+fn require_complete_wal(
+    filesystem: &dyn FileSystem,
+    path: &Path,
+    valid_len: u64,
+    tail: WalTail,
+) -> OQLResult<()> {
     let actual_len = if filesystem.exists(path) {
         filesystem
             .file_size(path)
@@ -12241,7 +12293,13 @@ fn require_complete_wal(filesystem: &dyn FileSystem, path: &Path, valid_len: u64
     } else {
         0
     };
-    if valid_len != actual_len {
+    let filled_past = tail == WalTail::Active && actual_len > valid_len && {
+        let mut file = filesystem
+            .open(path)
+            .map_err(|error| storage_io("open WAL to check its end", path, error))?;
+        zeros_from(file.as_mut(), path, valid_len)?
+    };
+    if valid_len != actual_len && !filled_past {
         return Err(OQLError::storage_error(
             &format!(
                 "WAL '{}' has a torn or unauthenticated tail",
@@ -16782,23 +16840,27 @@ mod tests {
             let store = RustStore::new_with_fs(path, 1024 * 1024, fs.clone()).unwrap();
             store.put_document(&document("durable")).unwrap();
         }
+        // The zeros past the frames are no torn tail.
+        RustStore::check_integrity_with_fs(path, fs.clone()).unwrap();
+        let end = read_log(fs.as_ref(), path).len() as u64;
         let mut wal = fs
             .open_with_options(
                 path,
                 &FileOptions {
-                    read: false,
+                    read: true,
                     write: true,
                     create: false,
                     truncate: false,
-                    append: true,
+                    append: false,
                 },
             )
             .unwrap();
+        wal.seek(SeekFrom::Start(end)).unwrap();
         write_all(wal.as_mut(), &[0xaa, 0xbb, 0xcc]).unwrap();
         wal.sync().unwrap();
         let error = RustStore::check_integrity_with_fs(path, fs)
             .expect_err("integrity checker accepted a torn WAL tail");
-        assert!(error.to_string().contains("torn or unauthenticated tail"));
+        assert!(error.to_string().contains("invalid WAL frame magic"), "{error}");
     }
 
     #[test]
@@ -17169,7 +17231,7 @@ mod tests {
             let store = RustStore::new_with_fs(path, 1024 * 1024, fs.clone()).unwrap();
             store.put_document(&document("a")).unwrap();
         }
-        let valid_len = fs.file_size(path).unwrap();
+        let valid_len = read_log(fs.as_ref(), path).len() as u64;
         let mut file = fs
             .open_with_options(
                 path,
@@ -17182,7 +17244,7 @@ mod tests {
                 },
             )
             .unwrap();
-        file.seek(SeekFrom::End(0)).unwrap();
+        file.seek(SeekFrom::Start(valid_len)).unwrap();
         write_all(file.as_mut(), b"OWLW\x01").unwrap();
         file.sync().unwrap();
         assert!(fs.file_size(path).unwrap() > valid_len);
@@ -18333,6 +18395,18 @@ mod tests {
         file.sync().unwrap();
     }
 
+    /// A log file up to the end of its frames, without the space filled
+    /// with zeros past them.
+    fn read_log(fs: &dyn FileSystem, path: &Path) -> Vec<u8> {
+        let mut bytes = read_file(fs, path);
+        let end = scan_wal_frames_in_bytes(&bytes, path)
+            .unwrap()
+            .last()
+            .map_or(0, |(_, _, end)| *end);
+        bytes.truncate(end);
+        bytes
+    }
+
     /// The frames of a log file, as the offset and length of each.
     fn frame_spans(wal: &[u8]) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
@@ -18359,7 +18433,7 @@ mod tests {
                 store.put_document(&document(id)).unwrap();
             }
         }
-        let wal = read_file(fs.as_ref(), path);
+        let wal = read_log(fs.as_ref(), path);
         let spans = frame_spans(&wal);
         assert_eq!(spans.len(), 3);
         let frame = |index: usize| wal[spans[index].0..spans[index].0 + spans[index].1].to_vec();
@@ -18469,7 +18543,7 @@ mod tests {
             store.put_document(&document("a")).unwrap();
             store.put_document(&document("b")).unwrap();
         }
-        let wal = read_file(fs.as_ref(), path);
+        let wal = read_log(fs.as_ref(), path);
         let (last, _) = *frame_spans(&wal).last().unwrap();
         overwrite_at(fs.as_ref(), path, (last + WAL_HEADER_LEN + 12) as u64, &[0xff]);
 
@@ -18551,7 +18625,7 @@ mod tests {
         }
         // Rewrite every frame in the version 2 layout: no synced point,
         // reserved bytes zero and a CRC-32 over the payload alone.
-        let wal = read_file(fs.as_ref(), path);
+        let wal = read_log(fs.as_ref(), path);
         let mut legacy = Vec::new();
         let mut offset = 0usize;
         let mut frames = 0;
@@ -19468,7 +19542,7 @@ mod tests {
             assert_eq!(base.sequence, 1);
             store.put_document(&document("delta")).unwrap();
 
-            let delta = read_file(fs.as_ref(), path);
+            let delta = read_log(fs.as_ref(), path);
             let delta_path = Path::new("manifest-delta-recovery.owl.wal-delta.0");
             let mut delta_file = fs.create(delta_path).unwrap();
             write_all(delta_file.as_mut(), &delta).unwrap();
