@@ -538,6 +538,11 @@ impl Postgres {
         Ok(())
     }
 
+    pub fn setting(&self, name: &str) -> Result<String> {
+        let row = self.client.borrow_mut().query_one("SELECT current_setting($1)", &[&name])?;
+        Ok(row.get(0))
+    }
+
     /// The settings that bear on a timing.
     pub fn settings(&self) -> Result<String> {
         let mut client = self.client.borrow_mut();

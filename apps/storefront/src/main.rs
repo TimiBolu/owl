@@ -75,6 +75,20 @@ enum Command {
         #[arg(long)]
         postgres: String,
     },
+    /// Many clients at once against a running owl-server and a running
+    /// PostgreSQL: throughput, latency and memory.
+    Load {
+        #[arg(long, default_value_t = 100000)]
+        orders: usize,
+        #[arg(long, value_delimiter = ',', default_value = "1,8,32,64")]
+        clients: Vec<usize>,
+        /// Measured seconds for each cell, after two of warm-up.
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        /// The PostgreSQL server, on this machine.
+        #[arg(long)]
+        postgres: String,
+    },
     /// Report Owl's memory at each stage of loading, checkpointing,
     /// reopening and querying a dataset. SQLite is not involved.
     Memory {
@@ -117,6 +131,9 @@ fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
         Command::Wire { orders, samples, postgres } => wire(orders, samples, &postgres),
+        Command::Load { orders, clients, seconds, postgres } => {
+            load_test(orders, &clients, seconds, &postgres)
+        }
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
             let loaded = load(orders)?;
@@ -239,6 +256,22 @@ const POSTGRES_QUERIES: [(&str, &str); 3] = [
     ("q05_latest_orders_per_customer", include_str!("../queries/q05_latest_orders_per_customer.pg.sql")),
     ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
 ];
+
+fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str) -> Result<()> {
+    let data = data::generate(orders);
+    let directory = storefront::scratch()?;
+    let path = directory.path().join("storefront.owl");
+    let owl = Owl::open(&path)?;
+    owl.load(&data).context("loading Owl")?;
+    owl.checkpoint()?;
+    // The server opens the database itself.
+    drop(owl);
+    let postgres =
+        Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
+    postgres.load(&data).context("loading PostgreSQL")?;
+    println!("{} rows loaded into each engine ({orders} orders)", data.rows());
+    storefront::load::measure(&path, &data, &postgres, connection, clients, seconds)
+}
 
 fn wire(orders: usize, samples: usize, connection: &str) -> Result<()> {
     let data = data::generate(orders);

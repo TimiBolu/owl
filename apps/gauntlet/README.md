@@ -282,6 +282,60 @@ that run decodes the rows it reads, which are then held.
 This is one client asking one query at a time. It says nothing about many at
 once.
 
+## Many clients at once
+
+The storefront's `load` command puts the same rows in both engines, then has
+1, 8, 32 and 64 clients ask at once, each asking again as soon as it is
+answered. It gives requests a second, the middle and 99th percentile of the
+time to an answer, and the memory the server's processes hold (their
+proportional set size, which leaves out the operating system's file cache).
+
+```bash
+cargo run --release -p storefront -- load --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
+```
+
+The workload was fixed before anything was timed: 100,000 orders; of the reads,
+six in ten are one order with its lines, three a customer's last ten orders and
+one the twenty newest paid orders; then the same with one request in ten
+changing an order's status. Both engines have a write on disk before they
+answer it. Each cell is ten seconds after two of warm-up. PostgreSQL runs as
+installed and with the settings above. The clients share the machine with the
+server.
+Over HTTP the client also decodes the answer, as the driver does; the other two
+leave it as it arrives.
+
+Measured on 2026-12-26 against PostgreSQL 18.7, once as installed and twice
+tuned. PostgreSQL's settings do not touch Owl, so Owl's figures are the range
+over all three runs. No request failed.
+
+Requests a second:
+
+| Reads only, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
+|---|---|---|---|---|
+| 1 | 5,500–7,700 | 12,200–14,300 | 22,000 | 19,300–21,100 |
+| 8 | 14,200–17,800 | 30,400–34,100 | 61,100 | 50,400–62,500 |
+| 32 | 16,500–20,400 | 28,400–35,600 | 53,400 | 40,900–43,800 |
+| 64 | 16,000–19,000 | 27,100–28,200 | 38,000 | 39,300–39,500 |
+
+| One write in ten, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
+|---|---|---|---|---|
+| 1 | 3,500–3,700 | 4,900–5,300 | 11,400 | 10,200–12,300 |
+| 8 | 5,500–7,100 | 9,400–10,600 | 33,400 | 28,100–32,000 |
+| 32 | 6,000–6,500 | 6,900–8,000 | 34,800 | 30,000–32,200 |
+| 64 | 5,400–5,800 | 10,800–12,400 | 29,400 | 27,800–29,800 |
+
+With 64 clients:
+
+| | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
+|---|---|---|---|---|
+| Reads only, p99 ms | 8–10 | 7–8 | 5 | 4 |
+| One write in ten, p99 ms | 55–56 | 15–18 | 9 | 9–10 |
+| Reads only, MiB | 340–360 | 370–380 | 250 | 420–430 |
+| One write in ten, MiB | 710–770 | 1,030–1,210 | 260 | 440 |
+
+Owl is behind PostgreSQL in nearly every cell, by more with writes in the mix
+than without.
+
 ## Results
 
 2,000 people, 74,612 rows, run on 2026-12-26 on an 8-core Linux machine

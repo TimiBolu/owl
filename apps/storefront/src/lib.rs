@@ -3,6 +3,7 @@
 
 pub mod data;
 pub mod engines;
+pub mod load;
 pub mod wire;
 
 /// An empty directory for a benchmark's databases, on the disk the project
