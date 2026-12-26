@@ -2141,11 +2141,13 @@ dependencies = [
  "chrono",
  "clap",
  "mimalloc",
+ "owl-client",
  "owl_db",
  "postgres",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

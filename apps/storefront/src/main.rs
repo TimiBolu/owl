@@ -64,6 +64,17 @@ enum Command {
         #[arg(long)]
         postgres: Option<String>,
     },
+    /// Time every query over localhost: a running owl-server against a
+    /// running PostgreSQL, one client.
+    Wire {
+        #[arg(long, default_value_t = 100000)]
+        orders: usize,
+        #[arg(long, default_value_t = 15)]
+        samples: usize,
+        /// The PostgreSQL server, as for `check`.
+        #[arg(long)]
+        postgres: String,
+    },
     /// Report Owl's memory at each stage of loading, checkpointing,
     /// reopening and querying a dataset. SQLite is not involved.
     Memory {
@@ -105,6 +116,7 @@ enum Command {
 fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
+        Command::Wire { orders, samples, postgres } => wire(orders, samples, &postgres),
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
             let loaded = load(orders)?;
@@ -227,6 +239,33 @@ const POSTGRES_QUERIES: [(&str, &str); 3] = [
     ("q05_latest_orders_per_customer", include_str!("../queries/q05_latest_orders_per_customer.pg.sql")),
     ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
 ];
+
+fn wire(orders: usize, samples: usize, connection: &str) -> Result<()> {
+    let data = data::generate(orders);
+    let directory = storefront::scratch()?;
+    let path = directory.path().join("storefront.owl");
+    let owl = Owl::open(&path)?;
+    owl.load(&data).context("loading Owl")?;
+    owl.checkpoint()?;
+    // The server opens the database itself.
+    drop(owl);
+    let postgres =
+        Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
+    postgres.load(&data).context("loading PostgreSQL")?;
+    println!("{} rows loaded into each engine ({orders} orders)", data.rows());
+    let cases: Vec<_> = QUERIES
+        .iter()
+        .map(|(name, oql, sql)| storefront::wire::Case {
+            name,
+            oql,
+            sql: POSTGRES_QUERIES
+                .iter()
+                .find(|(query, _)| query == name)
+                .map_or(sql, |(_, sql)| sql),
+        })
+        .collect();
+    storefront::wire::measure(&path, &postgres, &cases, samples)
+}
 
 fn check(orders: usize, postgres: Option<&str>) -> Result<()> {
     let loaded = load(orders)?;

@@ -412,6 +412,12 @@ impl Sqlite {
     }
 }
 
+/// One query, prepared on a PostgreSQL server.
+pub struct Prepared {
+    rows: postgres::Statement,
+    json: postgres::Statement,
+}
+
 /// A PostgreSQL server somebody else is running, used as a second answer to
 /// check against. Everything is made inside one schema of the database named,
 /// which is dropped and made again each time.
@@ -503,6 +509,52 @@ impl Postgres {
             &[],
         )?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// A query prepared twice over: as it is, and gathering its rows into
+    /// one JSON array.
+    pub fn prepare(&self, source: &str) -> Result<Prepared> {
+        let source = source.trim_end().trim_end_matches(';');
+        let mut client = self.client.borrow_mut();
+        Ok(Prepared {
+            rows: client.prepare(source)?,
+            json: client.prepare(&format!(
+                "SELECT COALESCE(json_agg(answer), '[]'::json) FROM (\n{source}\n) AS answer"
+            ))?,
+        })
+    }
+
+    pub fn run_json(&self, prepared: &Prepared) -> Result<Vec<Json>> {
+        let row = self.client.borrow_mut().query_one(&prepared.json, &[])?;
+        match row.get(0) {
+            Json::Array(rows) => Ok(rows),
+            other => Err(anyhow!("expected an array, got {other}")),
+        }
+    }
+
+    /// Have the rows sent, and decode none of them.
+    pub fn run_rows(&self, prepared: &Prepared) -> Result<()> {
+        self.client.borrow_mut().query(&prepared.rows, &[])?;
+        Ok(())
+    }
+
+    /// The settings that bear on a timing.
+    pub fn settings(&self) -> Result<String> {
+        let mut client = self.client.borrow_mut();
+        let mut settings = Vec::new();
+        for name in [
+            "server_version",
+            "shared_buffers",
+            "effective_cache_size",
+            "work_mem",
+            "random_page_cost",
+            "max_parallel_workers_per_gather",
+            "jit",
+        ] {
+            let value: String = client.query_one("SELECT current_setting($1)", &[&name])?.get(0);
+            settings.push(format!("{name} {value}"));
+        }
+        Ok(settings.join(", "))
     }
 
     pub fn load(&self, data: &Dataset) -> Result<()> {

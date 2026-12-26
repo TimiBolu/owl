@@ -76,6 +76,20 @@ enum Command {
         #[arg(long)]
         postgres: Option<String>,
     },
+    /// Time every query over localhost: a running owl-server against a
+    /// running PostgreSQL, one client.
+    Wire {
+        #[arg(long, default_value_t = 2000)]
+        people: usize,
+        #[arg(long)]
+        only: Option<String>,
+        /// Timed runs per query, after one untimed first run.
+        #[arg(long, default_value_t = 15)]
+        samples: usize,
+        /// The PostgreSQL server, as for `check`.
+        #[arg(long)]
+        postgres: String,
+    },
     /// Where each query's time and memory go on Owl: parsing, binding,
     /// running, and turning rows into JSON, with the allocations of a run.
     Profile {
@@ -994,6 +1008,40 @@ fn median_ms(samples: usize, mut run: impl FnMut() -> Result<()>) -> Result<f64>
     Ok(timings[timings.len() / 2])
 }
 
+fn wire(people: usize, only: Option<&str>, samples: usize, connection: &str) -> Result<()> {
+    let queries = queries(only)?;
+    let tables = data::generate(people);
+    let directory = storefront::scratch()?;
+    let path = directory.path().join("gauntlet.owl");
+    let owl = Owl::open_with(&path, include_str!("../schema.oql"))?;
+    let postgres = Postgres::open(connection, "owl_check_gauntlet", include_str!("../schema.sql"))?;
+    let mut rows = 0;
+    for table in &tables {
+        rows += table.rows.len();
+        for batch in table.rows.chunks(BATCH) {
+            owl.insert_rows(table.name, batch.iter().map(owl_row).collect())?;
+        }
+        load_postgres(&postgres, table)
+            .with_context(|| format!("loading {} into PostgreSQL", table.name))?;
+    }
+    owl.checkpoint()?;
+    // The server opens the database itself.
+    drop(owl);
+    postgres.analyze()?;
+    println!("{rows} rows loaded into each engine ({people} people)");
+    let cases: Vec<_> = queries
+        .iter()
+        .filter_map(|query| {
+            Some(storefront::wire::Case {
+                name: &query.name,
+                oql: query.oql.as_deref()?,
+                sql: query.postgres_sql.as_deref().unwrap_or(&query.sql),
+            })
+        })
+        .collect();
+    storefront::wire::measure(&path, &postgres, &cases, samples)
+}
+
 fn run(people: usize, only: Option<&str>, samples: Option<usize>, postgres: Option<&str>) -> Result<()> {
     let queries = queries(only)?;
     let mut loaded = load(people)?;
@@ -1167,6 +1215,9 @@ fn main() -> Result<()> {
             run(people, only.as_deref(), None, postgres.as_deref())
         }
         Command::Bench { people, only, samples } => run(people, only.as_deref(), Some(samples), None),
+        Command::Wire { people, only, samples, postgres } => {
+            wire(people, only.as_deref(), samples, &postgres)
+        }
         Command::Profile { people, only, samples } => profile(people, only.as_deref(), samples),
         Command::Show { people, rows, queries } => show(people, rows, &queries),
         Command::Columns { people, samples } => columns::run(&load(people)?.owl, samples),

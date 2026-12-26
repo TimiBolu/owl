@@ -3,6 +3,7 @@
 
 pub mod data;
 pub mod engines;
+pub mod wire;
 
 /// An empty directory for a benchmark's databases, on the disk the project
 /// is on. The system's temporary directory is often held in memory, where a

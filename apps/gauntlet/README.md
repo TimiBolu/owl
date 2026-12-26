@@ -214,6 +214,69 @@ docker run -d --rm --name owl-pg-check -e POSTGRES_HOST_AUTH_METHOD=trust -e POS
 cargo run --release -p gauntlet -- check --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
 ```
 
+## Timing over the network
+
+`wire` times every query as an application would see it: one client, over
+localhost, against a running `owl-server` and a running PostgreSQL. The
+storefront has the same command.
+
+```bash
+cargo build --release -p owl-server -p gauntlet -p storefront
+```
+
+```bash
+cargo run --release -p gauntlet -- wire --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
+```
+
+It prints four times for a query: Owl by HTTP, as its drivers ask; Owl by its
+binary protocol, prepared; PostgreSQL, prepared, answering one JSON array as
+Owl does; and PostgreSQL, prepared, answering rows the client does not decode.
+The ratio is Owl's binary time over the sooner of PostgreSQL's two.
+
+Run PostgreSQL natively. In a container that runs inside a virtual machine, as
+Docker Desktop's do, its times carry the machine's cost and `owl-server`'s do
+not. PostgreSQL is timed twice, as installed and with these settings, chosen
+for the 8-core, 30 GiB machine before anything was timed:
+
+```
+shared_buffers = 8GB
+effective_cache_size = 20GB
+work_mem = 64MB
+random_page_cost = 1.1
+max_parallel_workers_per_gather = 4
+jit = off
+```
+
+Measured on 2026-12-26 on that machine against PostgreSQL 18.7: the gauntlet at
+2,000 people and the storefront at 100,000 orders, 15 timed runs a query. Owl
+is timed by its binary protocol, PostgreSQL by the sooner of its two ways.
+Tuned was run twice, and both runs are given.
+
+| Suite | PostgreSQL | Owl, total ms | PostgreSQL, total ms | Owl slower on |
+|---|---|---|---|---|
+| Gauntlet, 44 queries | as installed | 262 | 372 | 10 |
+| Gauntlet, 44 queries | tuned | 277, 280 | 351, 357 | 14, 11 |
+| Storefront, 16 queries | as installed | 599 | 899 | 7 |
+| Storefront, 16 queries | tuned | 592, 601 | 608, 613 | 8, 7 |
+
+The totals rest on a few long queries. Without the storefront's
+q11_above_own_average, about 300 ms on Owl and 434 on tuned PostgreSQL,
+PostgreSQL's total is well under Owl's.
+
+Where Owl is furthest behind (tuned, first run):
+
+| Query | Owl ms | PostgreSQL ms |
+|---|---|---|
+| q09_units_by_product | 180.0 | 47.4 |
+| q02_recent_paid | 0.102 | 0.040 |
+| g14_unwind_with_parent | 61.2 | 25.9 |
+| g17_pairs_at_one_level | 0.80 | 0.37 |
+| g10_running_total | 2.09 | 0.98 |
+| g18_moving_window | 2.15 | 1.03 |
+
+This is one client asking one query at a time. It says nothing about many at
+once.
+
 ## Results
 
 2,000 people, 74,612 rows, run on 2026-12-26 on an 8-core Linux machine
