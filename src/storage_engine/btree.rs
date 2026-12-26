@@ -1120,51 +1120,50 @@ impl BTreeIndex {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<(BTreeMap<Vec<u8>, Postings>, bool), String> {
-        let (base, local, tombstones) = {
-            let inner = self
-                .inner
-                .read()
-                .map_err(|_| "B-tree read lock poisoned".to_string())?;
-            let tombstones = inner
-                .tombstones
-                .range((start.clone(), end.clone()))
-                .cloned()
-                .collect::<Vec<_>>();
-            // The first N keys of a merged ordered stream can only contain
-            // keys from the first N keys of each input. Base tombstones may
-            // remove candidates, so allow one additional base key per
-            // tombstone in the requested range.
-            let source_limit = limit.map(|limit| limit.saturating_add(tombstones.len()));
-            let local: Vec<_> = if descending {
-                let entries = inner.entries.range((start.clone(), end.clone())).rev();
-                match source_limit {
-                    Some(limit) => entries
-                        .take(limit)
-                        .map(|(key, postings)| (key.clone(), postings.clone()))
-                        .collect(),
-                    None => entries
-                        .map(|(key, postings)| (key.clone(), postings.clone()))
-                        .collect(),
+        // Held until both sources have been read, so that they and the
+        // removed keys are of one moment.
+        let inner = self
+            .inner
+            .read()
+            .map_err(|_| "B-tree read lock poisoned".to_string())?;
+        // Removed keys are looked up as the read reaches them, not gathered
+        // first: a range can have lost many more keys since the last
+        // checkpoint than this read will pass. The checkpoint may still
+        // give keys that have since been removed, so it is asked for that
+        // many postings more, once it is known how many there were.
+        let mut extra = 0usize;
+        let (base_limit, base_entries, removed) = loop {
+            let base_limit = limit.map(|limit| limit.saturating_add(extra));
+            let entries = inner
+                .base
+                .as_ref()
+                .map(|base| base.range_entries_from(start.clone(), end.clone(), base_limit, descending))
+                .transpose()?
+                .unwrap_or_default();
+            let mut removed = Vec::new();
+            let (mut given, mut lost) = (0usize, 0usize);
+            for (at, (key, postings)) in entries.iter().enumerate() {
+                given += postings.len();
+                if inner.tombstones.contains(key) {
+                    lost += postings.len();
+                    removed.push(at);
                 }
-            } else {
-                let entries = inner.entries.range((start.clone(), end.clone()));
-                match source_limit {
-                    Some(limit) => entries
-                        .take(limit)
-                        .map(|(key, postings)| (key.clone(), postings.clone()))
-                        .collect(),
-                    None => entries
-                        .map(|(key, postings)| (key.clone(), postings.clone()))
-                        .collect(),
-                }
-            };
-            (inner.base.clone(), local, tombstones)
+            }
+            if lost <= extra || base_limit.is_none_or(|limit| given < limit) {
+                break (base_limit, entries, removed);
+            }
+            extra = lost.max(extra.saturating_mul(2));
         };
-        let base_limit = limit.map(|limit| limit.saturating_add(tombstones.len()));
-        let base_entries = base
-            .map(|base| base.range_entries_from(start, end, base_limit, descending))
-            .transpose()?
-            .unwrap_or_default();
+        let local: Vec<_> = {
+            let range = inner.entries.range((start, end));
+            let take = base_limit.unwrap_or(usize::MAX);
+            let copy = |(key, postings): (&Vec<u8>, &Postings)| (key.clone(), postings.clone());
+            match descending {
+                true => range.rev().take(take).map(copy).collect(),
+                false => range.take(take).map(copy).collect(),
+            }
+        };
+        drop(inner);
         // Where each source may have stopped short of the range's end. The
         // checkpoint stops only once it has given its limit in postings.
         let base_stop = base_limit
@@ -1183,13 +1182,13 @@ impl BTreeIndex {
             (Some(base), Some(local)) => Some(if descending { base.max(local) } else { base.min(local) }),
             (stop, None) | (None, stop) => stop,
         };
+        let mut removed = removed.into_iter().peekable();
         let mut merged = base_entries
             .into_iter()
-            .map(|(key, postings)| (key, postings.into_iter().collect()))
+            .enumerate()
+            .filter(|(at, _)| removed.next_if_eq(at).is_none())
+            .map(|(_, (key, postings))| (key, postings.into_iter().collect()))
             .collect::<BTreeMap<_, _>>();
-        for key in tombstones {
-            merged.remove(&key);
-        }
         for (key, postings) in local {
             merged.insert(key, postings);
         }
