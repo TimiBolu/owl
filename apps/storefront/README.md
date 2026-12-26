@@ -65,34 +65,34 @@ times ad-hoc OQL against a loaded dataset.
 
 ## Results
 
-Run on 2026-12-24 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000
+Run on 2026-12-26 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000
 orders (247,048 rows in total). Times are medians of seven runs, in
 milliseconds, on a database just loaded.
 
 | Query | Owl | SQLite | Owl ÷ SQLite |
 |---|---:|---:|---:|
 | q01 one order with customer and items | 0.011 | 0.010 | 1.1× |
-| q02 twenty most recent paid orders | 0.031 | 0.019 | 1.6× |
-| q03 large orders from one country | 9.26 | 10.81 | 0.9× |
-| q04 customers by lifetime spend | 25.01 | 117 | 0.2× |
-| q05 three latest orders per gold customer | 0.827 | 1.03 | 0.8× |
-| q06 orders and revenue by status | 10.37 | 81.38 | 0.1× |
-| q07 paid revenue by month | 37.43 | 29.43 | 1.3× |
-| q08 paid revenue by customer country | 16.08 | 65.51 | 0.2× |
-| q09 best-selling products from line items | 62.91 | 722 | 0.1× |
-| q10 paid customers with no ticket | 2.68 | 7.57 | 0.4× |
-| q11 orders above their customer's average | 308 | 1032 | 0.3× |
-| q12 category tree with statistics | 0.304 | 0.552 | 0.6× |
-| q13 customers per country | 1.96 | 2.58 | 0.8× |
-| q14 countries buying in one month | 3.89 | 7.18 | 0.5× |
-| q15 payments by method in a quarter | 2.77 | 11.87 | 0.2× |
-| q16 best-reviewed products | 11.62 | 33.15 | 0.4× |
+| q02 twenty most recent paid orders | 0.033 | 0.021 | 1.6× |
+| q03 large orders from one country | 11.45 | 12.82 | 0.9× |
+| q04 customers by lifetime spend | 19.32 | 132 | 0.1× |
+| q05 three latest orders per gold customer | 0.412 | 1.12 | 0.4× |
+| q06 orders and revenue by status | 11.01 | 90.02 | 0.1× |
+| q07 paid revenue by month | 38.86 | 35.22 | 1.1× |
+| q08 paid revenue by customer country | 18.33 | 77.15 | 0.2× |
+| q09 best-selling products from line items | 65.85 | 1009 | 0.1× |
+| q10 paid customers with no ticket | 4.11 | 9.84 | 0.4× |
+| q11 orders above their customer's average | 341 | 1094 | 0.3× |
+| q12 category tree with statistics | 0.352 | 0.651 | 0.5× |
+| q13 customers per country | 2.26 | 3.02 | 0.7× |
+| q14 countries buying in one month | 5.24 | 9.01 | 0.6× |
+| q15 payments by method in a quarter | 3.16 | 13.65 | 0.2× |
+| q16 best-reviewed products | 12.78 | 37.21 | 0.3× |
 
-Loading took 5.3 s for Owl (46,559 rows/s, 63 MiB on disk) and 5.9 s for
-SQLite (42,228 rows/s, 56 MiB); a second run took 6.2 s and 6.4 s.
+Loading took 5.5 s for Owl (44,837 rows/s, 63 MiB on disk) and 6.1 s for
+SQLite (40,353 rows/s, 56 MiB); a second run took 6.9 s and 7.5 s.
 
 Owl is faster than SQLite on thirteen queries. SQLite is faster on three: q01
-(1.2×), q02 (1.6×) and q07 (1.3×). All sixteen return the same rows as SQLite.
+(1.1×), q02 (1.6×) and q07 (1.1×). All sixteen return the same rows as SQLite.
 These times do not show the first run after reopening a database, where q01 and
 q02 are slower than later runs
 ([measurements](../../docs/NESTED_COLUMNS_DESIGN.md#results)).

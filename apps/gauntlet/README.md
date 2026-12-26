@@ -200,61 +200,61 @@ pick queries by name.
 
 ## Results
 
-2,000 people, 74,612 rows, run on 2026-12-24 on an 8-core Linux machine
+2,000 people, 74,612 rows, run on 2026-12-26 on an 8-core Linux machine
 (i7-1185G7, 30 GiB). Times are the median of 21 runs in milliseconds, with every
 row in memory; the ratio is Owl over SQLite, so below 1 is faster. Owl runs on
 mimalloc, as its server does, keeps its parsed queries by their text, and SQLite
-keeps its prepared statements. All 44 queries return the same rows: 22 are faster
-on Owl and 22 are within five times. Summed over the 44, Owl takes 309 ms and
-SQLite 474 ms, and two queries, `g12` and `g13`, are nearly half of Owl's total.
-A second run gave totals of 353 and 558 ms.
+keeps its prepared statements. All 44 queries return the same rows: 31 are faster
+on Owl, 2 are level and 11 are slower, the furthest behind by 1.9 times. Summed
+over the 44, Owl takes 239 ms and SQLite 517 ms, and two queries, `g12` and
+`g13`, are 46% of Owl's total. A second run gave totals of 241 and 552 ms.
 
 | Query | Owl | SQLite | Ratio |
 |---|---:|---:|---:|
-| `g01_distinct_per_group` | 4.1 | 2.9 | 1.4x |
-| `g02_salary_spread` | 1.0 | 2.7 | 0.4x |
-| `g03_unit_medians` | 1.6 | 3.1 | 0.5x |
-| `g04_owners_or_managers` | 0.19 | 0.36 | 0.5x |
-| `g05_owner_and_manager` | 0.34 | 0.27 | 1.2x |
-| `g06_subtree_headcount` | 0.74 | 0.19 | 3.8x |
-| `g07_management_chain` | 0.020 | 0.22 | 0.1x |
-| `g08_transitive_blockers` | 0.029 | 1.7 | 0.0x |
-| `g09_two_levels_of_reports` | 0.19 | 0.055 | 3.4x |
-| `g10_running_total` | 0.78 | 5.5 | 0.1x |
-| `g11_salary_rank` | 1.8 | 3.5 | 0.5x |
-| `g12_sessions` | 69.4 | 116.9 | 0.6x |
-| `g13_longest_gap` | 65.1 | 88.4 | 0.7x |
-| `g14_unwind_with_parent` | 18.0 | 75.8 | 0.2x |
-| `g15_share_of_unit` | 3.4 | 3.2 | 1.1x |
-| `g16_pay_spread` | 0.82 | 0.39 | 2.1x |
+| `g01_distinct_per_group` | 3.6 | 2.9 | 1.2x |
+| `g02_salary_spread` | 1.1 | 2.8 | 0.4x |
+| `g03_unit_medians` | 1.2 | 3.2 | 0.4x |
+| `g04_owners_or_managers` | 0.086 | 0.36 | 0.2x |
+| `g05_owner_and_manager` | 0.35 | 0.28 | 1.2x |
+| `g06_subtree_headcount` | 0.18 | 0.20 | 0.9x |
+| `g07_management_chain` | 0.024 | 0.22 | 0.1x |
+| `g08_transitive_blockers` | 0.026 | 1.8 | 0.0x |
+| `g09_two_levels_of_reports` | 0.060 | 0.053 | 1.1x |
+| `g10_running_total` | 0.84 | 6.2 | 0.1x |
+| `g11_salary_rank` | 1.7 | 3.8 | 0.4x |
+| `g12_sessions` | 55.1 | 127 | 0.4x |
+| `g13_longest_gap` | 54.6 | 94.7 | 0.6x |
+| `g14_unwind_with_parent` | 18.5 | 86.7 | 0.2x |
+| `g15_share_of_unit` | 1.4 | 3.4 | 0.4x |
+| `g16_pay_spread` | 0.15 | 0.41 | 0.4x |
 | `g17_pairs_at_one_level` | 0.46 | 0.24 | 1.9x |
-| `g18_moving_window` | 1.3 | 1.0 | 1.3x |
-| `g19_budget_down_the_tree` | 0.20 | 0.074 | 2.7x |
-| `g20_routes_to_blockers` | 1.2 | 0.25 | 4.8x |
-| `h01_org_rollup` | 6.2 | 8.0 | 0.8x |
-| `h02_unit_tree` | 0.092 | 0.25 | 0.4x |
-| `h03_deep_forward_filter` | 7.8 | 4.0 | 2.0x |
-| `h04_colleagues` | 0.73 | 0.31 | 2.3x |
-| `h05_cross_tenant` | 2.0 | 3.7 | 0.5x |
+| `g18_moving_window` | 1.5 | 1.0 | 1.4x |
+| `g19_budget_down_the_tree` | 0.058 | 0.076 | 0.8x |
+| `g20_routes_to_blockers` | 0.35 | 0.26 | 1.4x |
+| `h01_org_rollup` | 7.9 | 9.0 | 0.9x |
+| `h02_unit_tree` | 0.086 | 0.24 | 0.4x |
+| `h03_deep_forward_filter` | 2.3 | 4.2 | 0.6x |
+| `h04_colleagues` | 0.59 | 0.32 | 1.9x |
+| `h05_cross_tenant` | 1.8 | 3.8 | 0.5x |
 | `h06_overallocated` | 1.9 | 1.6 | 1.2x |
-| `h07_no_local_assignee` | 1.4 | 0.90 | 1.6x |
-| `h08_above_unit_average` | 1.1 | 8.7 | 0.1x |
-| `h09_outearned_managers` | 0.18 | 0.084 | 2.2x |
-| `h10_states_by_org` | 3.7 | 11.0 | 0.3x |
-| `h11_monthly_flow` | 21.0 | 22.0 | 1.0x |
-| `h12_top_earners_per_unit` | 1.0 | 0.97 | 1.1x |
-| `h13_late_limit` | 0.84 | 0.46 | 1.8x |
-| `h14_skewed_tenant` | 2.5 | 2.0 | 1.3x |
-| `h15_heavy_worklogs` | 18.1 | 6.6 | 2.8x |
-| `h16_worklog_by_author` | 24.6 | 53.9 | 0.5x |
-| `h17_label_histogram` | 6.0 | 10.2 | 0.6x |
-| `h18_distinct_assignees` | 3.7 | 3.8 | 1.0x |
-| `h19_deep_offset` | 5.6 | 7.5 | 0.7x |
-| `h20_blocked_two_hops` | 15.2 | 10.3 | 1.5x |
-| `h21_rollup_fixed_depth` | 0.16 | 0.083 | 2.0x |
-| `h22_null_logic` | 0.75 | 1.3 | 0.6x |
-| `h23_or_across_relationships` | 0.31 | 1.1 | 0.3x |
-| `h24_everything_at_once` | 13.4 | 9.0 | 1.5x |
+| `h07_no_local_assignee` | 1.1 | 0.92 | 1.2x |
+| `h08_above_unit_average` | 0.93 | 9.2 | 0.1x |
+| `h09_outearned_managers` | 0.073 | 0.081 | 0.9x |
+| `h10_states_by_org` | 4.0 | 12.1 | 0.3x |
+| `h11_monthly_flow` | 16.9 | 24.3 | 0.7x |
+| `h12_top_earners_per_unit` | 0.70 | 1.0 | 0.7x |
+| `h13_late_limit` | 0.56 | 0.48 | 1.2x |
+| `h14_skewed_tenant` | 1.1 | 2.1 | 0.5x |
+| `h15_heavy_worklogs` | 4.8 | 7.0 | 0.7x |
+| `h16_worklog_by_author` | 25.0 | 58.6 | 0.4x |
+| `h17_label_histogram` | 5.2 | 11.1 | 0.5x |
+| `h18_distinct_assignees` | 4.1 | 4.0 | 1.0x |
+| `h19_deep_offset` | 5.5 | 8.1 | 0.7x |
+| `h20_blocked_two_hops` | 2.5 | 11.1 | 0.2x |
+| `h21_rollup_fixed_depth` | 0.11 | 0.084 | 1.3x |
+| `h22_null_logic` | 0.59 | 1.4 | 0.4x |
+| `h23_or_across_relationships` | 0.33 | 1.2 | 0.3x |
+| `h24_everything_at_once` | 9.4 | 9.6 | 1.0x |
 
 ### With a memory budget
 
