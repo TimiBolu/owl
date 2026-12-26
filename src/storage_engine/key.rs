@@ -158,6 +158,17 @@ impl TypedKey {
         ))
     }
 
+    /// The bytes of a key's first value. Two keys of an index begin with the
+    /// same bytes here exactly when they hold the same first value.
+    pub(crate) fn first_component(key: &[u8]) -> OQLResult<&[u8]> {
+        let mut cursor = 1;
+        if key.first().copied() != Some(KEY_VERSION) || key.len() <= cursor {
+            return Err(OQLError::storage_error("ordered index key cannot be read", None));
+        }
+        skip_component(key, &mut cursor)?;
+        Ok(&key[1..cursor])
+    }
+
     pub fn prefix_successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
         for index in (0..key.len()).rev() {
             if key[index] != u8::MAX {

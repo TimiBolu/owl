@@ -5872,13 +5872,23 @@ impl<S: DocumentStore> QueryExecutor<S> {
         else {
             return Ok(None);
         };
+        let offset = match query.operations.get(sort_at + 1) {
+            Some(Operation::Offset(offset)) => Some(*offset),
+            _ => None,
+        };
+        let limit_at = sort_at + 1 + usize::from(offset.is_some());
         let (Some(Operation::Sort(sort)), Some(Operation::Limit(limit))) = (
             query.operations.get(sort_at),
-            query.operations.get(sort_at + 1),
+            query.operations.get(limit_at),
         ) else {
             return Ok(None);
         };
         let filters = &query.operations[..sort_at];
+        // A filtered read takes its first rows only; an offset is served
+        // when there is no filter.
+        if offset.is_some() && !filters.is_empty() {
+            return Ok(None);
+        }
         let schema = self.schema_of(&query.collection)?;
         if sort.fields.is_empty()
             || query
@@ -5902,6 +5912,19 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some(schema) = schema else {
             return Ok(None);
         };
+
+        if filters.is_empty() {
+            let offset = offset.unwrap_or(0);
+            let Some(mut documents) =
+                self.top_of_index(&query.collection, &schema, sort, offset, *limit)?
+            else {
+                return Ok(None);
+            };
+            for operation in &query.operations[limit_at + 1..] {
+                documents = self.apply_operation(documents, operation, &query.collection)?;
+            }
+            return Ok(Some(documents));
+        }
 
         // Only worth doing when the index really supplies the order.
         let mut first_rows = filters.to_vec();
@@ -5985,6 +6008,156 @@ impl<S: DocumentStore> QueryExecutor<S> {
             documents = self.apply_operation(documents, operation, &query.collection)?;
         }
         Ok(Some(documents))
+    }
+
+    /// The rows `sort {..}.offset(offset).limit(limit)` gives of a whole
+    /// collection, read from an index led by the first key of the sort.
+    ///
+    /// The index's entries are walked to the last place wanted, and only the
+    /// rows of that page, with any that tie with them on the first key, are
+    /// read and sorted. `None` when there is no such index, or it cannot be
+    /// trusted to give the order `sort` does.
+    fn top_of_index(
+        &self,
+        collection: &str,
+        schema: &Schema,
+        sort: &SortBlock,
+        offset: u64,
+        limit: u64,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        use crate::storage::{ScalarIndexBound, ScalarIndexDirection, ScalarIndexRange};
+        use crate::storage_engine::TypedKey;
+
+        /// The most entries walked, and the most rows read, for one page.
+        const ENTRIES: u64 = 100_000;
+        const ROWS: usize = 10_000;
+
+        let Expression::FieldAccess(key) = &sort.fields[0].expression else {
+            return Ok(None);
+        };
+        let [field] = key.path.as_slice() else {
+            return Ok(None);
+        };
+        let wanted = offset.saturating_add(limit);
+        if wanted > ENTRIES {
+            return Ok(None);
+        }
+        // The types whose keys an index orders as `sort` does. A reference
+        // is not one: `sort` leaves references as it found them.
+        let declared = match crate::schema::DocumentSystemField::from_name(field) {
+            Some(system) => system.field_type(),
+            None => match schema.fields.get(field.as_str()) {
+                Some(declared) => declared.clone(),
+                None => return Ok(None),
+            },
+        };
+        let declared = match &declared {
+            FieldType::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+        let sample = match declared {
+            FieldType::String => Value::String(String::new().into()),
+            FieldType::Integer => Value::Integer(0),
+            FieldType::Float => Value::Float(0.0),
+            FieldType::Boolean => Value::Boolean(false),
+            FieldType::DateTime => Value::DateTime(chrono::DateTime::UNIX_EPOCH),
+            _ => return Ok(None),
+        };
+        let kind = TypedKey::encode_one(&sample)?[1];
+
+        let indexes = self.store.list_scalar_indexes(Some(collection))?;
+        let Some(index) = indexes
+            .iter()
+            .find(|index| index.fields.first().is_some_and(|first| first == field))
+        else {
+            return Ok(None);
+        };
+
+        // Keys order by type before value, and a row written before the
+        // schema was may hold another type. The types of an index lie
+        // together, so its first and last values that are not null tell
+        // whether there is any but the one declared.
+        for direction in [ScalarIndexDirection::Ascending, ScalarIndexDirection::Descending] {
+            let above_null = ScalarIndexRange {
+                lower: Some(ScalarIndexBound {
+                    values: vec![Value::Null],
+                    inclusive: true,
+                    prefix_end: true,
+                }),
+                limit: Some(1),
+                direction,
+                ..ScalarIndexRange::default()
+            };
+            let Some(page) = self.store.scan_scalar_index(collection, &index.name, &above_null)?
+            else {
+                return Ok(None);
+            };
+            if let Some(end) = page.encoded_keys.first() {
+                if TypedKey::first_component(end)?.first() != Some(&kind) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let direction = match sort.fields[0].direction {
+            crate::parser::SortDirection::Asc => ScalarIndexDirection::Ascending,
+            crate::parser::SortDirection::Desc => ScalarIndexDirection::Descending,
+        };
+        // One entry past the page shows whether the rows tied with its last
+        // one are all in hand; when they are not, read further.
+        let mut take = wanted as usize + 1;
+        let (entries, start, end) = loop {
+            let range = ScalarIndexRange {
+                limit: Some(take),
+                direction,
+                ..ScalarIndexRange::default()
+            };
+            let Some(page) = self.store.scan_scalar_index(collection, &index.name, &range)? else {
+                return Ok(None);
+            };
+            let firsts = page
+                .encoded_keys
+                .iter()
+                .map(|key| TypedKey::first_component(key))
+                .collect::<OQLResult<Vec<_>>>()?;
+            let held = firsts.len();
+            if offset as usize >= held {
+                break (page.object_refs, held, held);
+            }
+            let mut start = offset as usize;
+            while start > 0 && firsts[start - 1] == firsts[offset as usize] {
+                start -= 1;
+            }
+            let last = (wanted as usize).min(held) - 1;
+            let mut end = last + 1;
+            while end < held && firsts[end] == firsts[last] {
+                end += 1;
+            }
+            if end - start > ROWS {
+                return Ok(None);
+            }
+            if end < held || held < take {
+                break (page.object_refs, start, end);
+            }
+            take = take.saturating_mul(2);
+        };
+
+        let mut rows = Vec::with_capacity(end - start);
+        for row in self.store.navigate_references(&entries[start..end])? {
+            // Deleted since the index was read.
+            let Some(row) = row.filter(|row| row.schema == collection) else {
+                return Ok(None);
+            };
+            rows.push(row);
+        }
+        // The sort keeps the order it is given among equal rows, and the
+        // order it must keep is a scan's.
+        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut rows = self.apply_sort_operation(rows, sort)?;
+        rows.drain(..(offset as usize).saturating_sub(start).min(rows.len()));
+        rows.truncate(limit as usize);
+        INDEX_TOPS_READ.with(|read| read.set(read.get() + 1));
+        Ok(Some(rows))
     }
 
     /// [`Self::fields_read_by`] for the operations of a nested expression,
@@ -20121,6 +20294,18 @@ thread_local! {
 /// tests.
 pub fn index_order_plans_made() -> u64 {
     PLANS_MADE.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// How many sorts this thread has cut by reading an index from its end,
+    /// with no filter.
+    static INDEX_TOPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many sorts this thread has cut by reading an index from its end. For
+/// tests.
+pub fn index_tops_read() -> u64 {
+    INDEX_TOPS_READ.with(std::cell::Cell::get)
 }
 
 thread_local! {
