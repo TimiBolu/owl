@@ -105,6 +105,11 @@ impl Shape {
         Some(shape)
     }
 
+    /// The names, in the order a row of this shape holds its values.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
     /// This shape with `name` added at the end.
     fn with(self: &Arc<Self>, name: &str) -> Arc<Shape> {
         if let Some(known) = self

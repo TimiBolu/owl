@@ -927,6 +927,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         continue;
                     }
                 }
+                if recording.is_none() {
+                    if let Some(deferral) = Self::deferral_for(&after[position..], &documents) {
+                        taken = deferral.used - 1;
+                        documents = self.select_the_kept(documents, &deferral)?;
+                        continue;
+                    }
+                }
                 if grouped
                     && documents.is_empty()
                     && matches!(operation, Operation::Select(_) | Operation::Having(_))
@@ -1269,6 +1276,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             {
                 documents = answer;
                 taken = used;
+                continue;
+            }
+            if let Some(deferral) = Self::deferral_for(&query.operations[position..], &documents) {
+                taken = deferral.used - 1;
+                documents = self.select_the_kept(std::mem::take(&mut documents), &deferral)?;
                 continue;
             }
             let temp_docs = std::mem::take(&mut documents);
@@ -4700,6 +4712,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let [Operation::Select(select), after @ ..] = &query.operations[leading..] else {
             return Ok(None);
         };
+        // Entries left until the rows are cut to a few are worked out the
+        // general way.
+        if Self::deferral(&query.operations[leading..]).is_some() {
+            return Ok(None);
+        }
         // A `select` of aggregates summarises its rows; that is a fold.
         if select
             .fields
@@ -10091,6 +10108,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 answered = used;
                 continue;
             }
+            if let Some(deferral) = Self::deferral_for(&operations[position..], &documents) {
+                let written = &operations[position..position + 2];
+                if !written.iter().any(|op| Self::operation_names(op, &scope_document.schema)) {
+                    answered = deferral.used - 1;
+                    documents = self.select_the_kept(documents, &deferral)?;
+                    continue;
+                }
+            }
             // With no rows there is nothing for the enclosing row's values
             // to be compared with, so the operation is used as written.
             let materialized = if (documents.is_empty()
@@ -10160,6 +10185,135 @@ impl<S: DocumentStore> QueryExecutor<S> {
         } else {
             Ok(Value::List(rows))
         }
+    }
+
+    /// Whether `operations` begin with a `select` whose rows are then
+    /// sorted by some of its entries and cut to a few, with other entries
+    /// that read more than the row. Those need only be worked out for the
+    /// rows that are kept.
+    fn deferral(operations: &[Operation]) -> Option<Deferral<'_>> {
+        let (select, sort, offset, limit, used) = match operations {
+            [Operation::Select(select), Operation::Sort(sort), Operation::Limit(limit), ..] => {
+                (select, sort, 0, *limit, 3)
+            }
+            [Operation::Select(select), Operation::Sort(sort), Operation::Offset(offset), Operation::Limit(limit), ..] => {
+                (select, sort, *offset, *limit, 4)
+            }
+            _ => return None,
+        };
+        let offset = usize::try_from(offset).ok()?;
+        let keep = offset.checked_add(usize::try_from(limit).ok()?)?;
+        if !COLUMN_AGGREGATION.with(|enabled| enabled.get())
+            || select.fields.iter().any(|field| {
+                Self::expression_contains_aggregate(&field.expression)
+                    || Self::expression_uses_position(&field.expression)
+            })
+        {
+            return None;
+        }
+        let shape = Self::plan_select(select)?;
+        let names = shape.names();
+        let mut sorted_by = vec![false; names.len()];
+        for field in &sort.fields {
+            let Expression::FieldAccess(access) = &field.expression else {
+                return None;
+            };
+            let name = access.path.first()?;
+            match names.iter().position(|entry| entry == name) {
+                Some(entry) => sorted_by[entry] = true,
+                // Every row has its id, selected or not.
+                None if name == "id" => {}
+                None => return None,
+            }
+        }
+        select
+            .fields
+            .iter()
+            .zip(&sorted_by)
+            .any(|(field, sorted)| !sorted && Self::reads_other_rows(&field.expression))
+            .then_some(Deferral { select, sort, shape, sorted_by, offset, keep, used })
+    }
+
+    /// Whether working an expression out reads rows other than its own.
+    fn reads_other_rows(expression: &Expression) -> bool {
+        match expression {
+            Expression::CollectionExpression { .. } | Expression::QueryExpression { .. } => true,
+            Expression::ChainedAccess { base, .. } => Self::reads_other_rows(base),
+            Expression::FunctionCall { args, .. } | Expression::ArrayLiteral(args) => {
+                args.iter().any(Self::reads_other_rows)
+            }
+            Expression::ObjectLiteral(fields) => {
+                fields.iter().any(|field| Self::reads_other_rows(&field.value))
+            }
+            Expression::LogicalAnd(left, right)
+            | Expression::LogicalOr(left, right)
+            | Expression::BinaryOp { left, right, .. } => {
+                Self::reads_other_rows(left) || Self::reads_other_rows(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Self::deferral`] for these rows: with no row to drop there is
+    /// nothing to save, and a partitioned select keeps to its own way.
+    fn deferral_for<'a>(operations: &'a [Operation], documents: &[Document]) -> Option<Deferral<'a>> {
+        Self::deferral(operations).filter(|deferral| {
+            documents.len() > deferral.keep
+                && !documents.first().is_some_and(|row| row.fields.contains_key(PARTITION_FIELD))
+        })
+    }
+
+    /// The `select`, `sort` and `limit` of a [`Deferral`]: the entries the
+    /// sort reads for every row, then the others for the rows it keeps.
+    fn select_the_kept(
+        &self,
+        documents: Vec<Document>,
+        deferral: &Deferral<'_>,
+    ) -> OQLResult<Vec<Document>> {
+        let Deferral { select, sort, shape, sorted_by, offset, keep, .. } = deferral;
+        self.check_sort_functions(sort)?;
+        // The names of the entries the sort reads, and each row with only
+        // those.
+        let read = crate::fields::Shape::of_names(
+            shape
+                .names()
+                .iter()
+                .zip(sorted_by)
+                .filter_map(|(name, sorted)| sorted.then_some(name.as_str())),
+        )
+        .expect("a select's plan has no name twice");
+        let mut rows = Vec::with_capacity(documents.len());
+        let mut keys = Vec::with_capacity(documents.len());
+        for document in &documents {
+            let mut values = Vec::new();
+            for (field, sorted) in select.fields.iter().zip(sorted_by) {
+                if *sorted {
+                    values.push(self.evaluate_expression(document, &field.expression)?);
+                }
+            }
+            let fields = crate::document::Fields::from_shape(read.clone(), values);
+            let row = document.with_projected_fields(fields);
+            keys.push(self.sort_keys(&row, sort));
+            rows.push(row);
+        }
+        let order = self.sorted_positions(&keys, sort, Some(*keep));
+        let mut kept = Vec::with_capacity(order.len().saturating_sub(*offset));
+        for position in order.into_iter().take(*keep).skip(*offset) {
+            let document = &documents[position];
+            let mut known = std::mem::take(&mut rows[position].fields);
+            let mut values = Vec::with_capacity(select.fields.len());
+            for ((field, sorted), name) in select.fields.iter().zip(sorted_by).zip(shape.names()) {
+                let value = match sorted.then(|| known.remove(name)).flatten() {
+                    Some(value) => value,
+                    None => self.evaluate_expression(document, &field.expression)?,
+                };
+                values.push(value);
+            }
+            let fields = crate::document::Fields::from_shape(shape.clone(), values);
+            kept.push(document.with_projected_fields(fields));
+        }
+        ENTRIES_DEFERRED_RUN.with(|count| count.set(count.get() + 1));
+        Ok(kept)
     }
 
     /// The field that holds the answer of an operation which reduces a
@@ -19200,6 +19354,21 @@ const SCALAR_ROW_FIELD: &str = "$value";
 /// written.
 const DISTINCT_COUNT: &str = crate::parser::DISTINCT_COUNT;
 
+/// A `select`, `sort` and `limit` in which only the entries the sort reads
+/// are worked out for every row.
+struct Deferral<'a> {
+    select: &'a SelectBlock,
+    sort: &'a SortBlock,
+    shape: Arc<crate::fields::Shape>,
+    /// For each entry, whether the sort reads it.
+    sorted_by: Vec<bool>,
+    offset: usize,
+    /// How many rows the sort has to put in order.
+    keep: usize,
+    /// How many operations this answers.
+    used: usize,
+}
+
 /// Where `partition_by` notes a row's partition for the next `select`. Not
 /// a legal field name, so it cannot collide with data.
 const PARTITION_FIELD: &str = "$partition";
@@ -19898,6 +20067,16 @@ pub fn index_tallies_run() -> u64 {
 
 thread_local! {
     static SELECTS_IN_PLACE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static ENTRIES_DEFERRED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has worked out some of a select's entries
+/// only for the rows a sort and limit kept.
+pub fn entries_deferred_run() -> u64 {
+    ENTRIES_DEFERRED_RUN.with(std::cell::Cell::get)
 }
 
 /// How many selects this thread has shaped straight from stored rows.
