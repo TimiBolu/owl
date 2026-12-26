@@ -254,27 +254,27 @@ Tuned was run twice, and both runs are given.
 
 | Suite | PostgreSQL | Owl, total ms | PostgreSQL, total ms | Owl slower on |
 |---|---|---|---|---|
-| Gauntlet, 44 queries | as installed | 218 | 403 | 9 |
-| Gauntlet, 44 queries | tuned | 249, 242 | 383, 385 | 11, 11 |
-| Storefront, 16 queries | as installed | 614 | 987 | 7 |
-| Storefront, 16 queries | tuned | 522, 529 | 666, 677 | 8, 8 |
+| Gauntlet, 44 queries | as installed | 235 | 414 | 9 |
+| Gauntlet, 44 queries | tuned | 258, 257 | 421, 401 | 10, 10 |
+| Storefront, 16 queries | as installed | 514 | 922 | 6 |
+| Storefront, 16 queries | tuned | 554, 574 | 700, 746 | 6, 6 |
 
-The storefront totals rest on one long query. Without q11_above_own_average,
-about 330 ms on Owl and 477 on tuned PostgreSQL, the two totals are about level.
-PostgreSQL's totals moved by about 10% from one session to another on the same
-day.
+The storefront totals rest on one long query, q11_above_own_average: about
+346 ms on Owl and 503 on tuned PostgreSQL, and without it the two totals are
+about level. PostgreSQL's totals moved by about
+10% from one session to another on the same day.
 
 Where Owl is furthest behind (tuned, first run):
 
 | Query | Owl ms | PostgreSQL ms |
 |---|---|---|
-| q02_recent_paid | 0.125 | 0.047 |
-| g18_moving_window | 2.00 | 1.02 |
-| h16_worklog_by_author | 25.7 | 13.8 |
-| h06_overallocated | 2.60 | 1.41 |
-| g05_owner_and_manager | 0.87 | 0.53 |
-| q16_best_reviewed | 12.8 | 8.2 |
-| q09_units_by_product | 71.0 | 53.0 |
+| g18_moving_window | 2.07 | 1.12 |
+| g17_pairs_at_one_level | 0.68 | 0.37 |
+| q02_recent_paid | 0.084 | 0.048 |
+| h16_worklog_by_author | 25.9 | 14.8 |
+| h06_overallocated | 3.13 | 1.84 |
+| h11_monthly_flow | 20.5 | 13.0 |
+| q16_best_reviewed | 13.7 | 8.8 |
 
 A query's first run is not timed. On a server that has just opened its database
 that run decodes the rows it reads, which are then held.
@@ -312,29 +312,30 @@ Requests a second:
 
 | Reads only, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
 |---|---|---|---|---|
-| 1 | 5,500–7,700 | 12,200–14,300 | 22,000 | 19,300–21,100 |
-| 8 | 14,200–17,800 | 30,400–34,100 | 61,100 | 50,400–62,500 |
-| 32 | 16,500–20,400 | 28,400–35,600 | 53,400 | 40,900–43,800 |
-| 64 | 16,000–19,000 | 27,100–28,200 | 38,000 | 39,300–39,500 |
+| 1 | 7,400–8,900 | 19,400–21,200 | 21,400 | 18,700–22,100 |
+| 8 | 16,200–21,500 | 39,300–53,100 | 61,200 | 50,900–51,400 |
+| 32 | 20,900–24,700 | 45,800–54,800 | 51,900 | 45,200–45,600 |
+| 64 | 21,500–24,000 | 45,100–52,000 | 47,200 | 37,700–45,400 |
 
 | One write in ten, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
 |---|---|---|---|---|
-| 1 | 3,500–3,700 | 4,900–5,300 | 11,400 | 10,200–12,300 |
-| 8 | 5,500–7,100 | 9,400–10,600 | 33,400 | 28,100–32,000 |
-| 32 | 6,000–6,500 | 6,900–8,000 | 34,800 | 30,000–32,200 |
-| 64 | 5,400–5,800 | 10,800–12,400 | 29,400 | 27,800–29,800 |
+| 1 | 4,600–5,200 | 8,400–9,400 | 12,900 | 11,200–12,000 |
+| 8 | 8,100–11,100 | 14,200–14,800 | 40,300 | 30,300–30,600 |
+| 32 | 12,200–14,000 | 18,800–22,400 | 41,800 | 32,400–35,600 |
+| 64 | 11,700–14,700 | 18,100–26,000 | 36,300 | 28,800–29,800 |
 
 With 64 clients:
 
 | | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
 |---|---|---|---|---|
-| Reads only, p99 ms | 8–10 | 7–8 | 5 | 4 |
-| One write in ten, p99 ms | 55–56 | 15–18 | 9 | 9–10 |
-| Reads only, MiB | 340–360 | 370–380 | 250 | 420–430 |
-| One write in ten, MiB | 710–770 | 1,030–1,210 | 260 | 440 |
+| Reads only, p99 ms | 6–8 | 4–6 | 4 | 5 |
+| One write in ten, p99 ms | 12–16 | 6–14 | 8 | 9–10 |
+| Reads only, MiB | 330–480 | 360–380 | 250 | 420–460 |
+| One write in ten, MiB | 400–420 | 500–520 | 260 | 440–470 |
 
-Owl is behind PostgreSQL in nearly every cell, by more with writes in the mix
-than without.
+On reads alone Owl's binary protocol is level with PostgreSQL at one client,
+behind in most runs at 8, and level or ahead at 32 and 64. With writes in the mix Owl is behind at
+every count of clients, and so is HTTP, the drivers' way, on reads.
 
 ## Results
 
