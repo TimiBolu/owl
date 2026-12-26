@@ -63,6 +63,22 @@ times ad-hoc OQL against a loaded dataset.
   applies the same typing, defaults, checks and constraints as
   `collection.insert [ .. ]` and commits each batch with one durable write.
 
+## Against PostgreSQL
+
+`check --postgres "host=... user=... dbname=..."` checks every query against a
+PostgreSQL server as well. You run the server; its database must sort text by
+bytes (made with the C collation), and the schema `owl_check_storefront` in it is
+dropped and made again. A query PostgreSQL has to be asked differently has a
+`name.pg.sql` beside its `name.sql`, listed in `POSTGRES_QUERIES`. For a throwaway server:
+
+```bash
+docker run -d --rm --name owl-pg-check -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_INITDB_ARGS=--locale=C -p 127.0.0.1:55432:5432 postgres:18
+```
+
+```bash
+cargo run --release -p storefront -- check --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
+```
+
 ## Results
 
 Run on 2026-12-26 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000

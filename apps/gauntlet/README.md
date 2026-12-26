@@ -198,6 +198,22 @@ given in full on Owl alone, which is the quick way to try a new one. All three
 take `--people` to change the size and `check` and `bench` take `--only` to
 pick queries by name.
 
+## Against PostgreSQL
+
+`check --postgres "host=... user=... dbname=..."` checks every query against a
+PostgreSQL server as well. You run the server; its database must sort text by
+bytes (made with the C collation), and the schema `owl_check_gauntlet` in it is
+dropped and made again. A query PostgreSQL has to be asked differently has a
+`name.pg.sql` beside its `name.sql`. For a throwaway server:
+
+```bash
+docker run -d --rm --name owl-pg-check -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_INITDB_ARGS=--locale=C -p 127.0.0.1:55432:5432 postgres:18
+```
+
+```bash
+cargo run --release -p gauntlet -- check --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
+```
+
 ## Results
 
 2,000 people, 74,612 rows, run on 2026-12-26 on an 8-core Linux machine

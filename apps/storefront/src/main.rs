@@ -6,7 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use storefront::data;
-use storefront::engines::{first_difference, Owl, Sqlite};
+use storefront::engines::{first_difference, Owl, Postgres, Sqlite};
 use serde_json::{json, Value as Json};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -58,6 +58,11 @@ enum Command {
         /// Number of orders to generate; the other collections scale with it.
         #[arg(long, default_value_t = 2000)]
         orders: usize,
+        /// Check against this PostgreSQL server too, for example
+        /// "host=127.0.0.1 user=postgres". The schema `owl_check_storefront`
+        /// in its database is dropped and made again.
+        #[arg(long)]
+        postgres: Option<String>,
     },
     /// Report Owl's memory at each stage of loading, checkpointing,
     /// reopening and querying a dataset. SQLite is not involved.
@@ -99,7 +104,7 @@ enum Command {
 
 fn main() -> Result<()> {
     match Arguments::parse().command {
-        Command::Check { orders } => check(orders),
+        Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
             let loaded = load(orders)?;
@@ -216,8 +221,23 @@ fn directory_bytes(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn check(orders: usize) -> Result<()> {
+/// The queries PostgreSQL has to be asked differently.
+const POSTGRES_QUERIES: [(&str, &str); 3] = [
+    ("q01_order_detail", include_str!("../queries/q01_order_detail.pg.sql")),
+    ("q05_latest_orders_per_customer", include_str!("../queries/q05_latest_orders_per_customer.pg.sql")),
+    ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
+];
+
+fn check(orders: usize, postgres: Option<&str>) -> Result<()> {
     let loaded = load(orders)?;
+    let postgres = postgres
+        .map(|connection| {
+            let postgres =
+                Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
+            postgres.load(&data::generate(orders)).context("loading PostgreSQL")?;
+            anyhow::Ok(postgres)
+        })
+        .transpose()?;
     println!("{} rows loaded into each engine\n", loaded.rows);
     let mut failures = 0;
     for (name, oql, sql) in QUERIES {
@@ -230,10 +250,21 @@ fn check(orders: usize) -> Result<()> {
                     .sqlite
                     .query(sql)
                     .map_err(|error| format!("SQLite failed: {error}"))?;
-                match first_difference(&owl, &sqlite) {
-                    None => Ok(owl.len()),
-                    Some(difference) => Err(difference),
+                if let Some(difference) = first_difference(&owl, &sqlite) {
+                    return Err(difference);
                 }
+                if let Some(postgres) = &postgres {
+                    let sql = POSTGRES_QUERIES
+                        .iter()
+                        .find(|(query, _)| *query == name)
+                        .map_or(sql, |(_, sql)| *sql);
+                    let answer =
+                        postgres.query(sql).map_err(|error| format!("PostgreSQL failed: {error:#}"))?;
+                    if let Some(difference) = first_difference(&owl, &answer) {
+                        return Err(difference.replace("SQLite", "PostgreSQL"));
+                    }
+                }
+                Ok(owl.len())
             });
         match outcome {
             Ok(rows) => println!("  same   {name}  ({rows} row(s))"),

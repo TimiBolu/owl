@@ -1,4 +1,4 @@
-//! The two engines behind one small interface: load a dataset, run a query,
+//! The engines behind one small interface: load a dataset, run a query,
 //! return rows as JSON so results can be compared.
 
 use crate::data::Dataset;
@@ -409,6 +409,172 @@ impl Sqlite {
             t.id, t.customer, t.order, t.status, t.priority, t.opened
         ]);
         Ok(())
+    }
+}
+
+/// A PostgreSQL server somebody else is running, used as a second answer to
+/// check against. Everything is made inside one schema of the database named,
+/// which is dropped and made again each time.
+pub struct Postgres {
+    client: std::cell::RefCell<postgres::Client>,
+}
+
+impl Postgres {
+    /// Connect with a string such as `host=127.0.0.1 user=postgres`, make the
+    /// schema `namespace` afresh and run `schema` in it, written as for
+    /// SQLite.
+    pub fn open(connection: &str, namespace: &str, schema: &str) -> Result<Self> {
+        let mut client = postgres::Client::connect(connection, postgres::NoTls)
+            .context("connecting to PostgreSQL")?;
+        // Text must sort by its bytes, as it does on the other engines.
+        let collation: String = client
+            .query_one(
+                "SELECT datcollate FROM pg_database WHERE datname = current_database()",
+                &[],
+            )?
+            .get(0);
+        if collation != "C" && collation != "POSIX" {
+            return Err(anyhow!(
+                "the database sorts text by \"{collation}\"; name one made with the C collation"
+            ));
+        }
+        // SQLite's REAL holds 8 bytes and its INTEGER up to 8.
+        let schema = schema.replace(" REAL", " DOUBLE PRECISION").replace(" INTEGER", " BIGINT");
+        client.batch_execute(&format!(
+            "SET client_min_messages = warning;
+             DROP SCHEMA IF EXISTS {namespace} CASCADE;
+             CREATE SCHEMA {namespace};
+             SET search_path TO {namespace};
+             {schema}"
+        ))?;
+        Ok(Self { client: std::cell::RefCell::new(client) })
+    }
+
+    /// Insert rows given as each column's value, in the order the table
+    /// declares its columns.
+    pub fn insert(&self, table: &str, rows: &[Vec<Json>]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut client = self.client.borrow_mut();
+        let columns: Vec<String> = client
+            .query(
+                "SELECT column_name::text FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = $1
+                 ORDER BY ordinal_position",
+                &[&table],
+            )?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let statement = client.prepare(&format!(
+            "INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, $1)"
+        ))?;
+        for batch in rows.chunks(BATCH) {
+            let batch = Json::Array(
+                batch
+                    .iter()
+                    .map(|row| {
+                        if row.len() != columns.len() {
+                            return Err(anyhow!(
+                                "{table} has {} columns, a row {}",
+                                columns.len(),
+                                row.len()
+                            ));
+                        }
+                        Ok(Json::Object(columns.iter().cloned().zip(row.iter().cloned()).collect()))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            client.execute(&statement, &[&batch])?;
+        }
+        Ok(())
+    }
+
+    /// Give the planner its statistics, as any deployment would.
+    pub fn analyze(&self) -> Result<()> {
+        Ok(self.client.borrow_mut().batch_execute("ANALYZE")?)
+    }
+
+    pub fn query(&self, source: &str) -> Result<Vec<Json>> {
+        let source = source.trim_end().trim_end_matches(';');
+        let rows = self.client.borrow_mut().query(
+            &format!("SELECT row_to_json(answer) FROM (\n{source}\n) AS answer"),
+            &[],
+        )?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    pub fn load(&self, data: &Dataset) -> Result<()> {
+        let mut categories: Vec<_> = data.categories.iter().collect();
+        categories.sort_by_key(|category| category.parent.is_some());
+        let rows: Vec<_> = categories
+            .iter()
+            .map(|c| vec![json!(c.id), json!(c.name), json!(c.parent)])
+            .collect();
+        self.insert("categories", &rows)?;
+        let rows: Vec<_> = data
+            .products
+            .iter()
+            .map(|p| vec![json!(p.id), json!(p.name), json!(p.category), json!(p.price), json!(p.stock)])
+            .collect();
+        self.insert("products", &rows)?;
+        let rows: Vec<_> = data
+            .customers
+            .iter()
+            .map(|c| {
+                vec![
+                    json!(c.id), json!(c.name), json!(c.email), json!(c.tier),
+                    json!(c.country), json!(c.joined), json!(c.city), json!(c.zip),
+                ]
+            })
+            .collect();
+        self.insert("customers", &rows)?;
+        let rows: Vec<_> = data
+            .orders
+            .iter()
+            .map(|o| vec![json!(o.id), json!(o.customer), json!(o.status), json!(o.placed), json!(o.total)])
+            .collect();
+        self.insert("orders", &rows)?;
+        let rows: Vec<_> = data
+            .orders
+            .iter()
+            .flat_map(|o| {
+                o.items.iter().enumerate().map(move |(line, i)| {
+                    vec![json!(o.id), json!(line), json!(i.product), json!(i.qty), json!(i.price)]
+                })
+            })
+            .collect();
+        self.insert("order_items", &rows)?;
+        let rows: Vec<_> = data
+            .payments
+            .iter()
+            .map(|p| vec![json!(p.id), json!(p.order), json!(p.method), json!(p.amount), json!(p.paid_at)])
+            .collect();
+        self.insert("payments", &rows)?;
+        let rows: Vec<_> = data
+            .reviews
+            .iter()
+            .map(|r| {
+                vec![
+                    json!(r.id), json!(r.product), json!(r.customer),
+                    json!(r.rating), json!(r.body), json!(r.written),
+                ]
+            })
+            .collect();
+        self.insert("reviews", &rows)?;
+        let rows: Vec<_> = data
+            .tickets
+            .iter()
+            .map(|t| {
+                vec![
+                    json!(t.id), json!(t.customer), json!(t.order),
+                    json!(t.status), json!(t.priority), json!(t.opened),
+                ]
+            })
+            .collect();
+        self.insert("tickets", &rows)?;
+        self.analyze()
     }
 }
 

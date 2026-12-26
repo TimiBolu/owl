@@ -19,7 +19,7 @@ use owl_db::Value;
 use serde_json::Value as Json;
 use std::path::PathBuf;
 use std::time::Instant;
-use storefront::engines::{first_difference, Owl, Sqlite, BATCH};
+use storefront::engines::{first_difference, Owl, Postgres, Sqlite, BATCH};
 
 #[derive(Parser)]
 #[command(about = "Hard queries for Owl, checked and timed against SQLite")]
@@ -70,6 +70,11 @@ enum Command {
         /// Only run queries whose name contains this text.
         #[arg(long)]
         only: Option<String>,
+        /// Check against this PostgreSQL server too, for example
+        /// "host=127.0.0.1 user=postgres". The schema `owl_check_gauntlet`
+        /// in its database is dropped and made again.
+        #[arg(long)]
+        postgres: Option<String>,
     },
     /// Where each query's time and memory go on Owl: parsing, binding,
     /// running, and turning rows into JSON, with the allocations of a run.
@@ -170,6 +175,8 @@ struct Query {
     /// `None` when OQL has no way to say it yet.
     oql: Option<String>,
     sql: String,
+    /// `name.pg.sql`, where PostgreSQL has to be asked differently.
+    postgres_sql: Option<String>,
 }
 
 fn queries(only: Option<&str>) -> Result<Vec<Query>> {
@@ -178,7 +185,9 @@ fn queries(only: Option<&str>) -> Result<Vec<Query>> {
         .with_context(|| format!("reading {}", directory.display()))?
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().into_string().ok()?;
-            name.strip_suffix(".sql").map(str::to_string)
+            name.strip_suffix(".sql")
+                .filter(|name| !name.ends_with(".pg"))
+                .map(str::to_string)
         })
         // Several names may be given, with commas between them.
         .filter(|name| only.is_none_or(|text| text.split(',').any(|part| name.contains(part))))
@@ -196,7 +205,8 @@ fn queries(only: Option<&str>) -> Result<Vec<Query>> {
                 let line = line.trim();
                 !line.is_empty() && !line.starts_with("//")
             });
-            Ok(Query { sql: read("sql")?, oql: written.then_some(oql), name })
+            let postgres_sql = std::fs::read_to_string(directory.join(format!("{name}.pg.sql"))).ok();
+            Ok(Query { sql: read("sql")?, postgres_sql, oql: written.then_some(oql), name })
         })
         .collect()
 }
@@ -205,6 +215,8 @@ struct Loaded {
     _directory: tempfile::TempDir,
     owl: Owl,
     sqlite: Sqlite,
+    /// Loaded only by a `check` that names a server.
+    postgres: Option<Postgres>,
 }
 
 fn owl_value(cell: &Cell) -> Option<Value> {
@@ -276,6 +288,47 @@ fn load_sqlite(sqlite: &mut Sqlite, table: &Table) -> Result<()> {
             }
         }
         transaction.commit()?;
+    }
+    Ok(())
+}
+
+/// Insert one table into PostgreSQL, laid out as [`load_sqlite`] lays it out.
+fn load_postgres(postgres: &Postgres, table: &Table) -> Result<()> {
+    let json = |cell: &Cell| match cell {
+        Cell::Text(value) => Json::from(value.as_str()),
+        Cell::Int(value) => Json::from(*value),
+        Cell::Float(value) => Json::from(*value),
+        Cell::Absent | Cell::Texts(_) | Cell::Rows(_) => Json::Null,
+    };
+    let mut rows = Vec::with_capacity(table.rows.len());
+    let mut children: std::collections::BTreeMap<String, Vec<Vec<Json>>> = Default::default();
+    for row in &table.rows {
+        rows.push(
+            row.iter()
+                .filter(|(_, cell)| !matches!(cell, Cell::Texts(_) | Cell::Rows(_)))
+                .map(|(_, cell)| json(cell))
+                .collect(),
+        );
+        let parent = json(&row[0].1);
+        for (field, cell) in row {
+            let lines: Vec<Vec<Json>> = match cell {
+                Cell::Texts(values) => values.iter().map(|value| vec![Json::from(value.as_str())]).collect(),
+                Cell::Rows(rows) => {
+                    rows.iter().map(|row| row.iter().map(|(_, cell)| json(cell)).collect()).collect()
+                }
+                _ => continue,
+            };
+            let child = children.entry(format!("{}_{field}", table.name)).or_default();
+            for (line, values) in lines.into_iter().enumerate() {
+                let mut entry = vec![parent.clone(), Json::from(line)];
+                entry.extend(values);
+                child.push(entry);
+            }
+        }
+    }
+    postgres.insert(table.name, &rows)?;
+    for (child, rows) in &children {
+        postgres.insert(child, rows)?;
     }
     Ok(())
 }
@@ -790,7 +843,19 @@ fn load(people: usize) -> Result<Loaded> {
     }
     sqlite.checkpoint()?;
     println!("{rows} rows loaded into each engine ({people} people)\n");
-    Ok(Loaded { _directory: directory, owl, sqlite })
+    Ok(Loaded { _directory: directory, owl, sqlite, postgres: None })
+}
+
+/// Load the same rows into the PostgreSQL server `connection` names.
+fn with_postgres(mut loaded: Loaded, people: usize, connection: &str) -> Result<Loaded> {
+    let postgres = Postgres::open(connection, "owl_check_gauntlet", include_str!("../schema.sql"))?;
+    for table in &data::generate(people) {
+        load_postgres(&postgres, table)
+            .with_context(|| format!("loading {} into PostgreSQL", table.name))?;
+    }
+    postgres.analyze()?;
+    loaded.postgres = Some(postgres);
+    Ok(loaded)
 }
 
 enum Outcome {
@@ -813,13 +878,26 @@ fn compare(loaded: &Loaded, query: &Query) -> Result<Outcome> {
     if let Some(refusal) = refused_by_check(loaded, oql) {
         return Ok(Outcome::Failed(refusal));
     }
-    Ok(match loaded.owl.query(oql) {
-        Err(error) => Outcome::Failed(error.to_string()),
-        Ok(owl) => match first_difference(&owl, &sqlite) {
-            None => Outcome::Same(owl.len()),
-            Some(difference) => Outcome::Differ(difference),
-        },
-    })
+    let owl = match loaded.owl.query(oql) {
+        Err(error) => return Ok(Outcome::Failed(error.to_string())),
+        Ok(owl) => owl,
+    };
+    if let Some(difference) = first_difference(&owl, &sqlite) {
+        return Ok(Outcome::Differ(difference));
+    }
+    if let Some(postgres) = &loaded.postgres {
+        let answer = postgres.query(query.postgres_sql.as_deref().unwrap_or(&query.sql));
+        match answer {
+            // A query PostgreSQL will not take says so for that query alone.
+            Err(error) => return Ok(Outcome::Failed(format!("PostgreSQL: {error:#}"))),
+            Ok(answer) => {
+                if let Some(difference) = first_difference(&owl, &answer) {
+                    return Ok(Outcome::Differ(difference.replace("SQLite", "PostgreSQL")));
+                }
+            }
+        }
+    }
+    Ok(Outcome::Same(owl.len()))
 }
 
 /// What the check says against a query, when it refuses it.
@@ -842,7 +920,7 @@ fn profile(people: usize, only: Option<&str>, samples: usize) -> Result<()> {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .enumerate()
-            .map(|(number, line)| Query { name: format!("q{}", number + 1), oql: Some(line.to_string()), sql: String::new() })
+            .map(|(number, line)| Query { name: format!("q{}", number + 1), oql: Some(line.to_string()), sql: String::new(), postgres_sql: None })
             .collect();
     }
     let loaded = load(people)?;
@@ -916,9 +994,12 @@ fn median_ms(samples: usize, mut run: impl FnMut() -> Result<()>) -> Result<f64>
     Ok(timings[timings.len() / 2])
 }
 
-fn run(people: usize, only: Option<&str>, samples: Option<usize>) -> Result<()> {
+fn run(people: usize, only: Option<&str>, samples: Option<usize>, postgres: Option<&str>) -> Result<()> {
     let queries = queries(only)?;
-    let loaded = load(people)?;
+    let mut loaded = load(people)?;
+    if let Some(connection) = postgres {
+        loaded = with_postgres(loaded, people, connection)?;
+    }
     let (mut same, mut missing, mut wrong) = (0, 0, 0);
     if samples.is_some() {
         println!("{:<34} {:>10} {:>10} {:>8}", "query", "Owl ms", "SQLite ms", "ratio");
@@ -1082,8 +1163,10 @@ fn main() -> Result<()> {
         Command::Ask { people, prompt, answers, feedback } => {
             ask::run(&load(people)?, prompt.as_deref(), answers.as_deref(), feedback.as_deref())
         }
-        Command::Check { people, only } => run(people, only.as_deref(), None),
-        Command::Bench { people, only, samples } => run(people, only.as_deref(), Some(samples)),
+        Command::Check { people, only, postgres } => {
+            run(people, only.as_deref(), None, postgres.as_deref())
+        }
+        Command::Bench { people, only, samples } => run(people, only.as_deref(), Some(samples), None),
         Command::Profile { people, only, samples } => profile(people, only.as_deref(), samples),
         Command::Show { people, rows, queries } => show(people, rows, &queries),
         Command::Columns { people, samples } => columns::run(&load(people)?.owl, samples),
