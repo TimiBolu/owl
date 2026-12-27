@@ -1539,6 +1539,7 @@ struct CompactionOverlay {
     ordinal: u64,
     overridden: DenseOverrideSet,
     schemas: BTreeSet<String>,
+    indexes_changed: bool,
 }
 
 impl CompactionOverlay {
@@ -1564,6 +1565,7 @@ impl CompactionOverlay {
             ordinal: 0,
             overridden: DenseOverrideSet::default(),
             schemas: BTreeSet::new(),
+            indexes_changed: false,
         }
     }
 
@@ -1661,6 +1663,7 @@ impl CompactionOverlay {
             cleanup_runs: std::mem::take(&mut self.cleanup_runs),
             overridden: std::mem::take(&mut self.overridden),
             schemas: std::mem::take(&mut self.schemas),
+            indexes_changed: self.indexes_changed,
             peak_buffer_bytes: self.peak_buffer_bytes,
             run_bytes: self.run_bytes,
             peak_run_bytes: self.peak_run_bytes,
@@ -1752,6 +1755,10 @@ struct CompactionPlan {
     cleanup_runs: Vec<PathBuf>,
     overridden: DenseOverrideSet,
     schemas: BTreeSet<String>,
+    /// Whether the log applied defines or drops a scalar index. The pages
+    /// the checkpoint being replaced holds under that index's name may then
+    /// mean something else, so none are carried over.
+    indexes_changed: bool,
     peak_buffer_bytes: usize,
     run_bytes: u64,
     peak_run_bytes: u64,
@@ -7764,9 +7771,14 @@ fn apply_compaction_batch(
             }
             Mutation::PutScalarIndex(index) => {
                 validate_index_definition(&index)?;
+                overlay.indexes_changed |= !state
+                    .scalar_indexes
+                    .get(&index.schema)
+                    .is_some_and(|indexes| indexes.contains(&index));
                 upsert(&mut state.scalar_indexes, index);
             }
             Mutation::DeleteScalarIndex { schema, name } => {
+                overlay.indexes_changed = true;
                 remove_named(&mut state.scalar_indexes, &schema, &name);
             }
             Mutation::PutVectorIndex(index) => upsert(&mut state.vector_indexes, index),
@@ -8895,7 +8907,7 @@ fn compaction_image(
     // there: the declared ones, what refers to what, and rows by id. The
     // indexes are then built over those pages, and a row that is carried
     // over is not read at all.
-    let index_bases = base_path.as_ref().filter(|_| carry_index_pages).and_then(|base_path| {
+    let index_bases = base_path.as_ref().filter(|_| carry_index_pages && !plan.indexes_changed).and_then(|base_path| {
         let in_base = |base: Arc<dyn OrderedIndexBase>| {
             base.file_base()
                 .is_some_and(|pages| pages.is_in(base_path))
