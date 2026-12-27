@@ -29,6 +29,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use web_time::{Duration, Instant};
+use crate::planner::reuse;
 
 /// Query execution engine for OQL with dependency injection
 #[allow(dead_code)]
@@ -49,8 +50,8 @@ pub struct QueryExecutor<S: DocumentStore> {
 pub struct PlanCache(Arc<Mutex<Vec<RememberedPlan>>>);
 
 /// A plan with everything the planner read to make it: the query, the
-/// schema, and the indexes there were. It answers the same query when none
-/// of them has changed.
+/// schema, and the indexes there were. It answers that query, and ones that
+/// differ from it only in their values, while the other two are unchanged.
 struct RememberedPlan {
     query: OQLQuery,
     schema: Arc<Schema>,
@@ -5760,48 +5761,68 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some((plan, applied)))
     }
 
-    /// Plan a read made only of pipeline-safe operations.
     /// [`Self::plan_read`] for a query read in index order, with whether the
     /// plan sorts for itself. A plan is a function of the query, the schema
-    /// and the indexes there are, so one made lately for the same three is
-    /// used again.
+    /// and the indexes there are, so one made lately for the same schema and
+    /// indexes is used again, with this query's values put in it.
     fn plan_for_index_order(
         &self,
         query: &OQLQuery,
         schema: &Arc<Schema>,
     ) -> OQLResult<Option<(Arc<PhysicalPlan>, bool)>> {
-        let indexes = self.store.list_scalar_indexes(None)?;
-        let answer = |remembered: &RememberedPlan| {
-            remembered.plan.clone().map(|plan| (plan, remembered.sorts_itself))
+        // As the planner will see it, so that values are compared by the
+        // kinds it will find.
+        let Some(query) = Self::normalize_pipeline_literals(query, schema) else {
+            return Ok(None);
         };
+        let indexes = self.store.list_scalar_indexes(None)?;
+        let mut found = None;
         if let Ok(mut plans) = self.plans.0.lock() {
-            if let Some(found) = plans.iter().position(|remembered| {
-                remembered.query == *query
-                    && remembered.indexes == indexes
-                    && (Arc::ptr_eq(&remembered.schema, schema) || *remembered.schema == **schema)
-            }) {
+            let like = plans.iter().enumerate().find_map(|(at, remembered)| {
+                let values = reuse::values_of(&remembered.query, &query)?;
+                (remembered.indexes == indexes
+                    && (Arc::ptr_eq(&remembered.schema, schema) || *remembered.schema == **schema))
+                    .then_some((at, values))
+            });
+            if let Some((at, values)) = like {
                 // Moved to the end, so that a query asked often outlives
                 // ones asked once.
-                plans[found..].rotate_left(1);
-                return Ok(plans.last().and_then(answer));
+                plans[at..].rotate_left(1);
+                found = plans
+                    .last()
+                    .map(|remembered| (remembered.plan.clone(), remembered.sorts_itself, values));
+            }
+        }
+        if let Some((plan, sorts_itself, values)) = found {
+            let Some(plan) = plan else {
+                return Ok(None);
+            };
+            if values.iter().all(|(old, new)| old == new) {
+                return Ok(Some((plan, sorts_itself)));
+            }
+            // Only the operators are run, so the schema registry the plan
+            // was made with is not copied.
+            if let Some(root) = reuse::with_values(&plan.root, &values) {
+                let plan = PhysicalPlan { root, schema_registry: None };
+                return Ok(Some((Arc::new(plan), sorts_itself)));
             }
         }
         PLANS_MADE.with(|made| made.set(made.get() + 1));
-        let plan = self.plan_read(query, schema)?.map(Arc::new);
+        let plan = self.plan_read(&query, schema)?.map(Arc::new);
         let sorts_itself = plan.as_ref().is_some_and(|plan| {
             plan.root
                 .explain()
                 .lines()
                 .any(|line| line.trim_start().starts_with("Sort"))
         });
+        let result = plan.clone().map(|plan| (plan, sorts_itself));
         let remembered = RememberedPlan {
-            query: query.clone(),
+            query,
             schema: schema.clone(),
             indexes,
             plan,
             sorts_itself,
         };
-        let result = answer(&remembered);
         // Kept only when the indexes are still the ones it was made for:
         // one made while they changed would be good for neither.
         if self.store.list_scalar_indexes(None)? == remembered.indexes {
@@ -5815,6 +5836,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(result)
     }
 
+    /// Plan a read made only of pipeline-safe operations.
     fn plan_read(&self, query: &OQLQuery, schema: &Schema) -> OQLResult<Option<PhysicalPlan>> {
         self.plan_read_with(query, schema, true)
     }

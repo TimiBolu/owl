@@ -4,6 +4,7 @@
 pub mod logical;
 pub mod operators;
 pub mod physical;
+pub mod reuse;
 pub mod types;
 
 pub use logical::{LogicalPlan, LogicalPlanner};

@@ -165,11 +165,13 @@ fn executors_that_share_a_cache_share_their_plans() {
     assert_eq!(ask(&indexed, paid), 0, "the next executor planned again");
 
     // Many queries asked once each do not push out one asked between them.
+    // Each has a limit of its own, so that no plan serves two of them.
     for n in 0..60 {
         ask(
             &indexed,
             &format!(
-                r#"orders.where {{ .status == "s{n}" }}.sort {{ .placed.desc, .id.asc }}.limit(5)"#
+                r#"orders.where {{ .status == "paid" }}.sort {{ .placed.desc, .id.asc }}.limit({})"#,
+                n + 10
             ),
         );
         if n % 4 == 0 {
@@ -180,4 +182,90 @@ fn executors_that_share_a_cache_share_their_plans() {
     // Another database with other indexes must not be given this plan.
     assert_eq!(ask(&plain, paid), 1);
     assert_eq!(ask(&indexed, paid), 0);
+}
+
+/// Queries that differ only in their values are answered from one plan, and
+/// answered as an executor with no plan would.
+#[test]
+fn one_plan_serves_a_query_asked_with_other_values() {
+    let directory = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(directory.path().join("shop.owl"), 64 << 20).unwrap());
+    let customers = (0..12)
+        .map(|n| format!("{{ id: \"c{n}\" }}"))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let orders = (0..600)
+        .map(|n| {
+            format!(
+                "{{ id: \"o{n:04}\", customer: \"c{}\", status: \"{}\", placed: {}, total: {}.5, \
+                 at: \"2026-01-{:02}T00:00:00Z\" }}",
+                n % 11,
+                ["paid", "open", "void"][n % 3],
+                n / 4,
+                n % 50,
+                1 + n % 28
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    script(
+        &store,
+        &format!(
+            r#"
+            schema customers {{ id: String }}
+            schema orders {{ id: String, customer: Ref(customers), status: String, placed: Integer,
+                total: Float, at: DateTime,
+                index(.customer, .placed), index(.status, .placed), index(.placed), index(.at) }}
+            customers.insert [
+            {customers}
+            ]
+            orders.insert [
+            {orders}
+            ]
+            "#
+        ),
+    );
+
+    let plans = PlanCache::default();
+    let shared = || QueryExecutor::new_with_real_clock(store.clone()).with_plan_cache(plans.clone());
+    // Each shape asked with many values, some of them the same twice over
+    // and some matching nothing.
+    let shapes: &[fn(u64) -> String] = &[
+        |n| format!(r#".customer == "c{}""#, n % 13),
+        |n| format!(r#".status == "{}""#, ["paid", "open", "void", "lost"][n as usize % 4]),
+        |n| format!(r#".status == "paid" and .placed >= {}"#, n % 160),
+        |n| format!(r#".placed >= {} and .placed <= {}"#, n % 7 * 20, n % 5 * 20 + 40),
+        |n| format!(r#".customer == "c{}" or .customer == "c{}""#, n % 5, n % 3),
+        |n| format!(r#".placed > {} and .total < {}"#, n % 100, n % 40 + 1),
+        |n| format!(r#".at >= "2026-01-{:02}T00:00:00Z""#, 1 + n % 28),
+        |n| format!(r#".placed > {}.0"#, n % 90),
+    ];
+    let mut made = 0;
+    let mut asked = 0;
+    for (shape, condition) in shapes.iter().enumerate() {
+        for round in 0..40 {
+            let n = (round * 7919 + shape as u64 * 31) % 1009;
+            let query = format!(
+                "orders.where {{ {} }}.sort {{ .placed.desc, .id.asc }}.limit(9).select {{ id, placed }}",
+                condition(n)
+            );
+            let before = index_order_plans_made();
+            let answer = rows(&shared(), &query);
+            made += index_order_plans_made() - before;
+            asked += 1;
+            let fresh = QueryExecutor::new_with_real_clock(store.clone());
+            assert_eq!(answer, rows(&fresh, &query), "{query}");
+        }
+    }
+    // A shape whose two values are sometimes equal and sometimes not needs
+    // a plan for each, so there are a few more plans than shapes.
+    assert!(
+        made >= shapes.len() as u64,
+        "{made} plans made: some shape is not read by a plan"
+    );
+    assert!(
+        made <= shapes.len() as u64 + 3,
+        "{made} plans made for {asked} queries of {} shapes",
+        shapes.len()
+    );
 }
