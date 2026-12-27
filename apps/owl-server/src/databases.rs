@@ -431,6 +431,7 @@ impl Databases {
                     }),
                     transactions: Arc::new(Mutex::new(HashMap::new())),
                     keys_in_hand: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
+                    plans: PlanCache::default(),
                 };
                 Ok::<_, String>((server, reader))
             })

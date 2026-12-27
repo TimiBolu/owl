@@ -4,7 +4,7 @@
 
 use owl_db::executor::index_order_plans_made;
 use owl_db::storage::{DocumentStore, RustStore};
-use owl_db::{execute_oql_file, parse_oql, parse_oql_file, QueryExecutor};
+use owl_db::{execute_oql_file, parse_oql, parse_oql_file, PlanCache, QueryExecutor};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -119,4 +119,65 @@ fn a_remembered_plan_is_used_while_nothing_it_was_made_from_changes() {
     }
     agree("with the index again");
     assert_eq!(lasting_plans("settled"), ("settled".to_string(), 0));
+}
+
+/// Executors given one cache, as a server gives the one it makes for each
+/// request: a plan made by one serves the rest, and is left when the schema
+/// or the indexes it was made for are not those of the database asking.
+#[test]
+fn executors_that_share_a_cache_share_their_plans() {
+    let directory = TempDir::new().unwrap();
+    let open = |name: &str, schema: &str| {
+        let store = Arc::new(RustStore::new(directory.path().join(name), 64 << 20).unwrap());
+        let orders = (0..90)
+            .map(|n| format!("{{ id: \"o{n:03}\", status: \"paid\", placed: {n} }}"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        script(
+            &store,
+            &format!("{schema}\norders.insert [\n{orders}\n]"),
+        );
+        store
+    };
+    let indexed = open(
+        "indexed.owl",
+        "schema orders { id: String, status: String, placed: Integer, index(.status, .placed) }",
+    );
+    let plain = open(
+        "plain.owl",
+        "schema orders { id: String, status: String, placed: Integer }",
+    );
+
+    let plans = PlanCache::default();
+    let ask = |store: &Arc<RustStore>, query: &str| {
+        let shared =
+            QueryExecutor::new_with_real_clock(store.clone()).with_plan_cache(plans.clone());
+        let before = index_order_plans_made();
+        let answer = rows(&shared, query);
+        let made = index_order_plans_made() - before;
+        let fresh = QueryExecutor::new_with_real_clock(store.clone());
+        assert_eq!(answer, rows(&fresh, query), "{query}");
+        made
+    };
+    let paid = r#"orders.where { .status == "paid" }.sort { .placed.desc, .id.asc }.limit(5)"#;
+
+    assert_eq!(ask(&indexed, paid), 1);
+    assert_eq!(ask(&indexed, paid), 0, "the next executor planned again");
+
+    // Many queries asked once each do not push out one asked between them.
+    for n in 0..60 {
+        ask(
+            &indexed,
+            &format!(
+                r#"orders.where {{ .status == "s{n}" }}.sort {{ .placed.desc, .id.asc }}.limit(5)"#
+            ),
+        );
+        if n % 4 == 0 {
+            assert_eq!(ask(&indexed, paid), 0, "pushed out after {n} others");
+        }
+    }
+
+    // Another database with other indexes must not be given this plan.
+    assert_eq!(ask(&plain, paid), 1);
+    assert_eq!(ask(&indexed, paid), 0);
 }

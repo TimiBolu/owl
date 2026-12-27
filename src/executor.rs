@@ -38,10 +38,15 @@ pub struct QueryExecutor<S: DocumentStore> {
     functions: FunctionRegistry,
     // optimizer: QueryOptimizer, // TODO: Re-enable after optimizer module
     streaming_executor: StreamingExecutor<S>,
-    /// Plans made lately for reading rows in index order, each good for as
-    /// long as nothing it was made from has changed.
-    plans: Mutex<Vec<RememberedPlan>>,
+    plans: PlanCache,
 }
+
+/// Plans made lately for reading rows in index order, each good for as long
+/// as nothing it was made from has changed. An executor has its own; give
+/// several the same one, with [`QueryExecutor::with_plan_cache`], and a plan
+/// made by one serves them all.
+#[derive(Clone, Default)]
+pub struct PlanCache(Arc<Mutex<Vec<RememberedPlan>>>);
 
 /// A plan with everything the planner read to make it: the query, the
 /// schema, and the indexes there were. It answers the same query when none
@@ -166,7 +171,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             functions: FunctionRegistry::new(),
             // optimizer: QueryOptimizer::new(), // TODO: Re-enable after optimizer module
             streaming_executor,
-            plans: Mutex::new(Vec::new()),
+            plans: PlanCache::default(),
         };
         executor.load_stored_functions();
         executor
@@ -230,6 +235,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
     pub fn new_with_real_clock(store: Arc<S>) -> Self {
         use crate::simulation::RealClock;
         Self::new(store, Arc::new(RealClock::new()))
+    }
+
+    /// Remember plans in `plans`, which other executors may share.
+    pub fn with_plan_cache(mut self, plans: PlanCache) -> Self {
+        self.plans = plans;
+        self
     }
 
     pub fn explain_reverse_reference_prefilter(
@@ -5763,13 +5774,16 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let answer = |remembered: &RememberedPlan| {
             remembered.plan.clone().map(|plan| (plan, remembered.sorts_itself))
         };
-        if let Ok(plans) = self.plans.lock() {
-            if let Some(remembered) = plans.iter().find(|remembered| {
+        if let Ok(mut plans) = self.plans.0.lock() {
+            if let Some(found) = plans.iter().position(|remembered| {
                 remembered.query == *query
                     && remembered.indexes == indexes
                     && (Arc::ptr_eq(&remembered.schema, schema) || *remembered.schema == **schema)
             }) {
-                return Ok(answer(remembered));
+                // Moved to the end, so that a query asked often outlives
+                // ones asked once.
+                plans[found..].rotate_left(1);
+                return Ok(plans.last().and_then(answer));
             }
         }
         PLANS_MADE.with(|made| made.set(made.get() + 1));
@@ -5791,7 +5805,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // Kept only when the indexes are still the ones it was made for:
         // one made while they changed would be good for neither.
         if self.store.list_scalar_indexes(None)? == remembered.indexes {
-            if let Ok(mut plans) = self.plans.lock() {
+            if let Ok(mut plans) = self.plans.0.lock() {
                 if plans.len() >= PLANS_REMEMBERED {
                     plans.remove(0);
                 }

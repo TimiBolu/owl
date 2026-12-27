@@ -66,7 +66,9 @@ pub use config::{
 pub use document::{Document, DocumentId, Fields, Value};
 pub use error::{OQLError, OQLResult};
 pub use execution::OperatorExecutionStats;
-pub use executor::{with_budget, BatchQueryExecution, Budget, QueryExecution, QueryExecutor};
+pub use executor::{
+    with_budget, BatchQueryExecution, Budget, PlanCache, QueryExecution, QueryExecutor,
+};
 pub use functions::{BuiltinFunction, FunctionRegistry};
 pub use monitoring::{
     Alert, AlertSeverity, DashboardData, MonitoringConfig, MonitoringSystem, QueryMetrics,

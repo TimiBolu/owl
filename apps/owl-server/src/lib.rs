@@ -62,7 +62,7 @@ use owl_db::error::OQLError;
 use owl_db::storage::RustStore;
 use owl_db::assist::{self, Problem};
 use owl_db::{
-    bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_cached, parse_oql_file, Budget, DocumentStore, QueryExecutor, Value,
+    bind_parameters, execute_oql_file_quietly, parse_oql, parse_oql_cached, parse_oql_file, Budget, DocumentStore, PlanCache, QueryExecutor, Value,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
@@ -602,6 +602,8 @@ struct Server {
     /// The keys of the keyed writes being made now. A second request with
     /// one of them waits for the first, and is then given its answer.
     keys_in_hand: Arc<(Mutex<HashSet<String>>, Condvar)>,
+    /// Query plans, kept from one request to the next.
+    plans: PlanCache,
 }
 
 /// Where the server keeps the database it serves, so that it can be
@@ -634,6 +636,7 @@ pub fn router(store: Arc<RustStore>, options: Options) -> (Router, Janitor) {
         options: Arc::new(options),
         transactions: Arc::new(Mutex::new(HashMap::new())),
         keys_in_hand: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
+        plans: PlanCache::default(),
     };
     let janitor = Janitor {
         server: server.clone(),
@@ -1086,7 +1089,7 @@ impl Server {
     }
 
     fn executor(&self) -> QueryExecutor<RustStore> {
-        QueryExecutor::new_with_real_clock(self.store.get())
+        QueryExecutor::new_with_real_clock(self.store.get()).with_plan_cache(self.plans.clone())
     }
 
     /// Hold `key` until the guard is dropped, waiting for a request that
