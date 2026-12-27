@@ -304,38 +304,41 @@ server.
 Over HTTP the client also decodes the answer, as the driver does; the other two
 leave it as it arrives.
 
-Measured on 2026-12-26 against PostgreSQL 18.7, once as installed and twice
-tuned. PostgreSQL's settings do not touch Owl, so Owl's figures are the range
-over all three runs. No request failed.
+Measured on 2026-12-27 against PostgreSQL 18.7, twice with the settings above.
+PostgreSQL's settings do not touch Owl, and each figure is the range over the two
+runs. No request failed. PostgreSQL as installed was run twice as well and is
+left out: other work on the machine disturbed both runs, Owl's figures in them
+too.
 
 Requests a second:
 
-| Reads only, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
-|---|---|---|---|---|
-| 1 | 7,900–8,400 | 20,000–21,500 | 18,000 | 18,800–20,300 |
-| 8 | 19,900–21,600 | 48,500–51,500 | 51,900 | 50,900–56,000 |
-| 32 | 23,600–24,500 | 49,600–50,400 | 44,300 | 44,900–47,800 |
-| 64 | 24,200–24,500 | 46,600–50,100 | 42,600 | 42,000–43,100 |
+| Reads only, clients | Owl HTTP | Owl binary | PostgreSQL, tuned |
+|---|---|---|---|
+| 1 | 10,800–11,000 | 22,700–22,800 | 21,700–21,800 |
+| 8 | 29,600–29,700 | 48,800–52,900 | 60,100 |
+| 32 | 28,800–28,900 | 55,800–56,800 | 49,400–52,400 |
+| 64 | 26,800–27,700 | 52,400–53,300 | 45,900–46,300 |
 
-| One write in ten, clients | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
-|---|---|---|---|---|
-| 1 | 5,600–5,700 | 10,300–10,500 | 11,300 | 11,100–11,200 |
-| 8 | 12,500–13,000 | 17,900–20,600 | 35,200 | 34,800–36,100 |
-| 32 | 13,200–14,300 | 24,600–26,200 | 35,200 | 33,500–38,500 |
-| 64 | 13,700–14,300 | 23,100–25,800 | 31,900 | 30,600–34,200 |
+| One write in ten, clients | Owl HTTP | Owl binary | PostgreSQL, tuned |
+|---|---|---|---|
+| 1 | 7,400–7,600 | 12,200 | 12,300–12,700 |
+| 8 | 15,500–15,600 | 23,300–23,400 | 38,700–39,300 |
+| 32 | 15,800–15,900 | 26,500–27,600 | 39,700–39,900 |
+| 64 | 16,800–17,000 | 25,700–26,000 | 35,400–35,600 |
 
 With 64 clients:
 
-| | Owl HTTP | Owl binary | PostgreSQL, installed | PostgreSQL, tuned |
-|---|---|---|---|---|
-| Reads only, p99 ms | 7 | 5–6 | 5 | 5 |
-| One write in ten, p99 ms | 14–15 | 6–7 | 9 | 8–10 |
-| Reads only, MiB | 350–360 | 330–370 | 250 | 420–460 |
-| One write in ten, MiB | 460–620 | 540–680 | 260 | 440–470 |
+| | Owl HTTP | Owl binary | PostgreSQL, tuned |
+|---|---|---|---|
+| Reads only, p99 ms | 6 | 4 | 5 |
+| One write in ten, p99 ms | 13–14 | 6 | 8 |
+| Reads only, MiB | 310–320 | 300–310 | 420 |
+| One write in ten, MiB | 440–450 | 410–450 | 440 |
 
-On reads alone Owl's binary protocol is level or ahead at one client, level or
-a little behind at 8, and ahead at 32 and 64. With writes in the mix Owl is behind at
-every count of clients, and so is HTTP, the drivers' way, on reads.
+On reads alone Owl's binary protocol is level or ahead at one client, behind at
+8, and ahead at 32 and 64. With writes in the mix it is level at one client and
+behind at every larger count. HTTP, the drivers' way, is behind at every count of
+clients. The server gives each of up to 128 HTTP connections a thread of its own.
 
 ## Results
 
