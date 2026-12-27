@@ -524,13 +524,10 @@ async fn main() -> Result<()> {
         listener.local_addr()?,
         arguments.data.display()
     );
-    axum::serve(listener, app)
-        // Answers are small; holding one back to batch it only adds latency.
-        .tcp_nodelay(true)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    owl_server::serve::serve(listener, app, owl_server::serve::CONNECTION_THREADS, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     if let Some(databases) = &databases {
         databases.close_all().await;
     }

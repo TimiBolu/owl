@@ -1310,6 +1310,8 @@ dependencies = [
  "axum",
  "clap",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "mimalloc",
  "owl_db",
  "serde",

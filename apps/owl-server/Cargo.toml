@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow = "1"
 axum = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 mimalloc = "0.1"
 owl_db = { path = "../..", features = ["s3"] }
 serde = { version = "1", features = ["derive"] }

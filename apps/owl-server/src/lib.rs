@@ -1032,7 +1032,7 @@ fn written_rows(executor: &QueryExecutor<RustStore>, rows: &[owl_db::Document]) 
 async fn blocking_keyed<B: Into<Body> + Send + 'static>(
     work: impl FnOnce() -> Kept<B> + Send + 'static,
 ) -> Response {
-    match tokio::task::spawn_blocking(work).await {
+    match serve::run(work).await {
         Ok(Ok((body, false))) => body.into().into_response(),
         Ok(Ok((body, true))) => ([(REPLAYED_HEADER, "true")], body.into()).into_response(),
         Ok(Err(failure)) => failure.into_response(),
@@ -1047,7 +1047,7 @@ async fn blocking_keyed<B: Into<Body> + Send + 'static>(
 
 /// Run database work off the async threads and shape its outcome.
 async fn blocking(work: impl FnOnce() -> Answer + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(work).await {
+    match serve::run(work).await {
         Ok(Ok(body)) => axum::Json(body).into_response(),
         Ok(Err(failure)) => failure.into_response(),
         Err(error) => Failure::new(
@@ -1796,6 +1796,7 @@ fn rows_to_json(
 /// rolled back. Every statement is held to [`Options::assistant_budget`].
 pub mod binary;
 mod reply;
+pub mod serve;
 pub mod databases;
 
 pub mod mcp {
@@ -2025,7 +2026,7 @@ pub mod mcp {
                 let arguments = params.get("arguments").cloned().unwrap_or(Json::Null);
                 let called = {
                     let name = name.clone();
-                    tokio::task::spawn_blocking(move || call(&server, &name, &arguments)).await
+                    crate::serve::run(move || call(&server, &name, &arguments)).await
                 };
                 match called {
                     Ok(Some(outcome)) => {
