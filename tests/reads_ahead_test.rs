@@ -149,3 +149,130 @@ fn the_state_is_read_only_where_it_is_accounted_for() {
     assert_eq!(packed.matches("state.read()").count(), 3);
     assert_eq!(packed.matches("state.try_read()").count(), 0);
 }
+
+/// Reads answered from one index or from reverse references, over many
+/// writes that move rows into, out of and within what they cover.
+#[test]
+fn list_reads_given_at_once_hold_nothing_unsynced() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(directory.path().join("lists.owl"), 1 << 30).unwrap());
+    store.configure_auto_checkpoint(AutoCheckpointPolicy::disabled()).unwrap();
+    let held = Arc::new(Held::default());
+    store.replicate_wal(held.clone()).unwrap();
+    script(
+        &store,
+        r#"
+        schema customers { id: String, name: String }
+        schema orders {
+          id: String, customer: Ref(customers) as orders, status: String, placed: Integer,
+          total: Float,
+          index(.status, .placed), index(.placed)
+        }
+        customers.insert [ { id: "c0", name: "Ada" } ]
+        customers.insert [ { id: "c1", name: "Bo" } ]
+        customers.insert [ { id: "c2", name: "Cy" } ]
+        "#,
+    );
+    const STATUSES: [&str; 3] = ["new", "paid", "sent"];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut live: Vec<u64> = Vec::new();
+    let mut made = 0;
+    let insert = |id: u64, random: &mut dyn FnMut(u64) -> u64| {
+        format!(
+            r#"orders.insert [ {{ id: "o{id}", customer: "c{}", status: "{}", placed: {}, total: {}.0 }} ]"#,
+            random(3),
+            STATUSES[random(3) as usize],
+            random(1000),
+            random(50),
+        )
+    };
+    for _ in 0..30 {
+        script(&store, &insert(made, &mut random));
+        live.push(made);
+        made += 1;
+    }
+
+    let mut reads = Vec::new();
+    for status in STATUSES {
+        for order in [".placed.desc", ".placed"] {
+            reads.push(format!(
+                r#"orders.where {{ .status == "{status}" }}.sort {{ {order}, .id.asc }}.limit(3).select {{ id, placed, total }}"#
+            ));
+        }
+        reads.push(format!(r#"orders.where {{ .status == "{status}" && .placed >= 500 }}.select {{ id }}"#));
+    }
+    for customer in 0..3 {
+        reads.push(format!(
+            r#"orders.where {{ .customer == "c{customer}" }}.sort {{ .placed.desc, .id.asc }}.limit(4).select {{ id, placed, status, total }}"#
+        ));
+    }
+    reads.push(r#"orders.sort { .placed.desc, .id.asc }.limit(3).select { id, status }"#.to_string());
+
+    let mut at_once = vec![0_usize; reads.len()];
+    let mut waited = vec![0_usize; reads.len()];
+    for _ in 0..300 {
+        let chosen = live[random(live.len() as u64) as usize];
+        let target = format!(r#"orders.where {{ .id == "o{chosen}" }}"#);
+        let write = match random(7) {
+            0 => {
+                live.push(made);
+                made += 1;
+                insert(made - 1, &mut random)
+            }
+            1 if live.len() > 10 => {
+                live.retain(|id| *id != chosen);
+                format!("{target}.delete()")
+            }
+            2 => format!(r#"{target}.update {{ customer: "c{}" }}"#, random(3)),
+            3 => format!(r#"{target}.update {{ placed: {} }}"#, random(1000)),
+            4 => format!(r#"{target}.update {{ total: {}.0 }}"#, 100 + random(900)),
+            _ => format!(r#"{target}.update {{ status: "{}" }}"#, STATUSES[random(3) as usize]),
+        };
+        let executor = QueryExecutor::new_with_real_clock(store.clone());
+        let before: Vec<String> = reads.iter().map(|query| answer(&executor, query)).collect();
+        let (entered, has_entered) = channel();
+        let (release, released) = channel();
+        *held.armed.lock().unwrap() = Some((entered, released));
+        let writer = {
+            let (store, write) = (store.clone(), write.clone());
+            std::thread::spawn(move || script(&store, &write))
+        };
+        // A write that changes nothing is not logged, so nothing is held.
+        let holding = loop {
+            if has_entered.recv_timeout(std::time::Duration::from_millis(20)).is_ok() {
+                break true;
+            }
+            if writer.is_finished() {
+                break false;
+            }
+        };
+        if holding {
+            let executor = QueryExecutor::new_with_real_clock(store.clone());
+            for (number, (query, before)) in reads.iter().zip(&before).enumerate() {
+                let (now, floor) = store.track_reads(|| answer(&executor, query));
+                if floor <= store.durable_floor() {
+                    at_once[number] += 1;
+                    assert_eq!(&now, before, "answered at once, after {write}: {query}");
+                } else {
+                    waited[number] += 1;
+                }
+            }
+            release.send(()).unwrap();
+        }
+        writer.join().unwrap();
+        *held.armed.lock().unwrap() = None;
+    }
+    // Each read was answered at once after some writes and made to wait
+    // after others, or nothing above was tried.
+    for (number, query) in reads.iter().enumerate() {
+        println!("{} at once, {} waited: {query}", at_once[number], waited[number]);
+        assert!(at_once[number] > 0, "always waited: {query}");
+        assert!(waited[number] > 0, "never waited: {query}");
+    }
+}

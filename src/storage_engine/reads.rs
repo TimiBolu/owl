@@ -9,13 +9,15 @@
 //! thread the last commit its answer depends on. It starts at none. A read
 //! the store cannot account for row by row raises it to the last commit
 //! made, which is the safe answer, so a way of reading that nobody has
-//! looked at waits as if nothing were tracked. Only lookups by id and
-//! references followed to a row are accounted for.
+//! looked at waits as if nothing were tracked. Accounted for are lookups by
+//! id, references followed to a row and back from one, and pages of one
+//! index.
 //!
 //! A statement runs on one thread, so what is kept there is all it read.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::{Bound, RangeBounds};
 
 use crate::document::DocumentId;
 use crate::storage_engine::object_ref::ObjRef;
@@ -88,6 +90,13 @@ pub(crate) struct Unsynced {
     ids: HashMap<String, HashMap<DocumentId, u64>>,
     /// The writes in commit order, to drop them by.
     order: VecDeque<(u64, ObjRef, String, DocumentId)>,
+    /// Rows a reference began or stopped pointing at.
+    targets: HashMap<ObjRef, u64>,
+    target_order: VecDeque<(u64, ObjRef)>,
+    /// Keys that entered or left an index: collection, index and key, in
+    /// commit order. They are few, being only those not yet on disk, and
+    /// are searched one by one.
+    keys: VecDeque<(u64, String, String, Vec<u8>)>,
 }
 
 impl Unsynced {
@@ -108,8 +117,30 @@ impl Unsynced {
         self.order.push_back((lsn, row, schema.to_string(), id.clone()));
     }
 
+    /// A commit added or removed a reference to `target`.
+    pub(crate) fn retargeted(&mut self, lsn: u64, target: ObjRef) {
+        self.targets.insert(target, lsn);
+        self.target_order.push_back((lsn, target));
+    }
+
+    /// A commit added `key` to an index, or removed it.
+    pub(crate) fn rekeyed(&mut self, lsn: u64, schema: &str, index: &str, key: Vec<u8>) {
+        self.keys.push_back((lsn, schema.to_string(), index.to_string(), key));
+    }
+
     /// Drop what commits up to `synced` wrote.
     pub(crate) fn forget_through(&mut self, synced: u64) {
+        while self.target_order.front().is_some_and(|(lsn, _)| *lsn <= synced) {
+            let Some((lsn, target)) = self.target_order.pop_front() else {
+                break;
+            };
+            if self.targets.get(&target) == Some(&lsn) {
+                self.targets.remove(&target);
+            }
+        }
+        while self.keys.front().is_some_and(|(lsn, ..)| *lsn <= synced) {
+            self.keys.pop_front();
+        }
         while self.order.front().is_some_and(|(lsn, ..)| *lsn <= synced) {
             let Some((lsn, row, schema, id)) = self.order.pop_front() else {
                 break;
@@ -127,6 +158,27 @@ impl Unsynced {
 
     pub(crate) fn of_row(&self, row: ObjRef) -> u64 {
         self.refs.get(&row).copied().unwrap_or(0)
+    }
+
+    /// The last commit that changed which rows refer to `target`.
+    pub(crate) fn of_target(&self, target: ObjRef) -> u64 {
+        self.targets.get(&target).copied().unwrap_or(0)
+    }
+
+    /// The last commit that changed which keys an index holds between the
+    /// two bounds.
+    pub(crate) fn of_range(
+        &self,
+        schema: &str,
+        index: &str,
+        bounds: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+    ) -> u64 {
+        self.keys
+            .iter()
+            .filter(|(_, of, named, key)| of == schema && named == index && bounds.contains(key))
+            .map(|(lsn, ..)| *lsn)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn of_id(&self, schema: &str, id: &DocumentId) -> u64 {

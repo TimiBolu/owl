@@ -1,6 +1,6 @@
 # Reads that do not wait for unrelated writes
 
-Status: stage 1 built on 2026-12-27; stage 2 not. See "As built" at the end.
+Status: stages 1 and 2 built on 2026-12-27. See "As built" at the end.
 The figures up to there are from the storefront `load` command at 100,000 orders,
 one request in ten a write, by the binary protocol, at `049cc60` on 2026-12-26.
 
@@ -209,3 +209,38 @@ The slowest hundredth of writes at 64 clients, ms:
 
 The machine was in other use, which is why some ranges are wide. Reads ahead
 still shifts some waiting to writes at 64 clients.
+
+### Stage 2
+
+Two reads more are accounted for:
+
+- **Reverse references**, which a filter such as `.customer == "c1"` follows.
+  The answer depends on the target, on the rows given, and on whether a row
+  began or stopped referring to the target.
+- **A page of one scalar index.** The page depends on the keys that entered or
+  left the part of the range it went through, which ends at its cursor. The rows
+  are accounted for by whoever reads them.
+
+Unlike the design above, keys are not filed by range: the few not yet on disk
+are searched one by one. `tests/reads_ahead_test.rs` holds the sync of 300 random
+writes and checks every list read that would be answered at once; breaking any
+of the three new checks makes it fail.
+
+Measured on 2026-12-27, one request in ten a write, binary protocol, two runs,
+mean milliseconds a request:
+
+| | 8 clients, before | after | 64 clients, before | after |
+|---|---|---|---|---|
+| A customer's history | 0.34–0.37 | 0.29–0.30 | 2.7–3.1 | 1.7–2.1 |
+| The recent paid list | 0.37–0.42 | 0.41–0.42 | 3.0–3.5 | 2.2–2.7 |
+
+Throughput did not clearly change: the machine was busy, and runs of the same
+build differed by more than the builds did.
+
+Traced the same day: after stage 2 a read almost never waits for the disk, 16
+times in 700,000 answers. What still makes the paid list slower under writes is
+in the server itself. A request takes 174 µs at 8 clients with no writes and
+about 270 with them. About 40 µs of the difference is waiting for the state lock
+while a write is applied, and about 25 is the index scan taking longer. The rest
+has not been attributed. These are elapsed times with 8 clients sharing four
+cores, not what a request costs: with one client it takes about 53 µs.

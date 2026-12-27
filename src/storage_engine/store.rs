@@ -4542,6 +4542,22 @@ impl StoreCore {
 
     /// Run a read that depends only on `rows` and on the catalog.
     fn reading<T>(&self, rows: Rows<'_>, read: impl FnOnce() -> OQLResult<T>) -> OQLResult<T> {
+        self.reading_found(read, |state, _| {
+            Ok(match rows {
+                Rows::Catalog => 0,
+                Rows::Id(schema, id) => state.unsynced.of_id(schema, id),
+                Rows::Refs(refs) => refs.iter().map(|row| state.unsynced.of_row(*row)).max().unwrap_or(0),
+            })
+        })
+    }
+
+    /// Run a read, then ask what the answer it gave depends on, besides the
+    /// catalog.
+    fn reading_found<T>(
+        &self,
+        read: impl FnOnce() -> OQLResult<T>,
+        needs: impl FnOnce(&State, &T) -> OQLResult<u64>,
+    ) -> OQLResult<T> {
         if !reads::counting() {
             return read();
         }
@@ -4553,11 +4569,7 @@ impl StoreCore {
             .state
             .read()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        let needs = match rows {
-            Rows::Catalog => 0,
-            Rows::Id(schema, id) => state.unsynced.of_id(schema, id),
-            Rows::Refs(refs) => refs.iter().map(|row| state.unsynced.of_row(*row)).max().unwrap_or(0),
-        };
+        let needs = needs(&state, &found)?;
         reads::note(needs.max(state.unsynced.catalog));
         Ok(found)
     }
@@ -7450,6 +7462,10 @@ impl RustStore {
     ) -> OQLResult<()> {
         let batch_lsn = batch.lsn;
         let mut decoded = decoded.into_iter();
+        // Which keys and targets changed is learnt by maintaining them.
+        if index_mode != IndexReplayMode::Maintain {
+            state.unsynced.catalog = batch_lsn;
+        }
         for mutation in batch.mutations {
             if !matches!(mutation, Mutation::PutDocument { .. } | Mutation::DeleteDocument { .. }) {
                 state.unsynced.catalog = batch_lsn;
@@ -7524,6 +7540,7 @@ impl RustStore {
                             previous.as_deref(),
                             Some(&document),
                             object_ref,
+                            batch_lsn,
                         )?;
                     }
                     if index_mode == IndexReplayMode::Maintain {
@@ -7532,6 +7549,7 @@ impl RustStore {
                             previous.as_deref(),
                             Some(&document),
                             object_ref,
+                            batch_lsn,
                         )?;
                     }
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
@@ -7576,7 +7594,7 @@ impl RustStore {
                         audit.touched.entry(object_ref).or_insert(previous.is_some());
                     }
                     if index_mode == IndexReplayMode::Maintain {
-                        update_document_indexes(state, previous.as_deref(), None, object_ref)?;
+                        update_document_indexes(state, previous.as_deref(), None, object_ref, batch_lsn)?;
                     }
                     if index_mode == IndexReplayMode::Maintain {
                         update_reverse_reference_index(
@@ -7584,6 +7602,7 @@ impl RustStore {
                             previous.as_deref(),
                             None,
                             object_ref,
+                            batch_lsn,
                         )?;
                         remove_reverse_reference_target(state, object_ref)?;
                     }
@@ -12023,6 +12042,7 @@ fn update_document_indexes(
     previous: Option<&Document>,
     current: Option<&Document>,
     object_ref: ObjRef,
+    lsn: u64,
 ) -> OQLResult<()> {
     let schema = current
         .map(|document| document.schema.as_str())
@@ -12040,18 +12060,21 @@ fn update_document_indexes(
         let index = state.scalar_index_data.get(&identity).ok_or_else(|| {
             OQLError::storage_error("scalar index catalog has no runtime index", None)
         })?;
-        if let Some(document) = previous {
+        let old = previous.map(|document| document_index_key(document, &definition)).transpose()?;
+        let new = current.map(|document| document_index_key(document, &definition)).transpose()?;
+        if old != new {
+            for key in old.iter().chain(&new) {
+                state.unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
+            }
+        }
+        if let Some(key) = old {
             index
-                .delete_key(&document_index_key(document, &definition)?, object_ref)
+                .delete_key(&key, object_ref)
                 .map_err(|error| OQLError::storage_error(&error, None))?;
         }
-        if let Some(document) = current {
+        if let Some(key) = new {
             index
-                .insert_key(
-                    document_index_key(document, &definition)?,
-                    object_ref,
-                    definition.unique,
-                )
+                .insert_key(key, object_ref, definition.unique)
                 .map_err(|error| OQLError::storage_error(&error, None))?;
         }
     }
@@ -13987,7 +14010,37 @@ impl RustStore {
     /// The documents that refer to one document, through one field when it
     /// is named. With `read`, a row that would have to be decoded is
     /// decoded only as far as those fields.
+    /// The documents referring to one. The answer depends on the target, on
+    /// which rows refer to it and on each row given.
     fn referencing_documents(
+        &self,
+        target_schema: &str,
+        target_id: &DocumentId,
+        source_schema: Option<&str>,
+        field_path: Option<&str>,
+        read: Option<&[String]>,
+    ) -> OQLResult<Vec<Arc<Document>>> {
+        let find = || {
+            self.find_referencing_documents(target_schema, target_id, source_schema, field_path, read)
+        };
+        // With writes of its own pending, a transaction's read is not one
+        // that is accounted for.
+        if self.has_pending_writes()? {
+            return find();
+        }
+        self.reading_found(find, |state, found| {
+            let mut needs = state.unsynced.of_id(target_schema, target_id);
+            if let Some(target) = lookup_object_ref(state, target_schema, target_id)? {
+                needs = needs.max(state.unsynced.of_target(target));
+            }
+            Ok(found
+                .iter()
+                .map(|document| state.unsynced.of_id(&document.schema, &document.id))
+                .fold(needs, u64::max))
+        })
+    }
+
+    fn find_referencing_documents(
         &self,
         target_schema: &str,
         target_id: &DocumentId,
@@ -15300,40 +15353,58 @@ impl DocumentStore for RustStore {
                 next_cursor: None,
             }));
         };
-        let Some(index) = self.read_state()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .scalar_index_data
-            .get(&(schema.to_string(), name.to_string()))
-            .cloned()
-        else {
-            return Ok(None);
+        let bounds = (lower.clone(), upper.clone());
+        let page = || {
+            let Some(index) = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+                .scalar_index_data
+                .get(&(schema.to_string(), name.to_string()))
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let after = range
+                .after
+                .as_ref()
+                .map(|cursor| (cursor.key.as_slice(), cursor.object_ref));
+            let (entries, next) = index
+                .range_entry_page(
+                    lower,
+                    upper,
+                    after,
+                    range.limit,
+                    range.direction == ScalarIndexDirection::Descending,
+                )
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+            let (encoded_keys, object_refs): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+            Ok(Some(ScalarIndexScanPage {
+                object_refs,
+                encoded_keys,
+                next_cursor: next.map(|(key, object_ref)| ScalarIndexCursor {
+                    version: 2,
+                    schema: schema.to_string(),
+                    index_name: name.to_string(),
+                    key,
+                    object_ref,
+                    direction: range.direction,
+                }),
+            }))
         };
-        let after = range
-            .after
-            .as_ref()
-            .map(|cursor| (cursor.key.as_slice(), cursor.object_ref));
-        let (entries, next) = index
-            .range_entry_page(
-                lower,
-                upper,
-                after,
-                range.limit,
-                range.direction == ScalarIndexDirection::Descending,
-            )
-            .map_err(|error| OQLError::storage_error(&error, None))?;
-        let (encoded_keys, object_refs): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-        Ok(Some(ScalarIndexScanPage {
-            object_refs,
-            encoded_keys,
-            next_cursor: next.map(|(key, object_ref)| ScalarIndexCursor {
-                version: 2,
-                schema: schema.to_string(),
-                index_name: name.to_string(),
-                key,
-                object_ref,
-                direction: range.direction,
-            }),
-        }))
+        // A page depends on which keys are in the part of the range it went
+        // through, which ends at its cursor when there is more. The rows are
+        // read, and accounted for, by whoever takes the page.
+        self.reading_found(page, |state, page| {
+            let mut bounds = bounds;
+            if let Some(cursor) = page.as_ref().and_then(|page| page.next_cursor.as_ref()) {
+                match range.direction {
+                    ScalarIndexDirection::Descending => {
+                        bounds.0 = Bound::Included(cursor.key.clone())
+                    }
+                    _ => bounds.1 = Bound::Included(cursor.key.clone()),
+                }
+            }
+            Ok(state.unsynced.of_range(schema, name, &bounds))
+        })
     }
 
     fn visit_scalar_index(
@@ -16239,13 +16310,20 @@ fn lookups_worth_a_map(state: &State, source: &str) -> usize {
 }
 
 fn update_reverse_reference_index(
-    state: &State,
+    state: &mut State,
     previous: Option<&Document>,
     current: Option<&Document>,
     source: ObjRef,
+    lsn: u64,
 ) -> OQLResult<()> {
     let previous = previous.map(document_reverse_keys).unwrap_or_default();
     let current = current.map(document_reverse_keys).unwrap_or_default();
+    // A reverse key starts with the reference it is filed under.
+    for key in previous.symmetric_difference(&current) {
+        if let Some(packed) = key.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()) {
+            state.unsynced.retargeted(lsn, ObjRef::new(u64::from_be_bytes(packed)));
+        }
+    }
     for key in previous.difference(&current) {
         state
             .reverse_reference_index
