@@ -1020,11 +1020,11 @@ impl IntoResponse for Body {
 }
 
 /// `{"rows": [...]}` written out.
-fn written_rows(executor: &QueryExecutor<RustStore>, rows: &[owl_db::Document]) -> Result<Body, Failure> {
+fn written_text(executor: &QueryExecutor<RustStore>, rows: &[owl_db::Document]) -> Result<Vec<u8>, Failure> {
     let mut text = b"{\"rows\":".to_vec();
     reply::write_rows(executor, rows, &mut text)?;
     text.push(b'}');
-    Ok(Body::Written(text))
+    Ok(text)
 }
 
 /// Run database work off the async threads and shape its outcome, saying
@@ -1245,6 +1245,39 @@ impl Server {
         Ok(rows)
     }
 
+    /// [`Self::read`], for an answer made by `render` from the rows, which
+    /// waits only for what the statement and the rendering read: a commit
+    /// that wrote none of it, still being synced, does not hold it back.
+    fn read_rendered<T>(
+        &self,
+        executor: &QueryExecutor<RustStore>,
+        query: &owl_db::OQLQuery,
+        budget: Budget,
+        render: impl FnOnce(Vec<owl_db::Document>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if QueryExecutor::<RustStore>::writes(query) {
+            return Err(Failure::would_write());
+        }
+        let store = self.store.get();
+        let id = store.begin_transaction()?;
+        let (made, floor) = store.track_reads(|| {
+            let outcome = store
+                .bind_transaction(id)
+                .and_then(|_bound| owl_db::with_budget(budget, || executor.execute_query(query)));
+            let _ = store.rollback_transaction(id);
+            render(outcome.map_err(|error| Failure::of_statement(error, executor))?)
+        });
+        let made = made?;
+        self.waited_for(&store, floor)?;
+        Ok(made)
+    }
+
+    /// Hold an answer until what its tracked reads depend on is safe.
+    fn waited_for(&self, store: &RustStore, floor: owl_db::storage_engine::ReadFloor) -> Result<(), Failure> {
+        self.lease_held()?;
+        Ok(store.wait_for_reads(floor)?)
+    }
+
     /// Hold an answer until what it was read from is safe.
     ///
     /// A commit can be read a moment before it is on disk. An answer made
@@ -1258,10 +1291,25 @@ impl Server {
     /// another server may have taken the database over, and what this
     /// one has would not be what a client finds there.
     fn settled(&self) -> Result<(), Failure> {
-        if let Some(why) = self.options.lease.refusal() {
-            return Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why));
-        }
+        self.lease_held()?;
         Ok(self.store.get().wait_until_durable()?)
+    }
+
+    fn lease_held(&self) -> Result<(), Failure> {
+        match self.options.lease.refusal() {
+            Some(why) => Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why)),
+            None => Ok(()),
+        }
+    }
+
+    /// A read's answer with the number [`Self::numbered`] puts on one. A
+    /// read that did not wait for every commit gives the last one on disk,
+    /// which no write yet acknowledged is past.
+    fn numbered_read(&self, mut text: Vec<u8>) -> Body {
+        // In place of the closing brace.
+        text.pop();
+        text.extend_from_slice(format!(",\"lsn\":{}}}", self.store.get().durable_lsn()).as_bytes());
+        Body::Written(text)
     }
 
     fn forget(&self, id: u64) -> bool {
@@ -1320,6 +1368,7 @@ async fn query(
 ) -> Response {
     blocking_keyed(move || {
         let alone = request.transaction.is_none();
+        let mut read_alone = false;
         let answered: Kept<Body> = (|| {
         if let Some(min_lsn) = request.min_lsn {
             let current_lsn = server.store.get().committed_lsn();
@@ -1347,8 +1396,9 @@ async fn query(
         // did. In the client's transaction it is refused if it would
         // write, and the transaction stays the client's to end.
         if request.read_only && request.transaction.is_none() {
-            let rows = server.read(&executor, &bound, budget)?;
-            return Ok((written_rows(&executor, &rows)?, false));
+            let text = server.read_rendered(&executor, &bound, budget, |rows| written_text(&executor, &rows))?;
+            read_alone = true;
+            return Ok((server.numbered_read(text), false));
         }
         if request.read_only && QueryExecutor::<RustStore>::writes(&bound) {
             return Err(Failure::would_write());
@@ -1357,7 +1407,16 @@ async fn query(
             owl_db::with_budget(budget, || executor.execute_query(&bound))
                 .map_err(|error| Failure::of_statement(error, &executor))
         };
-        let run = || written_rows(&executor, &rows()?);
+        let run = || Ok(Body::Written(written_text(&executor, &rows()?)?));
+        // The same for a read sent with no word of being one.
+        if !QueryExecutor::<RustStore>::writes(&bound) && request.transaction.is_none() {
+            let store = server.store.get();
+            let (text, floor) = store.track_reads(|| written_text(&executor, &rows()?));
+            let text = text?;
+            server.waited_for(&store, floor)?;
+            read_alone = true;
+            return Ok((server.numbered_read(text), false));
+        }
         // A read may be asked again as it is, so only a write is kept. A
         // client can then send a key with every statement without knowing
         // which of them write.
@@ -1370,7 +1429,11 @@ async fn query(
         let (answer, kept) = server.once(key, &what, || server.within(request.transaction, tree))?;
         Ok((answer.into(), kept))
         })();
-        server.numbered_body(alone, answered)
+        // A read on its own has waited for what it read, and is numbered.
+        match answered {
+            Ok((body, kept)) if read_alone => Ok((body, kept)),
+            answered => server.numbered_body(alone, answered),
+        }
     })
     .await
 }

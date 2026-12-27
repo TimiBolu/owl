@@ -17,6 +17,7 @@ mod key;
 mod object_ref;
 mod object_store;
 mod parts;
+mod reads;
 mod record;
 mod s3;
 mod store;
@@ -31,6 +32,7 @@ pub(crate) use column_segment::{
 };
 pub use group_commit::GroupCommitter;
 pub use key::TypedKey;
+pub use reads::ReadFloor;
 pub use object_ref::ObjRef;
 pub(crate) use object_ref::ByObjRef;
 pub use object_store::{

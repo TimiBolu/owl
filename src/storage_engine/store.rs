@@ -41,6 +41,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use web_time::{Duration, Instant};
 
+use super::reads::{self, ReadFloor, Unsynced};
+
 const WAL_MAGIC: [u8; 4] = *b"OWLW";
 /// Current WAL frame format. The 24-byte header is:
 ///
@@ -815,6 +817,14 @@ struct OpenAudit {
     touched: HashMap<ObjRef, bool>,
 }
 
+/// The rows a read accounts for.
+enum Rows<'a> {
+    /// None: schemas and indexes only.
+    Catalog,
+    Id(&'a str, &'a DocumentId),
+    Refs(&'a [ObjRef]),
+}
+
 #[derive(Default)]
 struct State {
     /// For each collection, the commit that last wrote one of its rows.
@@ -881,6 +891,8 @@ struct State {
     /// every commit after, and never stored.
     built_vectors: RwLock<HashMap<(String, String), Arc<crate::storage_engine::VectorIndex>>>,
     reverse_reference_index: Arc<BTreeIndex>,
+    /// What commits not yet on disk wrote.
+    unsynced: Unsynced,
     /// What open transactions need in order to tell, at commit, whether
     /// someone else changed a document they wrote.
     conflicts: ConflictLog,
@@ -2887,9 +2899,7 @@ impl RustStore {
             .iter()
             .map(|generation| generation.index_len)
             .sum();
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let collection_id = state.collection_ids.get(schema).copied();
         let schema_version = state.current_schema_versions.get(schema).copied();
@@ -3143,9 +3153,7 @@ impl RustStore {
             return Ok(None);
         };
         let stored = logical_object_identity(
-            &*self
-                .state
-                .read()
+            &*self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?,
             object_ref,
         )?;
@@ -3263,13 +3271,12 @@ impl RustStore {
 
     /// Roughly how many bytes the rows held decoded take at this moment.
     pub fn decoded_bytes(&self) -> usize {
-        self.state.read().map_or(0, |state| state.object_directory.bytes())
+        self.read_state().map_or(0, |state| state.object_directory.bytes())
     }
 
     /// How many documents are held decoded in memory at this moment.
     pub fn decoded_documents(&self) -> usize {
-        self.state
-            .read()
+        self.read_state()
             .map_or(0, |state| state.object_directory.len())
     }
 
@@ -3412,6 +3419,8 @@ impl RustStore {
             .take()
             .unwrap_or_else(|| Arc::new(Mutex::new(CheckpointReadHandles::default())));
         state.checkpoint_records = Some(checkpoint_read_handles.clone());
+        // What the log gave back is on disk.
+        state.unsynced = Unsynced::default();
         let core = Arc::new(StoreCore {
             filesystem,
             wal_path,
@@ -3564,9 +3573,7 @@ impl RustStore {
             })?;
         }
         let (report, recovered) = inspected?;
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         validate_state_integrity(&state)?;
         if state.committed_lsn != recovered.committed_lsn
@@ -3588,9 +3595,7 @@ impl RustStore {
     /// a column segment; this looks inside every value. For tests.
     #[doc(hidden)]
     pub fn audit_reverse_references(&self) -> OQLResult<usize> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let target_of = |key: &[u8]| -> OQLResult<ObjRef> {
             key.get(..8)
@@ -3654,9 +3659,7 @@ impl RustStore {
     /// entries, and roughly how many bytes. The bytes are estimates from
     /// the sizes of what is held, not a count of allocations.
     pub fn memory_breakdown(&self) -> OQLResult<Vec<(String, usize, usize)>> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let mut parts = Self::breakdown_of(&state);
         drop(state);
@@ -3826,20 +3829,27 @@ impl RustStore {
     }
 
     fn drain_commit_queue(&self) {
+        self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
+        // The queue is taken once the commit lock is held, so that every
+        // commit that arrived while another was being applied goes in this
+        // group. Taken before, each would be a group of its own, and they
+        // would queue for the lock one by one.
+        let commit = self.commit_lock.lock();
         let batch_items = {
             let Ok(mut queue) = self.commit_queue.lock() else {
+                self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
                 return;
             };
             let items = std::mem::take(&mut queue.pending);
             queue.draining = false;
             if items.is_empty() {
+                self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             items
         };
 
-        self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
-        let (outcomes, max_lsn) = self.write_and_apply_group(batch_items);
+        let (outcomes, max_lsn) = self.write_and_apply_group(batch_items, commit);
         self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
 
         let sync_outcome = match max_lsn {
@@ -3864,6 +3874,7 @@ impl RustStore {
     fn write_and_apply_group(
         &self,
         items: Vec<PendingCommit>,
+        commit: std::sync::LockResult<std::sync::MutexGuard<'_, ()>>,
     ) -> (
         Vec<(Arc<(Mutex<Option<OQLResult<u64>>>, Condvar)>, OQLResult<u64>)>,
         Option<u64>,
@@ -3882,7 +3893,7 @@ impl RustStore {
             return (outcomes, None);
         }
 
-        let Ok(_commit) = self.commit_lock.lock() else {
+        let Ok(_commit) = commit else {
             let err = OQLError::generic("storage commit lock poisoned");
             for item in items {
                 outcomes.push((item.done, Err(err.clone())));
@@ -3896,6 +3907,7 @@ impl RustStore {
             }
             return (outcomes, None);
         };
+        let synced = self.durable_lsn();
         let Ok(mut state) = self.state.write() else {
             let err = OQLError::generic("storage state lock poisoned");
             for item in items {
@@ -3904,6 +3916,7 @@ impl RustStore {
             return (outcomes, None);
         };
 
+        state.unsynced.forget_through(synced);
         for item in items {
             let PendingCommit {
                 operations,
@@ -3953,9 +3966,7 @@ impl RustStore {
     /// times the size at which a checkpoint is due.
     fn checkpoints_are_behind(&self) -> OQLResult<bool> {
         let (bounded, budget) = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             // A store told how many rows it may hold was told to be
             // frugal: it keeps to the policy's size.
@@ -4088,7 +4099,7 @@ impl RustStore {
     }
 
     pub fn committed_lsn(&self) -> u64 {
-        self.state.read().map(|s| s.committed_lsn).unwrap_or(0)
+        self.read_state().map(|s| s.committed_lsn).unwrap_or(0)
     }
 
     /// Wait until every commit that can be seen is as safe as an
@@ -4109,6 +4120,43 @@ impl RustStore {
         }
         self.sync_through(self.committed_lsn())
     }
+
+    /// Run `work`, a statement that changes nothing, noting what it reads.
+    /// [`Self::wait_for_reads`] then waits only for that.
+    pub fn track_reads<T>(&self, work: impl FnOnce() -> T) -> (T, ReadFloor) {
+        reads::track(|| {
+            let made = work();
+            // Any statement may have gone by a schema or a stored function,
+            // some of which are read before it is tracked.
+            if let Ok(state) = self.state.read() {
+                reads::note(state.unsynced.catalog);
+            }
+            made
+        })
+    }
+
+    /// Return once everything the tracked reads depend on is on disk, and
+    /// fail if the store can no longer make a commit durable.
+    pub fn wait_for_reads(&self, floor: ReadFloor) -> OQLResult<()> {
+        if self.read_only.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.sync_through(floor.0)
+    }
+
+    /// What a statement may depend on and be answered without waiting.
+    pub fn durable_floor(&self) -> ReadFloor {
+        ReadFloor(self.durable_lsn())
+    }
+
+    /// The last commit known to be on disk.
+    pub fn durable_lsn(&self) -> u64 {
+        if self.read_only.load(Ordering::Acquire) {
+            return self.committed_lsn();
+        }
+        self.durability.lock().map_or(0, |durability| durability.synced_lsn)
+    }
+
 
     /// Replace the automatic checkpoint thresholds for subsequent commits.
     pub fn configure_auto_checkpoint(&self, policy: AutoCheckpointPolicy) -> OQLResult<()> {
@@ -4189,9 +4237,7 @@ impl RustStore {
         fields: &[String],
     ) -> OQLResult<Option<Document>> {
         let object_ref = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let Some(object_ref) = lookup_object_ref(&state, schema, id)? else {
                 return Ok(None);
@@ -4206,9 +4252,7 @@ impl RustStore {
                 None,
             ));
         }
-        let compiled = self
-            .state
-            .read()
+        let compiled = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .compiled_schemas
             .get(&(object_ref.collection_id(), header.schema_version))
@@ -4226,9 +4270,7 @@ impl RustStore {
         values: &[Value],
     ) -> OQLResult<Vec<ObjRef>> {
         let key = TypedKey::encode(values)?;
-        let index = self
-            .state
-            .read()
+        let index = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .scalar_index_data
             .get(&(schema.to_string(), index_name.to_string()))
@@ -4249,9 +4291,7 @@ impl RustStore {
     ) -> OQLResult<Vec<ObjRef>> {
         let start = TypedKey::encode(start)?;
         let end = TypedKey::encode(end)?;
-        let index = self
-            .state
-            .read()
+        let index = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .scalar_index_data
             .get(&(schema.to_string(), index_name.to_string()))
@@ -4418,6 +4458,7 @@ impl RustStore {
             applied_any = true;
         }
         let lsn = state.committed_lsn;
+        state.unsynced.forget_through(lsn);
         drop(state);
         if applied_any {
             if let Ok(mut built) = self.built_columns.lock() {
@@ -4487,6 +4528,40 @@ impl RustStore {
 }
 
 impl StoreCore {
+    /// The state, to read. A tracked statement that reads it this way is
+    /// taken to depend on everything committed.
+    fn read_state(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, State>> {
+        let state = self.state.read();
+        if reads::counting() {
+            if let Ok(state) = &state {
+                reads::note(state.committed_lsn);
+            }
+        }
+        state
+    }
+
+    /// Run a read that depends only on `rows` and on the catalog.
+    fn reading<T>(&self, rows: Rows<'_>, read: impl FnOnce() -> OQLResult<T>) -> OQLResult<T> {
+        if !reads::counting() {
+            return read();
+        }
+        let found = reads::uncounted(read)?;
+        // Looked for after the read: a commit that changed what was read
+        // made its entry in the hold of the lock that changed it, and the
+        // entry is gone only if the commit is on disk.
+        let state = self
+            .state
+            .read()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let needs = match rows {
+            Rows::Catalog => 0,
+            Rows::Id(schema, id) => state.unsynced.of_id(schema, id),
+            Rows::Refs(refs) => refs.iter().map(|row| state.unsynced.of_row(*row)).max().unwrap_or(0),
+        };
+        reads::note(needs.max(state.unsynced.catalog));
+        Ok(found)
+    }
+
     /// Run `work` while the database's files stand still: no commit, no
     /// checkpoint and no reclamation can change them, and everything
     /// committed is in them. Readers carry on. `work` is given the database
@@ -4513,9 +4588,7 @@ impl StoreCore {
                 .sync()
                 .map_err(|error| storage_io("sync WAL", &self.wal_path, error))?;
         }
-        let committed = self
-            .state
-            .read()
+        let committed = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .committed_lsn;
         work(&self.wal_path, committed)
@@ -4533,7 +4606,7 @@ impl StoreCore {
         let Some(filesystem) = self.publisher.lock().ok().and_then(|publisher| publisher.clone()) else {
             return;
         };
-        let committed = match self.state.read() {
+        let committed = match self.read_state() {
             Ok(state) => state.committed_lsn,
             Err(_) => return,
         };
@@ -4607,7 +4680,7 @@ impl StoreCore {
         // immutable durable inputs. Only the base is opened as a state; the
         // generations' logs and the sealed one go through the overlay. The compaction overlay retains encoded records and
         // tombstones only; documents are decoded later in bounded row groups.
-        let live_is_tight = self.state.read().map(|state| state.tight()).unwrap_or(false);
+        let live_is_tight = self.read_state().map(|state| state.tight()).unwrap_or(false);
         let reconstructed = (|| {
             let recovery_started = Instant::now();
             let mut logs = Vec::new();
@@ -4742,9 +4815,7 @@ impl StoreCore {
             None => {
                 if let Some(base) = latest_manifest(self.filesystem.as_ref(), &self.manifest_paths)?
                 {
-                    let committed_lsn = self
-                        .state
-                        .read()
+                    let committed_lsn = self.read_state()
                         .map_err(|_| OQLError::generic("storage state lock poisoned"))?
                         .committed_lsn;
                     if committed_lsn == base.checkpoint_lsn {
@@ -5457,9 +5528,7 @@ impl StoreCore {
     }
 
     fn install_index_bases(&self, published: Vec<PublishedIndexPages>) -> OQLResult<()> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let limit = state.index_pages();
         for index in published {
@@ -5551,9 +5620,7 @@ impl StoreCore {
 
     fn read_compiled_record(&self, object_ref: ObjRef) -> OQLResult<Arc<[u8]>> {
         let (dirty, materialized) = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             (
                 state.object_records.is_dirty(&object_ref),
@@ -5611,9 +5678,7 @@ impl StoreCore {
                 return Ok(record);
             }
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         encode_authoritative_row(&state, object_ref)
     }
@@ -5622,9 +5687,7 @@ impl StoreCore {
     /// handle lock. The returned vector preserves the caller's row order.
     fn read_compiled_records(&self, object_refs: &[ObjRef]) -> OQLResult<Vec<Arc<[u8]>>> {
         let mut records = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             object_refs
                 .iter()
@@ -5709,9 +5772,7 @@ impl StoreCore {
         drop(handles);
         unresolved.retain(|index| records[*index].is_none());
         if !unresolved.is_empty() {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             for index in unresolved {
                 records[index] = Some(encode_authoritative_row(&state, object_refs[index])?);
@@ -5995,9 +6056,7 @@ impl StoreCore {
             .checked_add(1)
             .ok_or_else(|| OQLError::storage_error("checkpoint sequence exhausted", None))?;
         let (image, live_objects) = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             (
                 self.checkpoint_image_from_state(&state, sequence)?,
@@ -6383,9 +6442,7 @@ impl RustStore {
         schema: &str,
         payload_id: &str,
     ) -> OQLResult<Option<DocumentId>> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let id = payload_id.to_string();
         Ok(lookup_object_ref(&state, schema, &id)?.map(|_| id))
@@ -7394,6 +7451,9 @@ impl RustStore {
         let batch_lsn = batch.lsn;
         let mut decoded = decoded.into_iter();
         for mutation in batch.mutations {
+            if !matches!(mutation, Mutation::PutDocument { .. } | Mutation::DeleteDocument { .. }) {
+                state.unsynced.catalog = batch_lsn;
+            }
             match mutation {
                 Mutation::PutCompiledSchema(compiled) => {
                     if let Some(existing) = state.collection_ids.get(compiled.name.as_str()) {
@@ -7477,6 +7537,7 @@ impl RustStore {
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
                     let delta_schema = document.schema.to_string();
                     let delta_id = document.id.clone();
+                    state.unsynced.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
                     state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
                     count_written(state, &delta_schema, &delta_id, true);
                     state
@@ -7527,6 +7588,7 @@ impl RustStore {
                         remove_reverse_reference_target(state, object_ref)?;
                     }
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
+                    state.unsynced.wrote(batch_lsn, object_ref, &schema, &id);
                     state.collection_stamps.insert(schema.clone(), batch_lsn);
                     count_written(state, &schema, &id, false);
                     if let Some(rows) = state.collection_rows.get_mut(&schema) {
@@ -8771,9 +8833,7 @@ impl RustStore {
     /// read from its files, and the most they may; zero for no limit.
     #[doc(hidden)]
     pub fn index_page_bytes_held(&self) -> OQLResult<(usize, usize)> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         Ok((state.index_page_limit.held(), state.index_page_bytes()))
     }
@@ -13561,9 +13621,7 @@ impl RustStore {
         }
         // Held for the whole of this, so that every column is of the same
         // rows: nothing is committed while they are read.
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let Some(declared) = state.schemas.get(schema) else {
             return Ok(None);
@@ -13806,9 +13864,7 @@ impl RustStore {
         let mut decoded = Vec::new();
         let mut rows = Vec::with_capacity(object_refs.len());
         {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let mut projection = None;
             for object_ref in object_refs {
@@ -13845,9 +13901,7 @@ impl RustStore {
         fields: &[String],
     ) -> OQLResult<Vec<Option<Document>>> {
         let live = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             object_refs
                 .iter()
@@ -13892,9 +13946,7 @@ impl RustStore {
             })
             .collect::<OQLResult<Vec<_>>>()?;
         let compiled = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             headers
                 .iter()
@@ -13952,9 +14004,7 @@ impl RustStore {
         }
         // One pass under one lock: the postings, each source's identity, and
         // the document the store already holds for it.
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let Some(target) = lookup_object_ref(&state, target_schema, target_id)? else {
             return Ok(Vec::new());
@@ -14098,25 +14148,25 @@ impl DocumentStore for RustStore {
     }
 
     fn get_document(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Document>> {
-        // A document the open transaction has written is what it last did.
-        if let Some(written) = self.pending_write(schema, id)? {
-            return Ok(written);
-        }
-        let mut decoded = Vec::new();
-        let document = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            let object_ref = lookup_object_ref(&state, schema, id)?;
-            object_ref
-                .map(|object_ref| shared_document(&state, object_ref, &mut decoded))
-                .transpose()?
-                .flatten()
-                .map(|document| document.as_ref().clone())
-        };
-        self.keep_decoded(decoded)?;
-        Ok(document)
+        self.reading(Rows::Id(schema, id), || {
+            // A document the open transaction has written is what it last did.
+            if let Some(written) = self.pending_write(schema, id)? {
+                return Ok(written);
+            }
+            let mut decoded = Vec::new();
+            let document = {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                let object_ref = lookup_object_ref(&state, schema, id)?;
+                object_ref
+                    .map(|object_ref| shared_document(&state, object_ref, &mut decoded))
+                    .transpose()?
+                    .flatten()
+                    .map(|document| document.as_ref().clone())
+            };
+            self.keep_decoded(decoded)?;
+            Ok(document)
+        })
     }
 
     fn put_document(&self, document: &Document) -> OQLResult<()> {
@@ -14149,9 +14199,7 @@ impl DocumentStore for RustStore {
         let pending = self.pending_operations()?;
         if pending.is_empty() {
             let documents = {
-                let state = self
-                    .state
-                    .read()
+                let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
                 logical_collection_object_refs(&state, schema)?
                     .into_iter()
@@ -14172,9 +14220,7 @@ impl DocumentStore for RustStore {
         }
 
         let mut by_id = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             logical_collection_object_refs(&state, schema)?
                 .iter()
@@ -14229,9 +14275,7 @@ impl DocumentStore for RustStore {
         let pending = self.pending_operations()?;
         if pending.is_empty() {
             let documents = {
-                let state = self
-                    .state
-                    .read()
+                let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
                 let mut cache = None;
                 logical_collection_object_refs(&state, schema)?
@@ -14254,9 +14298,7 @@ impl DocumentStore for RustStore {
         }
 
         let mut by_id = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             logical_collection_object_refs(&state, schema)?
                 .iter()
@@ -14299,17 +14341,13 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         Ok(Some(logical_collection_count(&state, schema)))
     }
 
     fn collection_was_made(&self, schema: &str) -> OQLResult<bool> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         Ok(state.collection_ids.contains_key(schema))
     }
@@ -14325,9 +14363,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         // A collection's rows are listed in order of id, so the first that
         // pass are the ones with the smallest ids.
@@ -14392,9 +14428,7 @@ impl DocumentStore for RustStore {
         // does not pay for the whole collection.
         let mut most = FIRST_CHUNK * 8;
         let (mut object_refs, stamp) = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             (first_collection_object_refs(&state, schema, most)?, written(&state))
         };
@@ -14404,9 +14438,7 @@ impl DocumentStore for RustStore {
             // Fewer than were asked for is all there are.
             if done + size > object_refs.len() && object_refs.len() >= most {
                 most = most.saturating_mul(8);
-                let state = self
-                    .state
-                    .read()
+                let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
                 if written(&state) != stamp {
                     return Ok(None);
@@ -14424,9 +14456,7 @@ impl DocumentStore for RustStore {
             // documents are shown, since what is done with them may read
             // the store again.
             let documents = {
-                let state = self
-                    .state
-                    .read()
+                let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
                 if written(&state) != stamp {
                     return Ok(None);
@@ -14460,9 +14490,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         // The list is kept from one query to the next until something is
         // committed; making it is a pass over the collection.
@@ -14542,9 +14570,7 @@ impl DocumentStore for RustStore {
         }
 
         let (object_refs, decoded_rows_resident, records_resident) = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let object_refs = logical_collection_object_refs(&state, schema)?;
             let decoded_rows_resident =
@@ -14573,9 +14599,7 @@ impl DocumentStore for RustStore {
         // Each row is then fetched whichever way it is held, which the
         // decoded route already does.
         if decoded_rows_resident || !records_resident {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let mut documents = Vec::with_capacity(object_refs.len());
             // A row read from a column segment for this scan alone has
@@ -14642,9 +14666,7 @@ impl DocumentStore for RustStore {
 
         let mut versions = HashMap::<(u16, u32), ScanVersion>::new();
         let mut documents = Vec::new();
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         for object_ref in object_refs {
             let record = state
@@ -14724,9 +14746,7 @@ impl DocumentStore for RustStore {
     ) -> OQLResult<Option<Vec<Arc<Document>>>> {
         let mut decoded = Vec::new();
         let rows = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let built = self
                 .built_columns
@@ -14772,9 +14792,7 @@ impl DocumentStore for RustStore {
     }
 
     fn collection_object_refs(&self, schema: &str) -> OQLResult<Option<(u64, Arc<Vec<ObjRef>>)>> {
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let mut built = self
             .built_columns
@@ -14840,9 +14858,7 @@ impl DocumentStore for RustStore {
         }
         // Held throughout: nothing is committed while the index is read,
         // so it and the rows it names are of one moment.
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let kept = KeptHints {
             filesystem: self.filesystem.as_ref(),
@@ -14869,9 +14885,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let kept = KeptHints {
             filesystem: self.filesystem.as_ref(),
@@ -14971,9 +14985,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let live_rows = logical_collection_count(&state, schema);
         if live_rows == 0 {
@@ -15176,23 +15188,23 @@ impl DocumentStore for RustStore {
     }
 
     fn get_schema(&self, name: &str) -> OQLResult<Option<Schema>> {
-        Ok(self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .schemas
-            .get(name)
-            .map(|schema| (**schema).clone()))
+        self.reading(Rows::Catalog, || {
+            Ok(self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+                .schemas
+                .get(name)
+                .map(|schema| (**schema).clone()))
+        })
     }
 
     fn get_schema_shared(&self, name: &str) -> OQLResult<Option<Arc<Schema>>> {
-        Ok(self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .schemas
-            .get(name)
-            .cloned())
+        self.reading(Rows::Catalog, || {
+            Ok(self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+                .schemas
+                .get(name)
+                .cloned())
+        })
     }
 
     fn put_schema(&self, schema: &Schema) -> OQLResult<()> {
@@ -15200,9 +15212,7 @@ impl DocumentStore for RustStore {
     }
 
     fn delete_schema(&self, name: &str) -> OQLResult<bool> {
-        let exists = self
-            .state
-            .read()
+        let exists = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .schemas
             .contains_key(name);
@@ -15215,9 +15225,7 @@ impl DocumentStore for RustStore {
     }
 
     fn list_schemas(&self) -> OQLResult<Vec<String>> {
-        let mut schemas = self
-            .state
-            .read()
+        let mut schemas = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .schemas
             .keys()
@@ -15232,9 +15240,7 @@ impl DocumentStore for RustStore {
         // nothing. Writing it again would build it afresh in memory beside
         // the copy a checkpoint already holds.
         if !self.has_pending_writes()? {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             let unchanged = catalog_values(&state.scalar_indexes, Some(&index.schema))
                 .iter()
@@ -15264,11 +15270,11 @@ impl DocumentStore for RustStore {
     }
 
     fn list_scalar_indexes(&self, schema: Option<&str>) -> OQLResult<Vec<ScalarIndexDefinition>> {
-        let state = self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        Ok(catalog_values(&state.scalar_indexes, schema))
+        self.reading(Rows::Catalog, || {
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            Ok(catalog_values(&state.scalar_indexes, schema))
+        })
     }
 
     fn scan_scalar_index(
@@ -15294,9 +15300,7 @@ impl DocumentStore for RustStore {
                 next_cursor: None,
             }));
         };
-        let Some(index) = self
-            .state
-            .read()
+        let Some(index) = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .scalar_index_data
             .get(&(schema.to_string(), name.to_string()))
@@ -15339,9 +15343,7 @@ impl DocumentStore for RustStore {
         range: &ScalarIndexRange,
         visitor: &mut dyn FnMut(&[u8], ObjRef),
     ) -> OQLResult<bool> {
-        let Some(index) = self
-            .state
-            .read()
+        let Some(index) = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?
             .scalar_index_data
             .get(&(schema.to_string(), name.to_string()))
@@ -15376,11 +15378,11 @@ impl DocumentStore for RustStore {
     }
 
     fn list_vector_indexes(&self, schema: Option<&str>) -> OQLResult<Vec<VectorIndexDefinition>> {
-        let state = self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        Ok(catalog_values(&state.vector_indexes, schema))
+        self.reading(Rows::Catalog, || {
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            Ok(catalog_values(&state.vector_indexes, schema))
+        })
     }
 
     fn list_references_to(
@@ -15393,9 +15395,7 @@ impl DocumentStore for RustStore {
         let lookup_started = Instant::now();
         let target_key = (target_schema.to_string(), target_id.clone());
         let stored = {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             lookup_object_ref(&state, target_schema, target_id)?
         };
@@ -15438,9 +15438,7 @@ impl DocumentStore for RustStore {
         let Some(target) = target else {
             return Ok(Vec::new());
         };
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let prefix = target.packed().to_be_bytes().to_vec();
         let end = target
@@ -15546,31 +15544,31 @@ impl DocumentStore for RustStore {
     }
 
     fn document_exists(&self, schema: &str, id: &DocumentId) -> OQLResult<bool> {
-        let stored = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            lookup_object_ref(&state, schema, id)?.is_some()
-        };
-        let Some(transaction) = self.current_transaction() else {
-            return Ok(stored);
-        };
-        Ok(self
-            .transactions
-            .lock()
-            .map_err(|_| OQLError::generic("transaction lock poisoned"))?
-            .get(&transaction)
-            .and_then(|own| own.last_write(schema, id))
-            .map_or(stored, |written| written.is_some()))
+        self.reading(Rows::Id(schema, id), || {
+            let stored = {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                lookup_object_ref(&state, schema, id)?.is_some()
+            };
+            let Some(transaction) = self.current_transaction() else {
+                return Ok(stored);
+            };
+            Ok(self
+                .transactions
+                .lock()
+                .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+                .get(&transaction)
+                .and_then(|own| own.last_write(schema, id))
+                .map_or(stored, |written| written.is_some()))
+        })
     }
 
     fn object_ref_of(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<ObjRef>> {
-        let state = self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        lookup_object_ref(&state, schema, id)
+        self.reading(Rows::Id(schema, id), || {
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            lookup_object_ref(&state, schema, id)
+        })
     }
 
     fn walk_referrers(
@@ -15582,9 +15580,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(None);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let Some(collection) = state.collection_ids.get(source).copied() else {
             return Ok(Some(vec![Vec::new(); targets.len()]));
@@ -15665,9 +15661,7 @@ impl DocumentStore for RustStore {
         let mut decoded = Vec::new();
         let mut targets = Vec::with_capacity(rows.len());
         {
-            let state = self
-                .state
-                .read()
+            let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
             for row in rows {
                 let Some(document) = shared_document(&state, *row, &mut decoded)? else {
@@ -15698,9 +15692,7 @@ impl DocumentStore for RustStore {
         if self.has_pending_writes()? {
             return Ok(false);
         }
-        let state = self
-            .state
-            .read()
+        let state = self.read_state()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let Some(target) = lookup_object_ref(&state, target_schema, target_id)? else {
             return Ok(true);
@@ -15753,25 +15745,25 @@ impl DocumentStore for RustStore {
     }
 
     fn walk_rows_shared(&self, rows: &[ObjRef]) -> OQLResult<Option<Vec<Arc<Document>>>> {
-        if self.has_pending_writes()? {
-            return Ok(None);
-        }
-        let mut decoded = Vec::new();
-        let mut documents = Vec::with_capacity(rows.len());
-        {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            for row in rows {
-                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
-                    return Ok(None);
-                };
-                documents.push(document);
+        self.reading(Rows::Refs(rows), || {
+            if self.has_pending_writes()? {
+                return Ok(None);
             }
-        }
-        self.keep_decoded(decoded)?;
-        Ok(Some(documents))
+            let mut decoded = Vec::new();
+            let mut documents = Vec::with_capacity(rows.len());
+            {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                for row in rows {
+                    let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                        return Ok(None);
+                    };
+                    documents.push(document);
+                }
+            }
+            self.keep_decoded(decoded)?;
+            Ok(Some(documents))
+        })
     }
 
     fn walk_rows(
@@ -15779,31 +15771,31 @@ impl DocumentStore for RustStore {
         rows: &[ObjRef],
         wanted: Option<&[String]>,
     ) -> OQLResult<Option<Vec<Document>>> {
-        if self.has_pending_writes()? {
-            return Ok(None);
-        }
-        let mut decoded = Vec::new();
-        let mut documents = Vec::with_capacity(rows.len());
-        {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            let mut projection = None;
-            for row in rows {
-                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
-                    return Ok(None);
-                };
-                documents.push(match wanted {
-                    Some(wanted) => document.with_projected_fields(
-                        document.fields.projected(wanted, &mut projection),
-                    ),
-                    None => document.as_ref().clone(),
-                });
+        self.reading(Rows::Refs(rows), || {
+            if self.has_pending_writes()? {
+                return Ok(None);
             }
-        }
-        self.keep_decoded(decoded)?;
-        Ok(Some(documents))
+            let mut decoded = Vec::new();
+            let mut documents = Vec::with_capacity(rows.len());
+            {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                let mut projection = None;
+                for row in rows {
+                    let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                        return Ok(None);
+                    };
+                    documents.push(match wanted {
+                        Some(wanted) => document.with_projected_fields(
+                            document.fields.projected(wanted, &mut projection),
+                        ),
+                        None => document.as_ref().clone(),
+                    });
+                }
+            }
+            self.keep_decoded(decoded)?;
+            Ok(Some(documents))
+        })
     }
 
     fn scan_referencing_documents_shared(
@@ -15838,47 +15830,47 @@ impl DocumentStore for RustStore {
     }
 
     fn navigate_reference_shared(&self, object_ref: &ObjRef) -> OQLResult<Option<Arc<Document>>> {
-        if object_ref.is_null() {
-            return Ok(None);
-        }
-        if let Some(written) = self.own_write(*object_ref)? {
-            return Ok(written.map(Arc::new));
-        }
-        let mut decoded = Vec::new();
-        let document = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            shared_document(&state, *object_ref, &mut decoded)?
-        };
-        self.keep_decoded(decoded)?;
-        Ok(document)
+        self.reading(Rows::Refs(std::slice::from_ref(object_ref)), || {
+            if object_ref.is_null() {
+                return Ok(None);
+            }
+            if let Some(written) = self.own_write(*object_ref)? {
+                return Ok(written.map(Arc::new));
+            }
+            let mut decoded = Vec::new();
+            let document = {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                shared_document(&state, *object_ref, &mut decoded)?
+            };
+            self.keep_decoded(decoded)?;
+            Ok(document)
+        })
     }
 
     fn navigate_references(&self, object_refs: &[ObjRef]) -> OQLResult<Vec<Option<Document>>> {
-        if self.current_transaction().is_some() {
-            return object_refs
-                .iter()
-                .map(|object_ref| self.navigate_reference(object_ref))
-                .collect();
-        }
-        let mut decoded = Vec::new();
-        let documents = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            object_refs
-                .iter()
-                .map(|object_ref| {
-                    shared_document(&state, *object_ref, &mut decoded)
-                        .map(|document| document.map(|document| document.as_ref().clone()))
-                })
-                .collect::<OQLResult<Vec<_>>>()?
-        };
-        self.keep_decoded(decoded)?;
-        Ok(documents)
+        self.reading(Rows::Refs(object_refs), || {
+            if self.current_transaction().is_some() {
+                return object_refs
+                    .iter()
+                    .map(|object_ref| self.navigate_reference(object_ref))
+                    .collect();
+            }
+            let mut decoded = Vec::new();
+            let documents = {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                object_refs
+                    .iter()
+                    .map(|object_ref| {
+                        shared_document(&state, *object_ref, &mut decoded)
+                            .map(|document| document.map(|document| document.as_ref().clone()))
+                    })
+                    .collect::<OQLResult<Vec<_>>>()?
+            };
+            self.keep_decoded(decoded)?;
+            Ok(documents)
+        })
     }
 
     fn navigate_reference_projection(
@@ -15886,47 +15878,45 @@ impl DocumentStore for RustStore {
         object_ref: &ObjRef,
         fields: &[String],
     ) -> OQLResult<Option<Document>> {
-        if let Some(written) = self.own_write(*object_ref)? {
-            let wanted = fields.iter().cloned().collect::<HashSet<_>>();
-            return Ok(written.map(|mut document| {
-                document.fields.retain(|name, _| wanted.contains(&**name));
-                document
-            }));
-        }
-        if !object_is_live(
-            &*self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?,
-            *object_ref,
-        )? {
-            return Ok(None);
-        }
-        if let Some(document) = self
-            .projected_from_columns(std::slice::from_ref(object_ref), fields)?
-            .pop()
-            .flatten()
-        {
-            return Ok(Some(document));
-        }
-        let record = self.read_compiled_record(*object_ref)?;
-        let header = RecordCodec::header(&record)?;
-        if header.object_ref != *object_ref {
-            return Err(OQLError::storage_error(
-                "checkpoint record identity conflicts with its directory",
-                None,
-            ));
-        }
-        let compiled = self
-            .state
-            .read()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .compiled_schemas
-            .get(&(object_ref.collection_id(), header.schema_version))
-            .cloned()
-            .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
-        let projection = fields.iter().cloned().collect::<HashSet<_>>();
-        decode_record_projection(&record, &compiled, &projection).map(Some)
+        self.reading(Rows::Refs(std::slice::from_ref(object_ref)), || {
+            if let Some(written) = self.own_write(*object_ref)? {
+                let wanted = fields.iter().cloned().collect::<HashSet<_>>();
+                return Ok(written.map(|mut document| {
+                    document.fields.retain(|name, _| wanted.contains(&**name));
+                    document
+                }));
+            }
+            if !object_is_live(
+                &*self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?,
+                *object_ref,
+            )? {
+                return Ok(None);
+            }
+            if let Some(document) = self
+                .projected_from_columns(std::slice::from_ref(object_ref), fields)?
+                .pop()
+                .flatten()
+            {
+                return Ok(Some(document));
+            }
+            let record = self.read_compiled_record(*object_ref)?;
+            let header = RecordCodec::header(&record)?;
+            if header.object_ref != *object_ref {
+                return Err(OQLError::storage_error(
+                    "checkpoint record identity conflicts with its directory",
+                    None,
+                ));
+            }
+            let compiled = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
+                .compiled_schemas
+                .get(&(object_ref.collection_id(), header.schema_version))
+                .cloned()
+                .ok_or_else(|| OQLError::storage_error("compiled schema is missing", None))?;
+            let projection = fields.iter().cloned().collect::<HashSet<_>>();
+            decode_record_projection(&record, &compiled, &projection).map(Some)
+        })
     }
 
     fn navigate_references_projection(
@@ -15934,48 +15924,50 @@ impl DocumentStore for RustStore {
         object_refs: &[ObjRef],
         fields: &[String],
     ) -> OQLResult<Vec<Option<Document>>> {
-        if object_refs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.current_transaction().is_some() {
-            return object_refs
-                .iter()
-                .map(|object_ref| self.navigate_reference_projection(object_ref, fields))
-                .collect();
-        }
-
-        // Rows kept as columns are answered from them. The rest are read as
-        // records, and so is a reference to no live row, which gives none.
-        let mut rows = self.projected_from_columns(object_refs, fields)?;
-        let (places, rest): (Vec<usize>, Vec<ObjRef>) = rows
-            .iter()
-            .zip(object_refs)
-            .enumerate()
-            .filter_map(|(place, (row, object_ref))| row.is_none().then_some((place, *object_ref)))
-            .unzip();
-        if !rest.is_empty() {
-            for (place, row) in places
-                .into_iter()
-                .zip(self.projected_from_records(&rest, fields)?)
-            {
-                rows[place] = row;
+        self.reading(Rows::Refs(object_refs), || {
+            if object_refs.is_empty() {
+                return Ok(Vec::new());
             }
-        }
-        Ok(rows)
+            if self.current_transaction().is_some() {
+                return object_refs
+                    .iter()
+                    .map(|object_ref| self.navigate_reference_projection(object_ref, fields))
+                    .collect();
+            }
+
+            // Rows kept as columns are answered from them. The rest are read as
+            // records, and so is a reference to no live row, which gives none.
+            let mut rows = self.projected_from_columns(object_refs, fields)?;
+            let (places, rest): (Vec<usize>, Vec<ObjRef>) = rows
+                .iter()
+                .zip(object_refs)
+                .enumerate()
+                .filter_map(|(place, (row, object_ref))| row.is_none().then_some((place, *object_ref)))
+                .unzip();
+            if !rest.is_empty() {
+                for (place, row) in places
+                    .into_iter()
+                    .zip(self.projected_from_records(&rest, fields)?)
+                {
+                    rows[place] = row;
+                }
+            }
+            Ok(rows)
+        })
     }
 
     fn get_objref(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<ObjRef>> {
-        let stored = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            lookup_object_ref(&state, schema, id)?
-        };
-        match stored {
-            Some(object_ref) => Ok(Some(object_ref)),
-            None => self.reserve_pending_ref(schema, id),
-        }
+        self.reading(Rows::Id(schema, id), || {
+            let stored = {
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                lookup_object_ref(&state, schema, id)?
+            };
+            match stored {
+                Some(object_ref) => Ok(Some(object_ref)),
+                None => self.reserve_pending_ref(schema, id),
+            }
+        })
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

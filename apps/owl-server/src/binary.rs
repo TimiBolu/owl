@@ -251,14 +251,12 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                     }
                 };
                 let executor = server.executor();
-                match server.read(&executor, &bound, budget) {
-                    Ok(rows) => {
-                        out_buf.clear();
-                        match write_rows(&executor, &rows, &mut out_buf) {
-                            Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
-                            Err(e) => write_err(&mut writer, &e.message)?,
-                        }
-                    }
+                out_buf.clear();
+                let answered = server.read_rendered(&executor, &bound, budget, |rows| {
+                    write_rows(&executor, &rows, &mut out_buf)
+                });
+                match answered {
+                    Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }
             }
@@ -304,7 +302,7 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                     let store = server.store.get();
                     match store.begin_transaction() {
                         Ok(tx_id) => {
-                            match store.bind_transaction(tx_id) {
+                            let ((), floor) = store.track_reads(|| match store.bind_transaction(tx_id) {
                                 Ok(_bound) => {
                                     for b in &bound_reads {
                                         match owl_db::with_budget(budget, || executor.execute_query(b)) {
@@ -327,10 +325,10 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                                 Err(e) => {
                                     err_msg = Some(e.to_string());
                                 }
-                            }
+                            });
                             let _ = store.rollback_transaction(tx_id);
                             if err_msg.is_none() {
-                                if let Err(e) = server.settled() {
+                                if let Err(e) = server.waited_for(&store, floor) {
                                     err_msg = Some(e.message);
                                 }
                             }

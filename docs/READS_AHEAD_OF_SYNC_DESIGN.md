@@ -1,8 +1,8 @@
 # Reads that do not wait for unrelated writes
 
-Status: proposed, nothing built. Figures are from the storefront `load` command
-at 100,000 orders, one request in ten a write, by the binary protocol, at
-`049cc60` on 2026-12-26.
+Status: stage 1 built on 2026-12-27; stage 2 not. See "As built" at the end.
+The figures up to there are from the storefront `load` command at 100,000 orders,
+one request in ten a write, by the binary protocol, at `049cc60` on 2026-12-26.
 
 ## Problem
 
@@ -164,3 +164,48 @@ single hotspot. What it led to, measured one at a time:
 - A checkpoint mostly costs in proportion to what changed: 20 to 90 ms after
   10,000 updates. Now and then it rewrites the whole database, 0.4 s at 100,000
   rows and 3 s at 400,000.
+
+## As built
+
+Stage 1, with two differences from the design above:
+
+- A read that is not accounted for depends on the last commit of the whole
+  database, not of its collection. That is what every read did before.
+- The store does not list the ways of reading that are safe to let through.
+  Every read of its state counts as reading everything unless it goes through
+  `reading`, which names the rows: lookups by id, references followed, schemas
+  and indexes. A test holds that the state is read no other way. A change to a
+  schema, an index or a stored function holds back every tracked read.
+
+Rendering a reply is tracked with the statement, since it reads rows too.
+`tests/reads_ahead_test.rs` holds a commit's sync and checks that whatever
+would be answered at once is what the database held before the commit.
+
+### Grouping commits
+
+Built alone, the change made writes much slower at 64 clients. Timing the stages
+of a write showed why: each writer took the commit queue before the commit lock,
+so nearly every group was one write, and writers queued for the lock one by one,
+15 ms of a 17 ms write. Reads that no longer slept only made each handover slower.
+The queue is now taken once the lock is held, so one writer applies all that
+arrived while it waited.
+
+Measured on 2026-12-27, three rounds each, one request in ten a write. Requests a
+second:
+
+| | Before | Grouping | Grouping and reads ahead |
+|---|---|---|---|
+| Binary, 8 clients | 15,800–17,400 | 17,100–21,300 | 22,800–23,500 |
+| Binary, 64 clients | 17,200–22,400 | 18,200–21,600 | 20,200–24,100 |
+| HTTP, 8 clients | 10,600–16,100 | 10,700–13,700 | 11,400–16,300 |
+| HTTP, 64 clients | 10,100–10,700 | 11,300–14,200 | 11,100–15,000 |
+
+The slowest hundredth of writes at 64 clients, ms:
+
+| | Before | Grouping | Grouping and reads ahead |
+|---|---|---|---|
+| Binary | 10–17 | 9–13 | 12–20 |
+| HTTP | 63–71 | 17–26 | 29–50 |
+
+The machine was in other use, which is why some ranges are wide. Reads ahead
+still shifts some waiting to writes at 64 clients.
