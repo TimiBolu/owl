@@ -4552,7 +4552,7 @@ impl StoreCore {
     }
 
     fn prepare_checkpoint(&self) -> OQLResult<PendingCheckpoint> {
-        let (sequence, checkpoint_lsn, commits_at_snapshot) = {
+        let (sequence, checkpoint_lsn, commits_at_snapshot, live_at_snapshot) = {
             let _commit = self
                 .commit_lock
                 .lock()
@@ -4573,6 +4573,7 @@ impl StoreCore {
                     .write()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
                 let checkpoint_lsn = state.committed_lsn;
+                let live_at_snapshot = logical_live_count(&state);
                 state.written_since_snapshot = Some((checkpoint_lsn, Vec::new()));
                 let commits_at_snapshot = self.commits_since_checkpoint.load(Ordering::Acquire);
                 state.object_records.take_delta(
@@ -4588,9 +4589,9 @@ impl StoreCore {
                     .reverse_reference_index
                     .take_delta()
                     .map_err(|error| OQLError::storage_error(&error, None))?;
-                Ok::<_, OQLError>((checkpoint_lsn, commits_at_snapshot))
+                Ok::<_, OQLError>((checkpoint_lsn, commits_at_snapshot, live_at_snapshot))
             })();
-            let (checkpoint_lsn, commits_at_snapshot) = match drained {
+            let (checkpoint_lsn, commits_at_snapshot, live_at_snapshot) = match drained {
                 Ok(drained) => drained,
                 Err(error) => {
                     // Same hazard as a failed reconstruction below: the sealed
@@ -4599,15 +4600,17 @@ impl StoreCore {
                     return Err(error);
                 }
             };
-            (sequence, checkpoint_lsn, commits_at_snapshot)
+            (sequence, checkpoint_lsn, commits_at_snapshot, live_at_snapshot)
         };
 
-        // The previous published checkpoint plus the sealed WAL are immutable
-        // durable inputs. The compaction overlay retains encoded records and
+        // The published base, its flush generations and the sealed WAL are
+        // immutable durable inputs. Only the base is opened as a state; the
+        // generations' logs and the sealed one go through the overlay. The compaction overlay retains encoded records and
         // tombstones only; documents are decoded later in bounded row groups.
         let live_is_tight = self.state.read().map(|state| state.tight()).unwrap_or(false);
         let reconstructed = (|| {
             let recovery_started = Instant::now();
+            let mut logs = Vec::new();
             let (mut base, _) = RustStore::recover_checkpoint_auditing(
                 self.filesystem.clone(),
                 &self.manifest_paths,
@@ -4622,22 +4625,28 @@ impl StoreCore {
                 // it is compacted.
                 Some(0),
                 false,
+                Some(&mut logs),
             )?;
             base.decoded_budget = None;
             // The base is the published checkpoint, which the store's own
             // read handles are open on. With them it reads a record from
             // its file when the record is wanted, as the live state does,
             // and need not hold every record's bytes for the length of the
-            // compaction.
-            base.checkpoint_records = Some(self.checkpoint_read_handles.clone());
+            // compaction. Not with generations to apply: those handles look
+            // in the generations first, and what is wanted of a row here is
+            // what the base holds, which the handle opened with it reads.
+            if logs.is_empty() {
+                base.checkpoint_records = Some(self.checkpoint_read_handles.clone());
+            }
             // If the database is short of memory, so is its compaction.
             base.let_go_for_bytes |= live_is_tight;
             evict_clean_records(&mut base);
             let run_prefix = sidecar_path(&self.wal_path, "compaction");
             let run_manifest = sidecar_path(&self.wal_path, "compaction-runs");
-            let (plan, valid_length) = replay_wal_for_compaction(
+            logs.push(self.sealed_wal_path.clone());
+            let plan = replay_wal_for_compaction(
                 self.filesystem.clone(),
-                &self.sealed_wal_path,
+                &logs,
                 &mut base,
                 run_prefix,
                 run_manifest,
@@ -4651,13 +4660,9 @@ impl StoreCore {
                 override_bitset_bytes = plan.overridden.bytes(),
                 "prepared spillable compaction plan"
             );
-            let sealed_length = self
-                .filesystem
-                .file_size(&self.sealed_wal_path)
-                .map_err(|error| storage_io("inspect sealed WAL", &self.sealed_wal_path, error))?;
-            if valid_length != sealed_length || base.committed_lsn != checkpoint_lsn {
+            if base.committed_lsn != checkpoint_lsn {
                 return Err(OQLError::storage_error(
-                    "sealed WAL does not reconstruct the frozen checkpoint LSN",
+                    "the logs do not reconstruct the frozen checkpoint LSN",
                     None,
                 ));
             }
@@ -4690,6 +4695,12 @@ impl StoreCore {
                 live_objects,
                 "built checkpoint image"
             );
+            if live_objects != live_at_snapshot {
+                return Err(OQLError::storage_error(
+                    "the checkpoint image does not hold the rows of the frozen commit",
+                    None,
+                ));
+            }
             Ok((image, live_objects))
         })();
         let (image, live_objects) = match reconstructed {
@@ -6868,6 +6879,7 @@ impl RustStore {
             verification,
             decoded_budget,
             true,
+            None,
         )
     }
 
@@ -6891,6 +6903,10 @@ impl RustStore {
         verification: SegmentVerification,
         decoded_budget: Option<usize>,
         audit_indexes: bool,
+        // With this, flush generations are checked and their logs listed
+        // here, oldest first, and the state returned is the base alone. The
+        // caller applies the logs.
+        mut generations_apart: Option<&mut Vec<PathBuf>>,
     ) -> OQLResult<(State, u64)> {
         let mut manifests = Vec::new();
         for (slot, path) in manifest_paths.iter().enumerate() {
@@ -7099,6 +7115,10 @@ impl RustStore {
                         ));
                     }
                 }
+                if let Some(logs) = generations_apart.as_deref_mut() {
+                    logs.push(path);
+                    continue;
+                }
                 let (replayed, valid_length) = Self::recover_with_index_mode(
                     filesystem.as_ref(),
                     &path,
@@ -7184,6 +7204,13 @@ impl RustStore {
                 ));
             }
             state = replayed;
+        }
+        if generations_apart.is_some_and(|logs| !logs.is_empty()) {
+            // The manifest counts the rows with the generations applied.
+            state.object_records.mark_clean();
+            evict_clean_records(&mut state);
+            mark_indexes_clean(&mut state)?;
+            return Ok((state, manifest.sequence));
         }
         if logical_live_count(&state) as u64 != manifest.live_objects {
             return Err(OQLError::storage_error(
@@ -7636,13 +7663,15 @@ impl RustStore {
     }
 }
 
+/// Apply the logs, oldest first, to one overlay over `state`. Each must be
+/// whole, and their commits must run on from the state's.
 fn replay_wal_for_compaction(
     filesystem: Arc<dyn FileSystem>,
-    path: &Path,
+    paths: &[PathBuf],
     state: &mut State,
     run_prefix: PathBuf,
     run_manifest: PathBuf,
-) -> OQLResult<(CompactionPlan, u64)> {
+) -> OQLResult<CompactionPlan> {
     let mut overlay = CompactionOverlay::new(
         filesystem.clone(),
         run_prefix,
@@ -7650,47 +7679,58 @@ fn replay_wal_for_compaction(
         COMPACTION_RUN_TARGET_BYTES,
     );
     state.next_collection_id = state.next_collection_id.max(1);
-    if !filesystem.exists(path) || filesystem.file_size(path).unwrap_or(0) == 0 {
-        return Ok((overlay.finish()?, 0));
-    }
-    let mut file = filesystem
-        .open(path)
-        .map_err(|error| storage_io("open WAL for compaction", path, error))?;
-    let mut valid_len = 0u64;
     let mut previous_wal_lsn = None;
-    loop {
-        let Some(frame) = read_wal_frame(file.as_mut(), path, valid_len, WalTail::Synced)? else {
-            break;
-        };
-        let (header_lsn, frame_len) = (frame.lsn, frame.len);
-        let batch: WalBatch = bincode::deserialize(&frame.payload).map_err(|error| {
-            OQLError::serialization_error(
-                &format!("cannot decode WAL batch for compaction: {error}"),
-                None,
-            )
-        })?;
-        if batch.lsn != header_lsn
-            || previous_wal_lsn
-                .is_some_and(|previous: u64| previous.checked_add(1) != Some(batch.lsn))
-        {
-            return Err(OQLError::storage_error(
-                "WAL compaction sequence is not contiguous",
-                None,
-            ));
+    for path in paths {
+        if !filesystem.exists(path) {
+            return Err(OQLError::storage_error("a log to be compacted is missing", None));
         }
-        previous_wal_lsn = Some(batch.lsn);
-        if batch.lsn > state.committed_lsn {
-            if state.committed_lsn.checked_add(1) != Some(batch.lsn) {
+        let length = filesystem
+            .file_size(path)
+            .map_err(|error| storage_io("inspect WAL for compaction", path, error))?;
+        if length == 0 {
+            continue;
+        }
+        let mut file = filesystem
+            .open(path)
+            .map_err(|error| storage_io("open WAL for compaction", path, error))?;
+        let mut valid_len = 0u64;
+        loop {
+            let Some(frame) = read_wal_frame(file.as_mut(), path, valid_len, WalTail::Synced)? else {
+                break;
+            };
+            let (header_lsn, frame_len) = (frame.lsn, frame.len);
+            let batch: WalBatch = bincode::deserialize(&frame.payload).map_err(|error| {
+                OQLError::serialization_error(
+                    &format!("cannot decode WAL batch for compaction: {error}"),
+                    None,
+                )
+            })?;
+            if batch.lsn != header_lsn
+                || previous_wal_lsn
+                    .is_some_and(|previous: u64| previous.checked_add(1) != Some(batch.lsn))
+            {
                 return Err(OQLError::storage_error(
-                    "WAL does not continue from checkpoint LSN",
+                    "WAL compaction sequence is not contiguous",
                     None,
                 ));
             }
-            apply_compaction_batch(state, &mut overlay, batch)?;
+            previous_wal_lsn = Some(batch.lsn);
+            if batch.lsn > state.committed_lsn {
+                if state.committed_lsn.checked_add(1) != Some(batch.lsn) {
+                    return Err(OQLError::storage_error(
+                        "WAL does not continue from checkpoint LSN",
+                        None,
+                    ));
+                }
+                apply_compaction_batch(state, &mut overlay, batch)?;
+            }
+            valid_len = valid_len.saturating_add(frame_len);
         }
-        valid_len = valid_len.saturating_add(frame_len);
+        if valid_len != length {
+            return Err(OQLError::storage_error("a log to be compacted is cut short", None));
+        }
     }
-    Ok((overlay.finish()?, valid_len))
+    overlay.finish()
 }
 
 fn apply_compaction_batch(
@@ -8945,6 +8985,20 @@ fn compaction_image(
         let mut typed_chunk = Vec::<CompactionRow>::with_capacity(TARGET_ROWS);
         // The column segment the last such row was read from, decoded.
         let mut held_segment: Option<(usize, Arc<crate::storage_engine::column_segment::TypedSegment>)> = None;
+        // The base segment the merge is in, by its place among the fences.
+        // One it has moved past is let go, or every segment a change fell
+        // in would stay decoded until the whole image is built.
+        let mut reading: Option<usize> = None;
+        let let_go = |fence_index: usize| {
+            if let Some(segment) = state
+                .typed_id_fences
+                .get(&schema_name)
+                .and_then(|fences| fences.get(fence_index))
+                .and_then(|fence| state.typed_segments.get(fence.segment_index))
+            {
+                segment.forget();
+            }
+        };
         // A row of the checkpoint's files that will not be carried over
         // as it is has its entries taken out of the pages.
         let take_out = |gone: &mut IndexSorter, object_ref: ObjRef, from: RowFrom| -> OQLResult<()> {
@@ -8967,6 +9021,11 @@ fn compaction_image(
         };
 
         loop {
+            if let Some((fence_index, _)) = base_rows.gave {
+                if let Some(passed) = reading.replace(fence_index).filter(|held| *held != fence_index) {
+                    let_go(passed);
+                }
+            }
             while base
                 .as_ref()
                 .is_some_and(|(_, object_ref)| plan.overridden.contains(object_ref))
@@ -9242,6 +9301,10 @@ fn compaction_image(
             &mut records,
             (&mut index_entries, &mut gone, ids_number),
         )?;
+        // The last one, whose rows may still be waiting to be written.
+        if let Some(fence_index) = reading {
+            let_go(fence_index);
+        }
     }
     if changed.is_some() {
         return Err(OQLError::storage_error(

@@ -1066,6 +1066,25 @@ impl TypedSegmentHandle {
         Ok((block, within))
     }
 
+    /// Let go of what has been decoded of this segment. It is in its file,
+    /// and is decoded again if it is wanted. A segment with no file behind
+    /// it keeps what it has.
+    pub(crate) fn forget(&self) {
+        if self.file.is_none() {
+            return;
+        }
+        if let Ok(mut decoded) = self.decoded.lock() {
+            *decoded = None;
+        }
+        for slot in self.decoded_blocks.get().into_iter().flatten() {
+            if let Ok(mut block) = slot.lock() {
+                *block = None;
+            }
+        }
+        self.blocks_decoded
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn load(&self) -> OQLResult<Arc<TypedSegment>> {
         let mut decoded = self
             .decoded

@@ -1,6 +1,7 @@
 # A full checkpoint that does not load the changes into memory
 
-Status: proposed, nothing built.
+Status: built. The sections up to the steps are the proposal as written; what it
+did is under Result.
 
 ## The two kinds of checkpoint
 
@@ -107,3 +108,36 @@ when full checkpoints were made rarer, so none should be expected here.
    and index lookup with the store that was not checkpointed. Run the crash
    tests and the random checker.
 4. Measure the table above again, and the storefront's write load.
+
+## Result
+
+The same measurement, after:
+
+| Stage | 100,000 rows | 400,000 rows |
+|---|---|---|
+| Second state | 0 MB, 2 ms | 0 MB, 9 ms |
+| Generations and newest log to the overlay | 0 MB, 43 ms | 0 MB, 120 to 150 ms |
+| Writing the image | 59 MB more while it runs, 113 ms | 68 MB more while it runs, 610 to 690 ms |
+| Peak above where it started | 59 MB (was 71) | 68 MB (was 161) |
+| Those stages together | 160 ms (was 220) | 740 to 850 ms (was 1,040) |
+
+Two things the proposal did not foresee:
+
+- **Decoded segments.** With the generations no longer replayed, their changes
+  reach the merge as changes, and it reads the old row out of its base segment
+  to take it out of the indexes. Every such segment stayed decoded until the
+  second state was dropped, which gave back 110 MB of the 119 MB saved. The
+  merge now lets a segment go once it has moved past it.
+- **Record readers.** The second state borrowed the live store's readers, which
+  look in the generations before the base. For a row the base keeps as a record
+  that gave the generation's version, so the wrong index entry was taken out
+  and the compaction failed. With generations to apply it keeps the reader of
+  the base file alone.
+
+`tests/compaction_generations_test.rs` covers both kinds of row.
+
+Under the storefront's writes, three alternating runs each, the server's peak
+memory went from 440 to 491 MiB to 397 to 409 at 8 clients, and from 505 to
+572 to 503 to 507 at 64. Request rates were too scattered to compare: 16,000 to
+23,100 a second before and 16,300 to 18,500 after at 8 clients, and 18,900 to
+21,000 before and 17,700 to 21,800 after at 64.
