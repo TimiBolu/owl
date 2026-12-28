@@ -126,10 +126,17 @@ fn on_own_thread(
                 return;
             };
             OWN_THREAD.set(true);
+            // The connection is a task of the runtime, not what it blocks
+            // on: waking the latter signals the runtime's event file even
+            // from its own thread, which cost two system calls a request.
+            // The task runs on this thread all the same.
             runtime.block_on(async {
-                if let Ok(stream) = TcpStream::from_std(stream) {
-                    connection(stream, app, stopping).await;
-                }
+                let serve = async {
+                    if let Ok(stream) = TcpStream::from_std(stream) {
+                        connection(stream, app, stopping).await;
+                    }
+                };
+                let _ = tokio::spawn(serve).await;
             });
         });
     if let Err(error) = started {
