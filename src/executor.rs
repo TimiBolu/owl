@@ -585,6 +585,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             self.check_collection_is_known(&query.collection)?;
         }
         profile_call!("execute_query", {
+            if let Some(documents) = self.referring_rows(query)? {
+                return Ok(documents);
+            }
             if let Some(documents) = self.tie_broken_top_k(query)? {
                 self.validate_declared_paths(query)?;
                 return Ok(documents);
@@ -6926,6 +6929,110 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 _ => None,
             })
             .find_map(identified)
+    }
+
+    /// The rows referring to one row, filtered, sorted, cut and shaped where
+    /// the store holds them: `where { .customer == "c1" }`, then at most one
+    /// each of `sort`, `offset`, `limit` and `select`, in that order. Only
+    /// the rows kept are copied, and of those only the fields asked for.
+    ///
+    /// The filter, the sort and the select are the general executor's own,
+    /// applied in its order, so the answer is the one it gives. `None` for
+    /// any other query, which it answers.
+    fn referring_rows(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
+        if !REFERRING_ROWS.with(std::cell::Cell::get) || CallFrame::any_active() {
+            return Ok(None);
+        }
+        let plain = |expression: &Expression| {
+            matches!(expression, Expression::FieldAccess(access) if access.path.len() == 1 && access.path[0] != "*")
+        };
+        let Some((Operation::Where(filter), rest)) = query.operations.split_first() else {
+            return Ok(None);
+        };
+        let (sort, rest) = match rest {
+            [Operation::Sort(sort), rest @ ..] => (Some(sort), rest),
+            rest => (None, rest),
+        };
+        let (offset, rest) = match rest {
+            [Operation::Offset(offset), rest @ ..] => (*offset as usize, rest),
+            rest => (0, rest),
+        };
+        let (limit, rest) = match rest {
+            [Operation::Limit(limit), rest @ ..] => (Some(*limit as usize), rest),
+            rest => (None, rest),
+        };
+        let select = match rest {
+            [] => None,
+            [Operation::Select(select)] if select.fields.iter().all(|field| plain(&field.expression)) => {
+                Some(select)
+            }
+            _ => return Ok(None),
+        };
+        if Self::reads_by_id(query)
+            || sort.is_some_and(|sort| !sort.fields.iter().all(|field| plain(&field.expression)))
+        {
+            return Ok(None);
+        }
+        let clauses = self.collect_reverse_reference_clauses(&query.collection, &filter.condition)?;
+        let [clause] = clauses.as_slice() else {
+            return Ok(None);
+        };
+        let [step] = clause.steps.as_slice() else {
+            return Ok(None);
+        };
+        // A list of references is not equal to any one id.
+        let Some(schema) = self.schema_of(&query.collection)? else {
+            return Ok(None);
+        };
+        let mut declared = schema.fields.get(&step.field_path);
+        while let Some(FieldType::Optional(inner)) = declared {
+            declared = Some(inner);
+        }
+        if !matches!(declared, Some(FieldType::Reference(_))) {
+            return Ok(None);
+        }
+        self.validate_declared_paths(query)?;
+        REFERRING_ROWS_READ.with(|read| read.set(read.get() + 1));
+        let Some(target) = self.resolve_canonical_target_id(&clause.target_schema, &clause.target_id)?
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut rows = Vec::new();
+        for row in self.store.scan_referencing_documents_shared(
+            &clause.target_schema,
+            &target,
+            Some(&step.source_schema),
+            Some(&step.field_path),
+        )? {
+            if self.evaluate_condition(&row, &filter.condition)? {
+                rows.push(row);
+            }
+        }
+        // The order a scan gives, which a sort keeps among equal rows.
+        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        if let Some(sort) = sort {
+            let keys: Vec<Vec<Value>> = rows.iter().map(|row| self.sort_keys(row, sort)).collect();
+            let kept = limit.map(|limit| limit.saturating_add(offset));
+            rows = self
+                .sorted_positions(&keys, sort, kept)
+                .into_iter()
+                .map(|position| rows[position].clone())
+                .collect();
+        }
+        let kept = rows.iter().skip(offset).take(limit.unwrap_or(usize::MAX));
+        let Some(select) = select else {
+            return Ok(Some(kept.map(|row| row.as_ref().clone()).collect()));
+        };
+        let shape = Self::plan_select(select);
+        kept.map(|row| {
+            let fields = match &shape {
+                Some(shape) => self.select_row_planned(row, select, shape)?,
+                None => self.select_row(row, select)?,
+            };
+            Ok(row.with_projected_fields(fields))
+        })
+        .collect::<OQLResult<Vec<_>>>()
+        .map(Some)
     }
 
     /// Whether the query reads at most one row, by its id. No scan, column
@@ -20342,6 +20449,23 @@ thread_local! {
 /// without reading a row of the collection counted. For tests.
 pub fn related_counts_run() -> u64 {
     RELATED_COUNTS_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static REFERRING_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static REFERRING_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many reads of referring rows this thread has answered without the
+/// general route. For tests.
+pub fn referring_rows_read() -> u64 {
+    REFERRING_ROWS_READ.with(std::cell::Cell::get)
+}
+
+/// Answer reads of referring rows the general way on this thread, or not.
+/// For tests, which compare the two.
+pub fn set_referring_rows(enabled: bool) {
+    REFERRING_ROWS.with(|referring| referring.set(enabled));
 }
 
 thread_local! {
