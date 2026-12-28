@@ -1,11 +1,12 @@
-//! Many clients at once: throughput, latency and memory for `owl-server` and
-//! PostgreSQL under the requests a storefront makes.
+//! Many clients at once: throughput, latency and memory for `owl-server`,
+//! PostgreSQL and MongoDB under the requests a storefront makes.
 //!
 //! Each client is a thread with its own connection that asks again as soon as
 //! it is answered. The clients run on the same machine as the servers.
 
 use crate::data::Dataset;
 use crate::engines::{first_difference, Postgres};
+use crate::mongo::Mongo;
 use crate::wire::{serve, with_zulu, Binary};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value as Json};
@@ -44,9 +45,11 @@ struct Keys {
     customers: Vec<String>,
     statuses: Vec<String>,
     /// The status each order has now, as a place in `statuses`, in Owl's
-    /// database and in PostgreSQL's, so that every write changes its row.
+    /// database, in PostgreSQL's and in MongoDB's, so that every write changes
+    /// its row.
     owl: Vec<AtomicUsize>,
     postgres: Vec<AtomicUsize>,
+    mongo: Vec<AtomicUsize>,
 }
 
 /// One request: which statement, and its parameters.
@@ -98,18 +101,21 @@ enum Target {
     Http,
     Binary,
     Postgres,
+    Mongo,
 }
 
 enum Connection {
     Http(tokio::runtime::Runtime, owl_client::Client),
     Binary(Binary, Vec<u32>),
     Postgres(postgres::Client, Vec<postgres::Statement>),
+    Mongo(Box<Mongo>),
 }
 
 struct Servers<'a> {
     http: &'a str,
     binary: std::net::SocketAddr,
     postgres: &'a str,
+    mongo: Option<&'a str>,
 }
 
 fn connect(target: Target, servers: &Servers) -> Result<Connection> {
@@ -135,12 +141,16 @@ fn connect(target: Target, servers: &Servers) -> Result<Connection> {
                 .collect::<Result<_, _>>()?;
             Connection::Postgres(client, statements)
         }
+        Target::Mongo => {
+            let uri = servers.mongo.context("no MongoDB server was named")?;
+            Connection::Mongo(Box::new(Mongo::connect(uri)?))
+        }
     })
 }
 
 impl Connection {
     /// Ask and wait for the answer. An Owl driver decodes it over HTTP; the
-    /// other two leave it as it arrived.
+    /// others leave the rows as they arrived.
     fn run(&mut self, request: &Request) -> Result<()> {
         match self {
             Connection::Http(runtime, client) => {
@@ -168,6 +178,9 @@ impl Connection {
                 } else {
                     client.query(&statements[request.statement], &params)?;
                 }
+            }
+            Connection::Mongo(mongo) => {
+                mongo.run(request.statement, request.statement == WRITE, &request.params)?;
             }
         }
         Ok(())
@@ -228,6 +241,7 @@ fn drive(
     time: Duration,
     server: &[u32],
     postmaster: u32,
+    mongod: u32,
 ) -> Result<Measured> {
     let (measuring, stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let ready = Barrier::new(clients + 1);
@@ -245,6 +259,7 @@ fn drive(
                     while !stop.load(Ordering::Relaxed) {
                         let current = match target {
                             Target::Postgres => &keys.postgres,
+                            Target::Mongo => &keys.mongo,
                             _ => &keys.owl,
                         };
                         let request = request(&mut random, keys, current, writes);
@@ -273,6 +288,7 @@ fn drive(
         // While every client is still connected.
         let processes = match target {
             Target::Postgres => family(postmaster),
+            Target::Mongo => family(mongod),
             _ => server.to_vec(),
         };
         let mebibytes = processes.into_iter().map(held).sum();
@@ -308,13 +324,14 @@ fn drive(
 fn same_answers(servers: &Servers, postgres: &Postgres, keys: &Keys) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let owl = owl_client::Client::builder(servers.http).build();
+    let mongo = servers.mongo.map(Mongo::connect).transpose()?;
     for at in 0..20 {
         let order = &keys.orders[at * 997 % keys.orders.len()];
         let customer = &keys.customers[at * 97 % keys.customers.len()];
-        for (oql, sql, params) in [
-            (ORDER, order_sql().replace("$1", &format!("'{order}'")), json!({ "p1": order })),
-            (HISTORY, HISTORY_SQL.replace("$1", &format!("'{customer}'")), json!({ "p1": customer })),
-            (RECENT, RECENT_SQL.to_string(), json!({})),
+        for (statement, oql, sql, params, values) in [
+            (0, ORDER, order_sql().replace("$1", &format!("'{order}'")), json!({ "p1": order }), vec![order]),
+            (1, HISTORY, HISTORY_SQL.replace("$1", &format!("'{customer}'")), json!({ "p1": customer }), vec![customer]),
+            (2, RECENT, RECENT_SQL.to_string(), json!({}), vec![]),
         ] {
             let mut answer: Vec<Json> = runtime.block_on(owl.query(oql, params))?;
             answer.iter_mut().for_each(with_zulu);
@@ -322,23 +339,32 @@ fn same_answers(servers: &Servers, postgres: &Postgres, keys: &Keys) -> Result<(
             if let Some(difference) = first_difference(&answer, &expected) {
                 return Err(anyhow!("{oql}: {}", difference.replace("SQLite", "PostgreSQL")));
             }
+            if let Some(mongo) = &mongo {
+                let values: Vec<&str> = values.iter().map(|value| value.as_str()).collect();
+                let theirs = mongo.answer(statement, &values)?;
+                if let Some(difference) = first_difference(&answer, &theirs) {
+                    return Err(anyhow!("{oql}: {}", difference.replace("SQLite", "MongoDB")));
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Serve the database at `data` and load it and `postgres`, which holds the
-/// same rows, with each number of clients in turn.
+/// Serve the database at `data` and load it, `postgres` and the MongoDB server
+/// if one is named, which hold the same rows, with each number of clients in
+/// turn.
 pub fn measure(
     data: &Path,
     dataset: &Dataset,
     postgres: &Postgres,
     connection: &str,
+    mongodb: Option<&str>,
     clients: &[usize],
     seconds: u64,
 ) -> Result<()> {
     let server = serve(data)?;
-    let servers = Servers { http: &server.http, binary: server.binary, postgres: connection };
+    let servers = Servers { http: &server.http, binary: server.binary, postgres: connection, mongo: mongodb };
     let mut statuses: Vec<String> = dataset.orders.iter().map(|order| order.status.to_string()).collect();
     statuses.sort();
     statuses.dedup();
@@ -355,6 +381,7 @@ pub fn measure(
     let keys = Keys {
         owl: loaded(),
         postgres: loaded(),
+        mongo: loaded(),
         orders: dataset.orders.iter().map(|order| order.id.to_string()).collect(),
         customers: dataset.customers.iter().map(|customer| customer.id.to_string()).collect(),
         statuses,
@@ -367,7 +394,16 @@ pub fn measure(
         .next()
         .and_then(|line| line.trim().parse().ok())
         .context("reading postmaster.pid")?;
-    println!("PostgreSQL: {}\n", postgres.settings()?);
+    println!("PostgreSQL: {}", postgres.settings()?);
+    let mut mongod = 0;
+    let mut targets = vec![("Owl HTTP", Target::Http), ("Owl bin", Target::Binary), ("PostgreSQL", Target::Postgres)];
+    if let Some(uri) = mongodb {
+        let (process, settings) = Mongo::connect(uri)?.server()?;
+        println!("MongoDB: {settings}");
+        mongod = process;
+        targets.push(("MongoDB", Target::Mongo));
+    }
+    println!();
     println!(
         "{:<10} {:>7} {:<10} {:>10} {:>9} {:>9} {:>8} {:>6}",
         "mix", "clients", "server", "req/s", "p50 ms", "p99 ms", "MiB", "errors"
@@ -375,11 +411,7 @@ pub fn measure(
     // Every read before any write, so that the reads see the rows as loaded.
     for (mix, writes) in [("reads", 0), ("10% write", 10)] {
         for &count in clients {
-            for (name, target) in [
-                ("Owl HTTP", Target::Http),
-                ("Owl bin", Target::Binary),
-                ("PostgreSQL", Target::Postgres),
-            ] {
+            for &(name, target) in &targets {
                 let measured = drive(
                     target,
                     &servers,
@@ -390,6 +422,7 @@ pub fn measure(
                     Duration::from_secs(seconds),
                     &[server.process.id()],
                     postmaster,
+                    mongod,
                 )?;
                 println!(
                     "{mix:<10} {count:>7} {name:<10} {:>10.0} {:>9.3} {:>9.3} {:>8.0} {:>6}",

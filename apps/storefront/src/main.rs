@@ -88,6 +88,9 @@ enum Command {
         /// The PostgreSQL server, on this machine.
         #[arg(long)]
         postgres: String,
+        /// A MongoDB server to load beside them, on this machine.
+        #[arg(long)]
+        mongodb: Option<String>,
     },
     /// Report Owl's memory at each stage of loading, checkpointing,
     /// reopening and querying a dataset. SQLite is not involved.
@@ -131,8 +134,8 @@ fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
         Command::Wire { orders, samples, postgres } => wire(orders, samples, &postgres),
-        Command::Load { orders, clients, seconds, postgres } => {
-            load_test(orders, &clients, seconds, &postgres)
+        Command::Load { orders, clients, seconds, postgres, mongodb } => {
+            load_test(orders, &clients, seconds, &postgres, mongodb.as_deref())
         }
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
@@ -257,7 +260,7 @@ const POSTGRES_QUERIES: [(&str, &str); 3] = [
     ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
 ];
 
-fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str) -> Result<()> {
+fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str, mongodb: Option<&str>) -> Result<()> {
     let data = data::generate(orders);
     let directory = storefront::scratch()?;
     let path = directory.path().join("storefront.owl");
@@ -269,8 +272,11 @@ fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str) -
     let postgres =
         Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
     postgres.load(&data).context("loading PostgreSQL")?;
+    if let Some(uri) = mongodb {
+        storefront::mongo::Mongo::connect(uri)?.load(&data).context("loading MongoDB")?;
+    }
     println!("{} rows loaded into each engine ({orders} orders)", data.rows());
-    storefront::load::measure(&path, &data, &postgres, connection, clients, seconds)
+    storefront::load::measure(&path, &data, &postgres, connection, mongodb, clients, seconds)
 }
 
 fn wire(orders: usize, samples: usize, connection: &str) -> Result<()> {

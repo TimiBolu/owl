@@ -79,6 +79,16 @@ docker run -d --rm --name owl-pg-check -e POSTGRES_HOST_AUTH_METHOD=trust -e POS
 cargo run --release -p storefront -- check --postgres "host=127.0.0.1 port=55432 user=postgres dbname=postgres"
 ```
 
+## Against MongoDB
+
+`load --mongodb mongodb://127.0.0.1:57017` loads a MongoDB server beside the
+others and sends it the same mix. You run the server; its database
+`owl_check_storefront` is dropped and made again. An order holds its line items,
+as in Owl, and a write is acknowledged once it is in the journal on disk. Before
+anything is timed, the three reads must answer as Owl does.
+
+Run it natively: a virtual machine or a forwarded port is timed along with it.
+
 ## Results
 
 Run on 2026-12-26 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000
