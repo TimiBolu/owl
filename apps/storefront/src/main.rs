@@ -273,7 +273,7 @@ fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str, m
         Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
     postgres.load(&data).context("loading PostgreSQL")?;
     if let Some(uri) = mongodb {
-        storefront::mongo::Mongo::connect(uri)?.load(&data).context("loading MongoDB")?;
+        storefront::mongo::Mongo::connect(uri, true)?.load(&data).context("loading MongoDB")?;
     }
     println!("{} rows loaded into each engine ({orders} orders)", data.rows());
     storefront::load::measure(&path, &data, &postgres, connection, mongodb, clients, seconds)

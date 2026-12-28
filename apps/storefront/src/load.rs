@@ -101,7 +101,8 @@ enum Target {
     Http,
     Binary,
     Postgres,
-    Mongo,
+    /// With whether a write waits for the journal.
+    Mongo(bool),
 }
 
 enum Connection {
@@ -141,9 +142,9 @@ fn connect(target: Target, servers: &Servers) -> Result<Connection> {
                 .collect::<Result<_, _>>()?;
             Connection::Postgres(client, statements)
         }
-        Target::Mongo => {
+        Target::Mongo(journal) => {
             let uri = servers.mongo.context("no MongoDB server was named")?;
-            Connection::Mongo(Box::new(Mongo::connect(uri)?))
+            Connection::Mongo(Box::new(Mongo::connect(uri, journal)?))
         }
     })
 }
@@ -259,7 +260,7 @@ fn drive(
                     while !stop.load(Ordering::Relaxed) {
                         let current = match target {
                             Target::Postgres => &keys.postgres,
-                            Target::Mongo => &keys.mongo,
+                            Target::Mongo(_) => &keys.mongo,
                             _ => &keys.owl,
                         };
                         let request = request(&mut random, keys, current, writes);
@@ -288,7 +289,7 @@ fn drive(
         // While every client is still connected.
         let processes = match target {
             Target::Postgres => family(postmaster),
-            Target::Mongo => family(mongod),
+            Target::Mongo(_) => family(mongod),
             _ => server.to_vec(),
         };
         let mebibytes = processes.into_iter().map(held).sum();
@@ -324,7 +325,7 @@ fn drive(
 fn same_answers(servers: &Servers, postgres: &Postgres, keys: &Keys) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let owl = owl_client::Client::builder(servers.http).build();
-    let mongo = servers.mongo.map(Mongo::connect).transpose()?;
+    let mongo = servers.mongo.map(|uri| Mongo::connect(uri, true)).transpose()?;
     for at in 0..20 {
         let order = &keys.orders[at * 997 % keys.orders.len()];
         let customer = &keys.customers[at * 97 % keys.customers.len()];
@@ -398,10 +399,11 @@ pub fn measure(
     let mut mongod = 0;
     let mut targets = vec![("Owl HTTP", Target::Http), ("Owl bin", Target::Binary), ("PostgreSQL", Target::Postgres)];
     if let Some(uri) = mongodb {
-        let (process, settings) = Mongo::connect(uri)?.server()?;
+        let (process, settings) = Mongo::connect(uri, true)?.server()?;
         println!("MongoDB: {settings}");
         mongod = process;
-        targets.push(("MongoDB", Target::Mongo));
+        targets.push(("MongoDB", Target::Mongo(true)));
+        targets.push(("Mongo j:0", Target::Mongo(false)));
     }
     println!();
     println!(

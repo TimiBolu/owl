@@ -83,9 +83,13 @@ cargo run --release -p storefront -- check --postgres "host=127.0.0.1 port=55432
 
 `load --mongodb mongodb://127.0.0.1:57017` loads a MongoDB server beside the
 others and sends it the same mix. You run the server; its database
-`owl_check_storefront` is dropped and made again. An order holds its line items,
-as in Owl, and a write is acknowledged once it is in the journal on disk. Before
-anything is timed, the three reads must answer as Owl does.
+`owl_check_storefront` is dropped and made again. It is modelled for MongoDB: an
+order holds its line items and copies of the names it is shown with, so no read
+joins anything, and the two lists are answered from their indexes. It is loaded
+twice: as `MongoDB`, where a write is acknowledged once it is in the journal on
+disk, and as `Mongo j:0`, where it is acknowledged from memory and the last
+tenth of a second can be lost in a crash. Before anything is timed, the three
+reads must answer as Owl does.
 
 Run it natively: a virtual machine or a forwarded port is timed along with it.
 

@@ -1,12 +1,15 @@
-//! MongoDB, as the load test asks it: the same rows, with an order's line
-//! items inside the order as Owl holds them, and the requests of the mix.
+//! MongoDB, as the load test asks it, modelled as a MongoDB application would
+//! model it: an order holds its line items and a copy of what it is shown with,
+//! the buyer's name and country and each product's name, so that no read joins
+//! anything. Each read of the mix is one `find` served by one index.
 
 use crate::data::Dataset;
 use anyhow::{anyhow, Context, Result};
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::{ClientOptions, IndexOptions, WriteConcern};
+use mongodb::options::{Acknowledgment, ClientOptions, IndexOptions, WriteConcern};
 use mongodb::{Client, Collection, Cursor, Database, IndexModel};
 use serde_json::Value as Json;
+use std::collections::HashMap;
 
 const NAME: &str = "owl_check_storefront";
 const BATCH: usize = 1000;
@@ -19,14 +22,15 @@ pub struct Mongo {
 }
 
 impl Mongo {
-    /// Connect with a string such as `mongodb://127.0.0.1:27017`. A write is
-    /// acknowledged once it is in the journal on disk, as the others' are on
-    /// disk when they answer.
-    pub fn connect(uri: &str) -> Result<Self> {
+    /// Connect with a string such as `mongodb://127.0.0.1:27017`. With
+    /// `journal`, a write is acknowledged once it is in the journal on disk, as
+    /// the others' are on disk when they answer. Without, once it is in memory:
+    /// a crash can lose the last tenth of a second of writes.
+    pub fn connect(uri: &str, journal: bool) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let database = runtime.block_on(async {
             let mut options = ClientOptions::parse(uri).await?;
-            options.write_concern = Some(WriteConcern::builder().journal(true).build());
+            options.write_concern = Some(WriteConcern::builder().w(Acknowledgment::Nodes(1)).journal(journal).build());
             Ok::<_, mongodb::error::Error>(Client::with_options(options)?.database(NAME))
         });
         Ok(Self { database: database.context("connecting to MongoDB")?, runtime })
@@ -36,8 +40,8 @@ impl Mongo {
         self.database.collection(name)
     }
 
-    /// Make the database afresh from `data`, with the indexes the other
-    /// engines have.
+    /// Make the database afresh from `data`, with the indexes the mix reads
+    /// through and those the other engines keep for other queries.
     pub fn load(&self, data: &Dataset) -> Result<()> {
         self.runtime.block_on(async { self.database.drop().await })?;
         self.insert("categories", data.categories.iter().map(|c| {
@@ -50,13 +54,19 @@ impl Mongo {
             doc! { "_id": &c.id, "name": &c.name, "email": &c.email, "tier": c.tier,
                    "country": c.country, "joined": &c.joined, "city": &c.city, "zip": &c.zip }
         }))?;
+        let buyers: HashMap<&str, (&str, &str)> =
+            data.customers.iter().map(|c| (c.id.as_str(), (c.name.as_str(), c.country))).collect();
+        let names: HashMap<&str, &str> =
+            data.products.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
         self.insert("orders", data.orders.iter().map(|o| {
+            let (buyer, country) = buyers[o.customer.as_str()];
             let items: Vec<Document> = o
                 .items
                 .iter()
-                .map(|i| doc! { "product": &i.product, "qty": i.qty, "price": i.price })
+                .map(|i| doc! { "product": &i.product, "name": names[i.product.as_str()], "qty": i.qty, "price": i.price })
                 .collect();
-            doc! { "_id": &o.id, "customer": &o.customer, "status": o.status, "placed": &o.placed,
+            doc! { "_id": &o.id, "customer": &o.customer, "buyer": buyer, "country": country,
+                   "status": o.status, "placed": &o.placed,
                    "total": o.total, "items": items }
         }))?;
         self.insert("payments", data.payments.iter().map(|p| {
@@ -77,11 +87,10 @@ impl Mongo {
             ("customers", doc! { "tier": 1 }),
             ("categories", doc! { "parent": 1 }),
             ("products", doc! { "category": 1 }),
-            ("orders", doc! { "customer": 1 }),
-            // In the order the recent list is sorted: MongoDB would otherwise
-            // sort every paid order for each request.
-            ("orders", doc! { "status": 1, "placed": -1, "_id": 1 }),
-            ("orders", doc! { "status": 1, "customer": 1 }),
+            // Each in the order its list is sorted, and holding every field
+            // the list shows, so that no order is fetched.
+            ("orders", doc! { "customer": 1, "placed": -1, "_id": 1, "status": 1, "total": 1 }),
+            ("orders", doc! { "status": 1, "placed": -1, "_id": 1, "total": 1 }),
             ("orders", doc! { "placed": 1 }),
             ("orders", doc! { "items.product": 1 }),
             ("payments", doc! { "order": 1 }),
@@ -119,29 +128,10 @@ impl Mongo {
         let newest = doc! { "placed": -1, "_id": 1 };
         Ok(match statement {
             0 => {
-                let name_of_item = doc! { "$let": {
-                    "vars": { "found": { "$first": { "$filter": {
-                        "input": "$products", "as": "p",
-                        "cond": { "$eq": ["$$p._id", "$$i.product"] },
-                    } } } },
-                    "in": "$$found.name",
-                } };
                 orders
-                    .aggregate([
-                        doc! { "$match": { "_id": params[0] } },
-                        doc! { "$lookup": { "from": "customers", "localField": "customer",
-                                            "foreignField": "_id", "as": "buyer" } },
-                        doc! { "$unwind": "$buyer" },
-                        doc! { "$lookup": { "from": "products", "localField": "items.product",
-                                            "foreignField": "_id", "as": "products" } },
-                        doc! { "$project": {
-                            "status": 1, "total": 1,
-                            "customer": "$buyer.name", "country": "$buyer.country",
-                            "items": { "$map": { "input": "$items", "as": "i", "in": {
-                                "product": name_of_item, "qty": "$$i.qty", "price": "$$i.price",
-                            } } },
-                        } },
-                    ])
+                    .find(doc! { "_id": params[0] })
+                    .projection(doc! { "status": 1, "total": 1, "buyer": 1, "country": 1,
+                                       "items.name": 1, "items.qty": 1, "items.price": 1 })
                     .await?
             }
             1 => {
@@ -188,8 +178,18 @@ impl Mongo {
             let mut answer = Vec::new();
             while rows.advance().await? {
                 let mut row = rows.deserialize_current()?;
-                if let Some(id) = row.remove("_id") {
-                    row.insert("id", id);
+                // Under the names the other engines answer with.
+                for (held, shown) in [("_id", "id"), ("buyer", "customer")] {
+                    if let Some(value) = row.remove(held) {
+                        row.insert(shown, value);
+                    }
+                }
+                if let Ok(items) = row.get_array_mut("items") {
+                    for item in items.iter_mut().filter_map(Bson::as_document_mut) {
+                        if let Some(name) = item.remove("name") {
+                            item.insert("product", name);
+                        }
+                    }
                 }
                 answer.push(Bson::Document(row).into_relaxed_extjson());
             }
@@ -203,6 +203,6 @@ impl Mongo {
         let status = ask(doc! { "serverStatus": 1 })?;
         let process = status.get_i64("pid").context("serverStatus names no pid")?;
         let version = status.get_str("version").unwrap_or("unknown").to_string();
-        Ok((u32::try_from(process)?, format!("version {version}, default cache, writes journaled")))
+        Ok((u32::try_from(process)?, format!("version {version}, default cache")))
     }
 }
