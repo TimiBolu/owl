@@ -300,41 +300,29 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                 }
                 if err_msg.is_none() {
                     let store = server.store.get();
-                    match store.begin_transaction() {
-                        Ok(tx_id) => {
-                            let ((), floor) = store.track_reads(|| match store.bind_transaction(tx_id) {
-                                Ok(_bound) => {
-                                    for b in &bound_reads {
-                                        match owl_db::with_budget(budget, || executor.execute_query(b)) {
-                                            Ok(rows) => {
-                                                item_json.clear();
-                                                if let Err(e) = write_rows(&executor, &rows, &mut item_json) {
-                                                    err_msg = Some(e.message);
-                                                    break;
-                                                }
-                                                out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
-                                                out_buf.extend_from_slice(&item_json);
-                                            }
-                                            Err(e) => {
-                                                err_msg = Some(crate::Failure::of_statement(e, &executor).message);
-                                                break;
-                                            }
-                                        }
+                    let ((), floor) = store.track_reads(|| {
+                        let _reading = store.bind_read_only();
+                        for b in &bound_reads {
+                            match owl_db::with_budget(budget, || executor.execute_query(b)) {
+                                Ok(rows) => {
+                                    item_json.clear();
+                                    if let Err(e) = write_rows(&executor, &rows, &mut item_json) {
+                                        err_msg = Some(e.message);
+                                        break;
                                     }
+                                    out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
+                                    out_buf.extend_from_slice(&item_json);
                                 }
                                 Err(e) => {
-                                    err_msg = Some(e.to_string());
-                                }
-                            });
-                            let _ = store.rollback_transaction(tx_id);
-                            if err_msg.is_none() {
-                                if let Err(e) = server.waited_for(&store, floor) {
-                                    err_msg = Some(e.message);
+                                    err_msg = Some(crate::Failure::of_statement(e, &executor).message);
+                                    break;
                                 }
                             }
                         }
-                        Err(e) => {
-                            err_msg = Some(e.to_string());
+                    });
+                    if err_msg.is_none() {
+                        if let Err(e) = server.waited_for(&store, floor) {
+                            err_msg = Some(e.message);
                         }
                     }
                 }

@@ -166,7 +166,7 @@ fields:
 
 | Field | Does |
 |---|---|
-| `"read_only": true` | Refuses a statement that would write, with `403` and `read_only`. Sent outside a transaction, the statement is also run in one that is rolled back, so nothing it calls can write either |
+| `"read_only": true` | Refuses a statement that would write, with `403` and `read_only`. Sent outside a transaction, the store also refuses writes while it runs, so nothing it calls can write either |
 | `"max_ms": n` | Stops the statement once it has run that long |
 | `"max_rows": n` | Stops the statement once it holds more rows than that at one time |
 

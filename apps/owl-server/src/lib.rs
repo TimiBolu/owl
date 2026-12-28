@@ -1225,9 +1225,9 @@ impl Server {
 
     /// Run a statement that must not change the database, within `budget`.
     ///
-    /// One that would write is refused before it runs. It is then run in
-    /// a transaction that is rolled back, so that a write no check
-    /// foresaw, in a function it calls, is undone all the same.
+    /// One that would write is refused before it runs. The store then
+    /// refuses writes while it runs, so that a write no check foresaw, in
+    /// a function it calls, changes nothing all the same.
     fn read(
         &self,
         executor: &QueryExecutor<RustStore>,
@@ -1238,11 +1238,10 @@ impl Server {
             return Err(Failure::would_write());
         }
         let store = self.store.get();
-        let id = store.begin_transaction()?;
-        let outcome = store
-            .bind_transaction(id)
-            .and_then(|_bound| owl_db::with_budget(budget, || executor.execute_query(query)));
-        let _ = store.rollback_transaction(id);
+        let outcome = {
+            let _reading = store.bind_read_only();
+            owl_db::with_budget(budget, || executor.execute_query(query))
+        };
         let rows = outcome.map_err(|error| Failure::of_statement(error, executor))?;
         self.settled()?;
         Ok(rows)
@@ -1262,12 +1261,9 @@ impl Server {
             return Err(Failure::would_write());
         }
         let store = self.store.get();
-        let id = store.begin_transaction()?;
         let (made, floor) = store.track_reads(|| {
-            let outcome = store
-                .bind_transaction(id)
-                .and_then(|_bound| owl_db::with_budget(budget, || executor.execute_query(query)));
-            let _ = store.rollback_transaction(id);
+            let _reading = store.bind_read_only();
+            let outcome = owl_db::with_budget(budget, || executor.execute_query(query));
             render(outcome.map_err(|error| Failure::of_statement(error, executor))?)
         });
         let made = made?;
@@ -1395,8 +1391,8 @@ async fn query(
             rows: lesser(server.options.budget.rows, request.max_rows),
         };
         let executor = server.executor();
-        // On its own, a read-only statement is rolled back whatever it
-        // did. In the client's transaction it is refused if it would
+        // On its own, a read-only statement can write nothing, whatever it
+        // calls. In the client's transaction it is refused if it would
         // write, and the transaction stays the client's to end.
         if request.read_only && request.transaction.is_none() {
             let text = server.read_rendered(&executor, &bound, budget, |rows| written_text(&executor, &rows))?;
@@ -1858,8 +1854,8 @@ fn rows_to_json(
 /// | `query` | Runs a query that reads. |
 ///
 /// Nothing sent here can change the database: a statement that would
-/// write is refused, and every statement is run in a transaction that is
-/// rolled back. Every statement is held to [`Options::assistant_budget`].
+/// write is refused, and the store takes no write while one runs. Every
+/// statement is held to [`Options::assistant_budget`].
 pub mod binary;
 mod reply;
 pub mod serve;

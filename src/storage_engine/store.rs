@@ -1339,6 +1339,24 @@ thread_local! {
     /// store it belongs to.
     static BOUND_TRANSACTION: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+
+    /// The store this thread is only reading, or 0 for none.
+    static ONLY_READING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the current thread from writing until dropped. See
+/// [`RustStore::bind_read_only`].
+#[must_use = "writes are refused only while this guard lives"]
+pub struct ReadOnlyBinding {
+    previous: usize,
+    /// A binding belongs to the thread that made it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ReadOnlyBinding {
+    fn drop(&mut self) {
+        ONLY_READING.with(|store| store.set(self.previous));
+    }
 }
 
 /// Binds a transaction to the current thread until dropped. See
@@ -3038,6 +3056,31 @@ impl RustStore {
         Arc::as_ptr(&self.core) as usize
     }
 
+    /// Refuse every write the current thread tries to make to this store
+    /// until the returned guard is dropped: for running a statement that
+    /// must change nothing. Unlike a transaction that is rolled back, it
+    /// takes no lock, so readers do not queue behind one another.
+    pub fn bind_read_only(&self) -> ReadOnlyBinding {
+        let previous = ONLY_READING.with(|store| store.replace(self.binding_key()));
+        ReadOnlyBinding {
+            previous,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    fn only_reading(&self) -> bool {
+        ONLY_READING.with(std::cell::Cell::get) == self.binding_key()
+    }
+
+    fn refuse_if_only_reading(&self) -> OQLResult<()> {
+        if self.only_reading() {
+            return Err(OQLError::TransactionError {
+                message: "a statement run as a read cannot write".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// The transaction the current thread is working in, if any.
     fn current_transaction(&self) -> Option<u64> {
         let key = self.binding_key();
@@ -3777,6 +3820,7 @@ impl RustStore {
         if operations.is_empty() {
             return Ok(self.committed_lsn());
         }
+        self.refuse_if_only_reading()?;
         if self.read_only.load(Ordering::Acquire) {
             return Err(OQLError::storage_error(
                 "this database is a read-only copy and takes no writes",
@@ -6474,6 +6518,7 @@ impl RustStore {
         if operations.is_empty() {
             return Ok(());
         }
+        self.refuse_if_only_reading()?;
         // Inside a transaction a write waits for the commit; outside one it
         // is its own commit.
         let Some(id) = self.current_transaction() else {
@@ -15606,7 +15651,7 @@ impl DocumentStore for RustStore {
     fn run_atomically(&self, work: &mut dyn FnMut() -> OQLResult<()>) -> OQLResult<()> {
         // Inside a transaction the statement is part of it, and it is the
         // transaction that commits or is refused.
-        if self.current_transaction().is_some() {
+        if self.current_transaction().is_some() || self.only_reading() {
             return work();
         }
         // Someone always wins a conflict, so losing this many times in a
