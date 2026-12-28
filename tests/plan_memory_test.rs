@@ -1,6 +1,6 @@
-//! A plan for reading rows in index order is made once and used again while
-//! the query, the schema and the indexes are as they were, and the answers
-//! are those of an executor with no plan remembered.
+//! A plan for a read, or the planner's refusal to make one, is found once and
+//! used again while the query, the schema and the indexes are as they were,
+//! and the answers are those of an executor with nothing remembered.
 
 use owl_db::executor::index_order_plans_made;
 use owl_db::storage::{DocumentStore, RustStore};
@@ -89,11 +89,15 @@ fn a_remembered_plan_is_used_while_nothing_it_was_made_from_changes() {
     assert_eq!(lasting_plans("again"), ("again".to_string(), 0));
     agree("again");
 
-    // Writes change no plan.
+    // Writes change no plan, though one can leave a tie at the edge of a
+    // page where there was none, and reading the tied rows is a query of its
+    // own, planned the first time it is needed.
     script(
         &store,
         r#"orders.where { .id == "o0003" }.update { placed: 500, status: "paid" }"#,
     );
+    let (_, made) = lasting_plans("after the write, first");
+    assert!(made <= 1, "{made} plans made after a write");
     assert_eq!(
         lasting_plans("after a write"),
         ("after a write".to_string(), 0)
@@ -179,8 +183,10 @@ fn executors_that_share_a_cache_share_their_plans() {
         }
     }
 
-    // Another database with other indexes must not be given this plan.
-    assert_eq!(ask(&plain, paid), 1);
+    // Another database with other indexes must not be given this plan. It
+    // has no index to read in order, so it is planned twice: for the first
+    // rows alone, which is of no use, and then whole.
+    assert_eq!(ask(&plain, paid), 2);
     assert_eq!(ask(&indexed, paid), 0);
 }
 
@@ -257,15 +263,87 @@ fn one_plan_serves_a_query_asked_with_other_values() {
             assert_eq!(answer, rows(&fresh, &query), "{query}");
         }
     }
-    // A shape whose two values are sometimes equal and sometimes not needs
-    // a plan for each, so there are a few more plans than shapes.
+    // A shape is planned for its first rows, and at times again for its
+    // whole or for the rows tied at the edge of a page, and twice over where
+    // its two values are sometimes equal and sometimes not.
     assert!(
         made >= shapes.len() as u64,
         "{made} plans made: some shape is not read by a plan"
     );
     assert!(
-        made <= shapes.len() as u64 + 3,
+        made <= 3 * shapes.len() as u64,
         "{made} plans made for {asked} queries of {} shapes",
         shapes.len()
     );
+}
+
+/// Reads that do not sort are planned through the same memory. A filter on a
+/// reference is never planned at all, since the planner would refuse it.
+#[test]
+fn unsorted_reads_are_remembered_and_reference_filters_not_planned() {
+    let directory = TempDir::new().unwrap();
+    let store = Arc::new(RustStore::new(directory.path().join("shop.owl"), 64 << 20).unwrap());
+    let customers = (0..9)
+        .map(|n| format!("{{ id: \"c{n}\" }}"))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let orders = (0..300)
+        .map(|n| {
+            format!(
+                "{{ id: \"o{n:04}\", customer: \"c{}\", status: \"{}\", placed: {}, total: {n} }}",
+                n % 8,
+                ["paid", "open", "void"][n % 3],
+                n / 3
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    script(
+        &store,
+        &format!(
+            r#"
+            schema customers {{ id: String }}
+            schema orders {{ id: String, customer: Ref(customers), status: String, placed: Integer,
+                total: Integer, index(.status, .placed), index(.placed) }}
+            customers.insert [
+            {customers}
+            ]
+            orders.insert [
+            {orders}
+            ]
+            "#
+        ),
+    );
+
+    let plans = PlanCache::default();
+    let shared = || QueryExecutor::new_with_real_clock(store.clone()).with_plan_cache(plans.clone());
+    let shapes: &[fn(u64) -> String] = &[
+        |n| format!(r#"where {{ .customer == "c{}" }}.sort {{ .placed.desc, .id.asc }}.limit(4)"#, n % 11),
+        |n| format!(r#"where {{ .customer == "c{}" }}.select {{ id, total }}"#, n % 11),
+        |n| format!(r#"where {{ .status == "{}" }}"#, ["paid", "open", "lost"][n as usize % 3]),
+        |n| format!(r#"where {{ .placed >= {} and .placed >= {} }}.select {{ id }}"#, n % 90, n % 70),
+        |n| format!(r#"where {{ .placed <= {} and .placed < {} }}.limit(5)"#, n % 60, n % 80),
+        |n| format!(r#"where {{ .total > {} }}.where {{ .status == "paid" }}.first()"#, n % 310),
+    ];
+    let mut made = 0;
+    for round in 0..40 {
+        for (shape, rest) in shapes.iter().enumerate() {
+            let n = (round * 7919 + shape as u64 * 31) % 1009;
+            let query = format!("orders.{}", rest(n));
+            let before = index_order_plans_made();
+            let answer = rows(&shared(), &query);
+            made += index_order_plans_made() - before;
+            let fresh = QueryExecutor::new_with_real_clock(store.clone());
+            assert_eq!(answer, rows(&fresh, &query), "{query}");
+        }
+    }
+    // Each shape twice at most, its two values alike or not, and a sorted one
+    // is also asked about without its ties.
+    assert!(made <= 3 * shapes.len() as u64, "{made} plans made of {} shapes", shapes.len());
+
+    // What the planner refuses whatever the values: asked of no planner.
+    let before = index_order_plans_made();
+    rows(&shared(), r#"orders.where { .customer == "c1" }.sort { .placed.desc, .id.asc }.limit(4)"#);
+    rows(&shared(), r#"orders.where { .customer == "c2" and .total > 3 }.select { id }"#);
+    assert_eq!(index_order_plans_made() - before, 0, "a filter on a reference was planned");
 }

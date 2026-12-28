@@ -42,9 +42,8 @@ pub struct QueryExecutor<S: DocumentStore> {
     plans: PlanCache,
 }
 
-/// Plans made lately for reading rows in index order, each good for as long
-/// as nothing it was made from has changed. An executor has its own; give
-/// several the same one, with [`QueryExecutor::with_plan_cache`], and a plan
+/// Plans made lately for reads, each good for as long as nothing it was made
+/// from has changed. An executor has its own; give several the same one, with [`QueryExecutor::with_plan_cache`], and a plan
 /// made by one serves them all.
 #[derive(Clone, Default)]
 pub struct PlanCache(Arc<Mutex<Vec<RememberedPlan>>>);
@@ -63,8 +62,8 @@ struct RememberedPlan {
     sorts_itself: bool,
 }
 
-/// Plans remembered for reading in index order.
-const PLANS_REMEMBERED: usize = 16;
+/// Plans remembered, the ones the planner refused among them.
+const PLANS_REMEMBERED: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReverseReferenceClause {
@@ -5761,11 +5760,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some((plan, applied)))
     }
 
-    /// [`Self::plan_read`] for a query read in index order, with whether the
-    /// plan sorts for itself. A plan is a function of the query, the schema
-    /// and the indexes there are, so one made lately for the same schema and
-    /// indexes is used again, with this query's values put in it.
-    fn plan_for_index_order(
+    /// [`Self::plan_read`], remembered, with whether the plan sorts for
+    /// itself. A plan is a function of the query, the schema and the indexes
+    /// there are, so one made lately for the same schema and indexes is used
+    /// again, with this query's values put in it.
+    fn remembered_plan(
         &self,
         query: &OQLQuery,
         schema: &Arc<Schema>,
@@ -5962,6 +5961,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(Some(documents));
         }
 
+        if Self::filters_on_a_reference(filters, &schema) {
+            return Ok(None);
+        }
+
         // Only worth doing when the index really supplies the order.
         let mut first_rows = filters.to_vec();
         first_rows.push(Operation::Sort(SortBlock {
@@ -5970,7 +5973,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         // One row more than asked for shows whether the last place is
         // contested.
         first_rows.push(Operation::Limit(*limit + 1));
-        let Some((plan, sorts_itself)) = self.plan_for_index_order(
+        let Some((plan, sorts_itself)) = self.remembered_plan(
             &OQLQuery {
                 collection: query.collection.clone(),
                 operations: first_rows, ..Default::default()
@@ -6550,7 +6553,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
     /// takes some of them (`limit`, `first`, `distinct`), which rows those
     /// are depends on the order, so the plan is not used and the general
     /// executor answers.
-    fn try_plan_ordered_read(&self, query: &OQLQuery) -> OQLResult<Option<(PhysicalPlan, bool)>> {
+    fn try_plan_ordered_read(
+        &self,
+        query: &OQLQuery,
+    ) -> OQLResult<Option<(Arc<PhysicalPlan>, bool)>> {
         let Some(plan) = self.try_plan_safe_read(query)? else {
             return Ok(None);
         };
@@ -6586,7 +6592,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             .then_some((plan, true)))
     }
 
-    fn try_plan_safe_read(&self, query: &OQLQuery) -> OQLResult<Option<PhysicalPlan>> {
+    fn try_plan_safe_read(&self, query: &OQLQuery) -> OQLResult<Option<Arc<PhysicalPlan>>> {
         if Self::reads_by_id(query) {
             return Ok(None);
         }
@@ -6607,25 +6613,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some(schema) = schema else {
             return Ok(None);
         };
-        // The general executor defines what a query means. Hand the planner
-        // only predicates whose literal already has the field's stored type,
-        // so index keys and storage-side comparisons cannot coerce
-        // differently; anything else stays on the general executor.
-        let Some(query) = Self::normalize_pipeline_literals(query, &schema) else {
+        if Self::filters_on_a_reference(&query.operations, &schema) {
             return Ok(None);
-        };
-        let query = &query;
-        let registry = SchemaRegistry::new();
-        registry.register(schema.as_ref().clone())?;
-        let logical = match LogicalPlanner::with_schema_registry(registry).plan(query) {
-            Ok(plan) => plan,
-            Err(_) => return Ok(None),
-        };
-        let physical = PhysicalPlanner::new()
-            .with_storage_catalog(self.store.as_ref())?
-            .plan(&logical)?;
-
-        Ok(Self::can_read(query, &physical).then_some(physical))
+        }
+        // Planned once and remembered, a refusal included: a query the
+        // planner has nothing for would otherwise be planned on every run.
+        Ok(self.remembered_plan(query, &schema)?.map(|(plan, _)| plan))
     }
 
     /// Rewrite numeric literals to the compared field's declared type, or
@@ -6718,6 +6711,37 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Some(OQLQuery {
             collection: query.collection.clone(),
             operations, ..Default::default()
+        })
+    }
+
+    /// Whether a filter compares a reference with a value. The planner's
+    /// types allow no value against a reference, so it refuses every such
+    /// query, and this says so without asking it.
+    fn filters_on_a_reference(operations: &[Operation], schema: &Schema) -> bool {
+        fn within(condition: &Condition, schema: &Schema) -> bool {
+            match condition {
+                Condition::Comparison {
+                    left: Expression::FieldAccess(FieldAccess { path }),
+                    right: Expression::Literal(_),
+                    ..
+                } => {
+                    let [name] = path.as_slice() else {
+                        return false;
+                    };
+                    let mut declared = schema.fields.get(name);
+                    while let Some(FieldType::Optional(inner)) = declared {
+                        declared = Some(inner);
+                    }
+                    matches!(declared, Some(FieldType::Reference(_)))
+                }
+                Condition::And(left, right) | Condition::Or(left, right) => {
+                    within(left, schema) || within(right, schema)
+                }
+                _ => false,
+            }
+        }
+        operations.iter().any(|operation| {
+            matches!(operation, Operation::Where(block) if within(&block.condition, schema))
         })
     }
 
@@ -20321,13 +20345,12 @@ pub fn related_counts_run() -> u64 {
 }
 
 thread_local! {
-    /// How many plans this thread has made for reading rows in index order,
-    /// rather than taking one made lately.
+    /// How many times this thread has asked the planner for a read to
+    /// remember, rather than taking one made lately.
     static PLANS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many plans this thread has made for reading rows in index order. For
-/// tests.
+/// How many reads this thread has had planned, refusals included. For tests.
 pub fn index_order_plans_made() -> u64 {
     PLANS_MADE.with(std::cell::Cell::get)
 }
