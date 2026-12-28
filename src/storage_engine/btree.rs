@@ -831,6 +831,151 @@ impl BTreeIndex {
         inner.visit_range(start, end, visitor)
     }
 
+    /// Add the postings of one key to a page, in the page's direction, those
+    /// past the cursor, until the page holds `take`.
+    fn give<'a>(
+        page: &mut Vec<(Vec<u8>, ObjRef)>,
+        key: &[u8],
+        postings: impl DoubleEndedIterator<Item = &'a ObjRef>,
+        after: Option<(&[u8], ObjRef)>,
+        take: Option<usize>,
+        descending: bool,
+    ) {
+        let wanted = take.unwrap_or(usize::MAX);
+        let mut add = |object_ref: ObjRef| {
+            if page.len() >= wanted {
+                return false;
+            }
+            let past = after.is_none_or(|(cursor_key, cursor_ref)| {
+                if descending {
+                    key < cursor_key || (key == cursor_key && object_ref < cursor_ref)
+                } else {
+                    key > cursor_key || (key == cursor_key && object_ref > cursor_ref)
+                }
+            });
+            if past {
+                page.push((key.to_vec(), object_ref));
+            }
+            true
+        };
+        let mut postings = postings.copied();
+        if descending {
+            postings.rev().all(&mut add);
+        } else {
+            postings.all(&mut add);
+        }
+    }
+
+    /// The first `take` postings of a range, read by going through the
+    /// checkpoint and what is held in memory side by side: a key in memory
+    /// stands for the checkpoint's, and a removed one is passed over.
+    /// Nothing is gathered first, so what a read costs does not grow with
+    /// the changes outside its page. `None` when the checkpoint gives keys
+    /// out of order.
+    #[allow(clippy::type_complexity)]
+    fn walk_together(
+        &self,
+        start: &Bound<Vec<u8>>,
+        end: &Bound<Vec<u8>>,
+        after: Option<(&[u8], ObjRef)>,
+        take: Option<usize>,
+        descending: bool,
+    ) -> Result<Option<Vec<(Vec<u8>, ObjRef)>>, String> {
+        // Held until both sources have been read, so that they and the
+        // removed keys are of one moment.
+        let inner = self
+            .inner
+            .read()
+            .map_err(|_| "B-tree read lock poisoned".to_string())?;
+        let range = inner.entries.range((start.clone(), end.clone()));
+        let range: Box<dyn Iterator<Item = (&Vec<u8>, &Postings)>> = if descending {
+            Box::new(range.rev())
+        } else {
+            Box::new(range)
+        };
+        let mut memory = range.peekable();
+        let wanted = take.unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        let held = |page: &mut Vec<(Vec<u8>, ObjRef)>, key: &[u8], postings: &Postings| {
+            Self::give(page, key, postings.iter(), after, take, descending);
+        };
+        // What is left of the checkpoint's range, and how much to ask of it.
+        let (mut from, mut to) = (start.clone(), end.clone());
+        let mut request = take;
+        loop {
+            let entries = match &inner.base {
+                Some(base) => base.range_entries_from(from.clone(), to.clone(), request, descending)?,
+                None => Vec::new(),
+            };
+            let in_order = |pair: &[(Vec<u8>, Vec<ObjRef>)]| {
+                if descending {
+                    pair[0].0 > pair[1].0
+                } else {
+                    pair[0].0 < pair[1].0
+                }
+            };
+            if !entries.windows(2).all(in_order) {
+                return Ok(None);
+            }
+            // Fewer than were asked for are all there are.
+            let complete = request.is_none_or(|request| {
+                entries.iter().map(|(_, postings)| postings.len()).sum::<usize>() < request
+            });
+            let before = page.len();
+            for (key, postings) in &entries {
+                while page.len() < wanted {
+                    let Some((mine, held_postings)) = memory
+                        .next_if(|(mine, _)| if descending { *mine > key } else { *mine < key })
+                    else {
+                        break;
+                    };
+                    held(&mut page, mine, held_postings);
+                }
+                if page.len() >= wanted {
+                    break;
+                }
+                if let Some((mine, held_postings)) = memory.next_if(|(mine, _)| *mine == key) {
+                    held(&mut page, mine, held_postings);
+                } else if !inner.tombstones.contains(key) {
+                    Self::give(&mut page, key, postings.iter(), after, take, descending);
+                }
+            }
+            if page.len() >= wanted {
+                break;
+            }
+            match entries.last() {
+                Some((last, _)) if !complete => {
+                    if descending {
+                        to = Bound::Excluded(last.clone());
+                    } else {
+                        from = Bound::Excluded(last.clone());
+                    }
+                    // Removed entries left the page short. Ask for what it
+                    // still lacks, or for much more if the last batch was
+                    // mostly removed ones.
+                    let gained = page.len() - before;
+                    request = request.map(|request| {
+                        if gained >= request / 2 {
+                            wanted - page.len()
+                        } else {
+                            request.saturating_mul(4)
+                        }
+                    });
+                }
+                _ => {
+                    for (mine, held_postings) in memory {
+                        if page.len() >= wanted {
+                            break;
+                        }
+                        held(&mut page, mine, held_postings);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(Some(page))
+    }
+
     pub(crate) fn range_entry_page(
         &self,
         mut start: Bound<Vec<u8>>,
@@ -1019,57 +1164,24 @@ impl BTreeIndex {
                 return Ok((page, next));
             }
         }
-        // Ask for a little, and for more only when what came back was cut
-        // short of the range and holds too few rows to fill the page.
-        let mut request = take;
-        let mut page = loop {
-            let (entries, complete) =
-                self.merged_reach(start.clone(), end.clone(), request, descending)?;
-            let page = if descending {
-                let values = entries
-                    .range((start.clone(), end.clone()))
-                    .rev()
-                    .flat_map(|(key, postings)| {
-                        postings
-                            .iter()
-                            .rev()
-                            .copied()
-                            .map(move |object_ref| (key.clone(), object_ref))
-                    })
-                    .filter(|(key, object_ref)| {
-                        after.is_none_or(|(cursor_key, cursor_ref)| {
-                            key.as_slice() < cursor_key
-                                || (key.as_slice() == cursor_key && *object_ref < cursor_ref)
-                        })
-                    });
-                match take {
-                    Some(take) => values.take(take).collect::<Vec<_>>(),
-                    None => values.collect(),
+        let page = self.walk_together(&start, &end, after, take, descending)?;
+        let mut page = match page {
+            Some(page) => page,
+            // A checkpoint whose keys are not in order cannot be walked, so
+            // the whole range is gathered and sorted.
+            None => {
+                let entries = self.merged_entries(start.clone(), end.clone(), None, descending)?;
+                let mut page = Vec::new();
+                let mut give = |key: &Vec<u8>, postings: &Postings| {
+                    Self::give(&mut page, key, postings.iter(), after, take, descending)
+                };
+                if descending {
+                    entries.iter().rev().for_each(|(key, postings)| give(key, postings));
+                } else {
+                    entries.iter().for_each(|(key, postings)| give(key, postings));
                 }
-            } else {
-                let values = entries
-                    .range((start.clone(), end.clone()))
-                    .flat_map(|(key, postings)| {
-                        postings
-                            .iter()
-                            .copied()
-                            .map(move |object_ref| (key.clone(), object_ref))
-                    })
-                    .filter(|(key, object_ref)| {
-                        after.is_none_or(|(cursor_key, cursor_ref)| {
-                            key.as_slice() > cursor_key
-                                || (key.as_slice() == cursor_key && *object_ref > cursor_ref)
-                        })
-                    });
-                match take {
-                    Some(take) => values.take(take).collect::<Vec<_>>(),
-                    None => values.collect(),
-                }
-            };
-            if complete || take.is_none_or(|take| page.len() >= take) {
-                break page;
+                page
             }
-            request = request.map(|request| request.saturating_mul(4));
         };
         // A resumed read asks its source for one entry more, for the
         // cursor's own, which is dropped above and never counted. Left
@@ -1328,6 +1440,81 @@ mod tests {
                 visitor(key, postings)?;
             }
             Ok(())
+        }
+    }
+
+    /// A page read by walking the checkpoint and the changes together is the
+    /// page of the two gathered and sorted: whatever was added, replaced or
+    /// removed since, in either direction, resumed from any entry.
+    #[test]
+    fn a_page_walked_is_the_page_gathered() {
+        let object = |id: u32| ObjRef::from_parts(1, id, 1);
+        let key = |n: u64| vec![(n >> 8) as u8, n as u8];
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |limit: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % limit
+        };
+        for round in 0..400 {
+            let base: BTreeMap<_, _> = (0..next(60))
+                .map(|_| {
+                    let postings = (0..1 + next(3)).map(|at| object(1 + at as u32 * 7)).collect();
+                    (key(next(80)), postings)
+                })
+                .collect();
+            let base: BTreeMap<Vec<u8>, Vec<ObjRef>> = base;
+            let index = BTreeIndex::with_base(Arc::new(TestBase(base)));
+            // Few changes some rounds, most of the range changed in others.
+            for _ in 0..next(1 + round % 90) {
+                let changed = key(next(80));
+                let id = object(1 + next(20) as u32);
+                if next(2) == 0 {
+                    index.insert_key(changed, id, false).unwrap();
+                } else {
+                    for held in index.search_key(&changed).unwrap() {
+                        if next(3) > 0 {
+                            index.delete_key(&changed, held).unwrap();
+                        }
+                    }
+                }
+            }
+            for _ in 0..40 {
+                let (low, high) = (next(80), next(80));
+                let (low, high) = (key(low.min(high)), key(low.max(high)));
+                let start = [Bound::Included(low.clone()), Bound::Unbounded][next(2) as usize].clone();
+                let end = [Bound::Included(high.clone()), Bound::Excluded(high), Bound::Unbounded]
+                    [next(3) as usize]
+                    .clone();
+                let descending = next(2) == 0;
+                let gathered = index
+                    .merged_entries(start.clone(), end.clone(), None, descending)
+                    .unwrap();
+                let mut all: Vec<(Vec<u8>, ObjRef)> = gathered
+                    .iter()
+                    .flat_map(|(key, postings)| postings.iter().map(move |id| (key.clone(), *id)))
+                    .collect();
+                if descending {
+                    all.reverse();
+                }
+                let after = (next(3) == 0 && !all.is_empty()).then(|| next(all.len() as u64) as usize);
+                let cursor = after.map(|at| all[at].clone());
+                let rest = &all[after.map_or(0, |at| at + 1)..];
+                let limit = (next(5) > 0).then(|| 1 + next(12) as usize);
+                let (page, more) = index
+                    .range_entry_page(
+                        start,
+                        end,
+                        cursor.as_ref().map(|(key, id)| (key.as_slice(), *id)),
+                        limit,
+                        descending,
+                    )
+                    .unwrap();
+                let expected = &rest[..limit.map_or(rest.len(), |limit| limit.min(rest.len()))];
+                assert_eq!(page, expected, "round {round}, limit {limit:?}, descending {descending}");
+                assert_eq!(more.is_some(), expected.len() < rest.len(), "round {round}");
+            }
         }
     }
 
