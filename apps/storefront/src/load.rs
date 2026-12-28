@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value as Json};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,10 @@ struct Keys {
     orders: Vec<String>,
     customers: Vec<String>,
     statuses: Vec<String>,
+    /// The status each order has now, as a place in `statuses`, in Owl's
+    /// database and in PostgreSQL's, so that every write changes its row.
+    owl: Vec<AtomicUsize>,
+    postgres: Vec<AtomicUsize>,
 }
 
 /// One request: which statement, and its parameters.
@@ -68,10 +72,18 @@ impl Random {
 
 /// The next request. Of the reads, six in ten are one order, three a
 /// customer's last ten and one the recent paid list; `writes` in a hundred
-/// requests change one order's status instead.
-fn request<'a>(random: &mut Random, keys: &'a Keys, writes: usize) -> Request<'a> {
+/// requests change one order's status instead. `current` is what the database
+/// asked holds, and a write takes another status than that.
+fn request<'a>(random: &mut Random, keys: &'a Keys, current: &[AtomicUsize], writes: usize) -> Request<'a> {
     if random.below(100) < writes {
-        let params = vec![random.of(&keys.orders), random.of(&keys.statuses)];
+        let order = random.below(keys.orders.len());
+        let count = keys.statuses.len();
+        let step = 1 + random.below(count - 1);
+        let change = |status| Some((status + step) % count);
+        let was = match current[order].fetch_update(Ordering::Relaxed, Ordering::Relaxed, change) {
+            Ok(was) | Err(was) => was,
+        };
+        let params = vec![keys.orders[order].as_str(), keys.statuses[(was + step) % count].as_str()];
         return Request { statement: WRITE, params };
     }
     match random.below(10) {
@@ -231,7 +243,11 @@ fn drive(
                     let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (number as u64 + 1));
                     let (mut latencies, mut errors, mut first) = (Vec::new(), 0, None);
                     while !stop.load(Ordering::Relaxed) {
-                        let request = request(&mut random, keys, writes);
+                        let current = match target {
+                            Target::Postgres => &keys.postgres,
+                            _ => &keys.owl,
+                        };
+                        let request = request(&mut random, keys, current, writes);
                         let counted = measuring.load(Ordering::Relaxed);
                         let started = Instant::now();
                         let outcome = connection.run(&request);
@@ -326,7 +342,19 @@ pub fn measure(
     let mut statuses: Vec<String> = dataset.orders.iter().map(|order| order.status.to_string()).collect();
     statuses.sort();
     statuses.dedup();
+    let loaded = || {
+        dataset
+            .orders
+            .iter()
+            .map(|order| {
+                let place = statuses.iter().position(|status| status == order.status);
+                AtomicUsize::new(place.unwrap_or_default())
+            })
+            .collect()
+    };
     let keys = Keys {
+        owl: loaded(),
+        postgres: loaded(),
         orders: dataset.orders.iter().map(|order| order.id.to_string()).collect(),
         customers: dataset.customers.iter().map(|customer| customer.id.to_string()).collect(),
         statuses,
