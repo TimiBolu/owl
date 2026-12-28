@@ -12107,10 +12107,14 @@ fn update_document_indexes(
         })?;
         let old = previous.map(|document| document_index_key(document, &definition)).transpose()?;
         let new = current.map(|document| document_index_key(document, &definition)).transpose()?;
-        if old != new {
-            for key in old.iter().chain(&new) {
-                state.unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
-            }
+        // A key that stays as it is leaves the index as it is. Taking it out
+        // and putting it back would read its entries from the checkpoint and
+        // mark them changed.
+        if old == new {
+            continue;
+        }
+        for key in old.iter().chain(&new) {
+            state.unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
         }
         if let Some(key) = old {
             index
