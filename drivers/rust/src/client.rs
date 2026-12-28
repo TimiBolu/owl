@@ -3,11 +3,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hyper::body::Bytes;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::plain::Plain;
 use crate::{Checked, Error, Transaction};
 
 /// Talks to one owl-server. Clone it freely: the clones share one pool of
@@ -29,6 +31,8 @@ struct Inner {
     database: String,
     token: Option<String>,
     http: reqwest::Client,
+    /// What sends plain HTTP, unless the application gave its own client.
+    plain: Option<Plain>,
     attempts: u32,
     retries: u32,
     /// The highest commit number any answer has carried.
@@ -142,13 +146,18 @@ impl Builder {
     }
 
     /// Use this HTTP client, for its timeouts, proxy or connection pool.
-    /// [`Builder::timeout`] then has no effect.
+    /// [`Builder::timeout`] then has no effect. Every request goes through
+    /// it; without one, plain HTTP takes a shorter path.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
     }
 
     pub fn build(self) -> Client {
+        let plain = match self.http {
+            Some(_) => None,
+            None => Plain::new(self.timeout),
+        };
         let http = self.http.unwrap_or_else(|| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
@@ -164,6 +173,7 @@ impl Builder {
                 database: self.database.map(|name| format!("/v1/db/{}", percent_encoded(&name))).unwrap_or_default(),
                 token: self.token,
                 http,
+                plain,
                 attempts: self.attempts,
                 retries: self.retries,
                 lsn: AtomicU64::new(0),
@@ -718,27 +728,44 @@ impl Client {
         body: Option<&Value>,
         key: Option<&str>,
     ) -> Result<A, Error> {
-        let mut request = self.inner.http.request(method, format!("{place}{path}"));
+        let url = format!("{place}{path}");
+        let encoded = body.map(serde_json::to_vec).transpose().map_err(Error::Encode)?.map(Bytes::from);
+        if let Some(plain) = &self.inner.plain {
+            let token = self.inner.token.as_deref();
+            if let Some(request) = plain.request(&method, &url, token, key, encoded.clone()) {
+                let (status, content) = plain.send(place, request).await?;
+                // A redirect is followed by the client that knows how, which
+                // sends the request again from the start.
+                if !status.is_redirection() {
+                    return answer(status, &content);
+                }
+            }
+        }
+        let mut request = self.inner.http.request(method, url);
         if let Some(token) = &self.inner.token {
             request = request.bearer_auth(token);
         }
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
         }
-        if let Some(body) = body {
-            let encoded = serde_json::to_vec(body).map_err(Error::Encode)?;
+        if let Some(encoded) = encoded {
             request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(encoded);
         }
         let response = request.send().await.map_err(|error| unreachable(place, error))?;
         let status = response.status();
         let content = response.bytes().await.map_err(|error| unreachable(place, error))?;
-        if !status.is_success() {
-            return Err(failure(status, &content));
-        }
-        // An answer with nothing in it says only that the request was done.
-        let content: &[u8] = if content.is_empty() { b"null" } else { &content };
-        serde_json::from_slice(content).map_err(Error::Decode)
+        answer(status, &content)
     }
+}
+
+/// What an answer says: the server's failure, or what was asked for.
+fn answer<A: DeserializeOwned>(status: reqwest::StatusCode, content: &[u8]) -> Result<A, Error> {
+    if !status.is_success() {
+        return Err(failure(status, content));
+    }
+    // An answer with nothing in it says only that the request was done.
+    let content: &[u8] = if content.is_empty() { b"null" } else { content };
+    serde_json::from_slice(content).map_err(Error::Decode)
 }
 
 fn unreachable(place: &str, error: reqwest::Error) -> Error {

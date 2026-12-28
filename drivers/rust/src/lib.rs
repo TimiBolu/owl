@@ -43,6 +43,7 @@
 
 mod client;
 mod error;
+mod plain;
 pub mod owlgen;
 mod queries;
 mod transaction;

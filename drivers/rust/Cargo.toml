@@ -21,8 +21,13 @@ default = []
 rustls-tls = ["reqwest/rustls-tls"]
 
 [dependencies]
-# The HTTP client and its connection pool. No default features: no TLS, no
+# Plain HTTP goes through hyper itself, and the rest (TLS, a proxy, a
+# redirect, a client of your own) through reqwest, which is built on it: the
+# hyper crates add nothing to the build. No default features: no TLS, no
 # HTTP/2, no system proxy lookup.
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 reqwest = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # Objects keep the order they were written in, as Owl's rows do.

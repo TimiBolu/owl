@@ -1128,3 +1128,63 @@ async fn owlgen_stops_at_names_that_clash_and_writes_nothing() {
     assert!(code.contains("pub async fn r#type(db: &impl Querier)") && code.contains("pub async fn type_as<"), "{code}");
     assert!(code.contains("pub const QUERIES: &[(&str, &str, &str)] =") && code.contains("(\"type\", TYPE_QUERY, "), "{code}");
 }
+
+/// Plain HTTP is sent without `reqwest`, which is left the redirects. One
+/// is followed all the same, and the request arrives whole where it points.
+/// (To another address `reqwest` would leave the token behind.)
+#[tokio::test]
+async fn a_redirect_is_followed() {
+    let (server, direct) = start().await;
+    direct.script("schema notes { id: String }").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    let address = format!("http://{}", listener.local_addr().expect("its address"));
+    let upstream = server.address.trim_start_matches("http://").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                while let Some(request) = read_request(&mut client).await {
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let (line, rest) = text.split_once("\r\n").expect("a request line");
+                    // Sent to `/v1/..`, told to go to `/there/v1/..`, and
+                    // passed on to the server from there.
+                    let answer = match line.split_once(" /there") {
+                        None => {
+                            let path = line.split(' ').nth(1).expect("a path");
+                            format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: /there{path}\r\ncontent-length: 0\r\n\r\n")
+                                .into_bytes()
+                        }
+                        Some((method, path)) => {
+                            let mut server = TcpStream::connect(&upstream).await.expect("the server is there");
+                            let passed = format!("{method} {path}\r\nConnection: close\r\n{rest}");
+                            server.write_all(passed.as_bytes()).await.expect("the request goes on");
+                            let mut answer = Vec::new();
+                            server.read_to_end(&mut answer).await.expect("the server answers");
+                            answer
+                        }
+                    };
+                    if client.write_all(&answer).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let db = Client::builder(&address).token(TOKEN).build();
+    db.insert("notes", [json!({ "id": "a" })]).await.unwrap();
+    assert_eq!(count(&db, "notes").await, 1);
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_there_is_unreachable_and_says_why() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = format!("http://{}", listener.local_addr().expect("its address"));
+    drop(listener);
+    match Client::builder(&address).write_retries(0).build().health().await {
+        Err(Error::Unreachable { url, reason }) => {
+            assert_eq!(url, address);
+            assert!(reason.to_lowercase().contains("refused"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

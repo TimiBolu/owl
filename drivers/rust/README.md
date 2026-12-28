@@ -3,9 +3,14 @@
 An async client for [owl-server](../../apps/owl-server). It talks to the
 server over HTTP and does not link the engine.
 
-Its dependencies are `reqwest` (the HTTP client and its connection pool,
+Its dependencies are `hyper` and `reqwest`, which is built on it (both
 with no default features: no TLS unless you ask for it), `serde` and
 `serde_json` (rows in and out), and `thiserror`. It needs a tokio runtime.
+
+Plain HTTP goes through `hyper`'s client, which takes less CPU a request.
+`reqwest` takes an https address, a proxy named by `HTTP_PROXY` or
+`ALL_PROXY`, a redirect, and everything when you give the builder a client
+of your own.
 
 ```toml
 [dependencies]
