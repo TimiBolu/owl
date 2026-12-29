@@ -16317,6 +16317,13 @@ fn reverse_reference_key(target: ObjRef, field_path: &str) -> Vec<u8> {
 }
 
 fn document_reverse_keys(document: &Document) -> HashSet<Vec<u8>> {
+    changed_reverse_keys(document, None)
+}
+
+/// The reverse keys of the fields of `document` that differ from `other`'s,
+/// or of every field when there is no other. A key starts with its field's
+/// name, so a field that is the same in both has the same keys in both.
+fn changed_reverse_keys(document: &Document, other: Option<&Document>) -> HashSet<Vec<u8>> {
     // The same rows and field paths [`collect_reference_targets`] finds,
     // as keys, without a copy of the row's collection and id for each.
     fn keys(value: &Value, path: &mut String, output: &mut HashSet<Vec<u8>>) {
@@ -16344,6 +16351,9 @@ fn document_reverse_keys(document: &Document) -> HashSet<Vec<u8>> {
     let mut output = HashSet::new();
     let mut path = String::new();
     for (field, value) in &document.fields {
+        if other.is_some_and(|other| other.fields.get(field) == Some(value)) {
+            continue;
+        }
         path.clear();
         path.push_str(field);
         keys(value, &mut path, &mut output);
@@ -16365,8 +16375,10 @@ fn update_reverse_reference_index(
     source: ObjRef,
     lsn: u64,
 ) -> OQLResult<()> {
-    let previous = previous.map(document_reverse_keys).unwrap_or_default();
-    let current = current.map(document_reverse_keys).unwrap_or_default();
+    let (previous, current) = (
+        previous.map(|document| changed_reverse_keys(document, current)).unwrap_or_default(),
+        current.map(|document| changed_reverse_keys(document, previous)).unwrap_or_default(),
+    );
     // A reverse key starts with the reference it is filed under.
     for key in previous.symmetric_difference(&current) {
         if let Some(packed) = key.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()) {
@@ -16484,6 +16496,47 @@ fn storage_io(action: &str, path: &Path, error: std::io::Error) -> OQLError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_fields_that_changed_give_reverse_keys() {
+        let row = |fields: Vec<(&str, Value)>| {
+            let mut document = Document::new("orders".into(), Default::default());
+            for (name, value) in fields {
+                document.fields.insert(name.to_string(), value);
+            }
+            document
+        };
+        let refer = |row: u64| Value::Reference(ObjRef::new(row));
+        let items = |product: u64| {
+            Value::List(vec![Value::Object([("product".to_string(), refer(product))].into_iter().collect())])
+        };
+        let before = row(vec![
+            ("customer", refer(1)),
+            ("status", Value::String("open".into())),
+            ("items", items(2)),
+        ]);
+        let paid = row(vec![
+            ("customer", refer(1)),
+            ("status", Value::String("paid".into())),
+            ("items", items(2)),
+        ]);
+        assert!(changed_reverse_keys(&before, Some(&paid)).is_empty());
+        assert!(changed_reverse_keys(&paid, Some(&before)).is_empty());
+
+        // A reference that moves, one that goes and one that arrives are
+        // the differences the whole sets would have shown.
+        let moved = row(vec![("items", items(3)), ("referrer", refer(4))]);
+        for (old, new) in [(&before, &moved), (&moved, &before)] {
+            let (all_old, all_new) = (document_reverse_keys(old), document_reverse_keys(new));
+            let (some_old, some_new) =
+                (changed_reverse_keys(old, Some(new)), changed_reverse_keys(new, Some(old)));
+            let gone = |a: &HashSet<Vec<u8>>, b: &HashSet<Vec<u8>>| {
+                a.difference(b).cloned().collect::<HashSet<_>>()
+            };
+            assert_eq!(gone(&some_old, &some_new), gone(&all_old, &all_new));
+            assert_eq!(gone(&some_new, &some_old), gone(&all_new, &all_old));
+        }
+    }
 
     #[test]
     fn a_column_compared_at_once_keeps_the_rows_compared_one_at_a_time() {
