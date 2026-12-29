@@ -8,7 +8,7 @@ use crate::data::Dataset;
 use crate::engines::{first_difference, Postgres, Sqlite};
 use crate::mongo::Mongo;
 use crate::wire::{serve, with_zulu, Binary};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value as Json};
 use std::net::TcpStream;
 use std::path::Path;
@@ -666,6 +666,7 @@ pub fn measure(
     embedded: &Path,
     clients: &[usize],
     (seconds, pause): (u64, u64),
+    (only_mixes, only_servers): (&[String], &[String]),
 ) -> Result<()> {
     let server = serve(data)?;
     let servers = Servers { http: &server.http, binary: server.binary, postgres: connection, mongo: mongodb, sqlite: embedded };
@@ -720,10 +721,25 @@ pub fn measure(
         "mix", "clients", "server", "req/s", "p50 ms", "p99 ms", "MiB", "cpu µs", "KiB/wr", "flush/wr", "errors", "slowed",
         "add ms", "del ms"
     );
+    let wanted = |only: &[String], name: &str| only.is_empty() || only.iter().any(|one| one == name);
+    for name in only_servers {
+        if !targets.iter().any(|(target, _)| target == name) {
+            bail!("no server is called {name:?}");
+        }
+    }
+    targets.retain(|(name, _)| wanted(only_servers, name));
     // Every read before any write, so that the reads see the rows as loaded.
     let mixes = [("reads", Mix::Reads(0)), ("10% write", Mix::Reads(10)), ("writes", Mix::Reads(100)),
                  ("add+remove", Mix::AddRemove)];
+    for name in only_mixes {
+        if !mixes.iter().any(|(mix, _)| mix == name) {
+            bail!("no mix is called {name:?}");
+        }
+    }
     for (mix, requests) in mixes {
+        if !wanted(only_mixes, mix) {
+            continue;
+        }
         for &count in clients {
             for &(name, target) in &targets {
                 // So that no cell is charged for what the last left unwritten.

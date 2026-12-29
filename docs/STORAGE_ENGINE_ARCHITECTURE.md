@@ -447,9 +447,10 @@ Checkpoint publication:
    truncated because it contains commits newer than the frozen checkpoint LSN.
 
 `RustStore` schedules this publication automatically after a durable commit.
-The default policy checkpoints after 10,000 commits or 64 MiB of WAL, whichever
-comes first; when a finite storage-size limit is smaller, the WAL threshold is
-reduced to half that limit to preserve headroom. Applications can replace or
+The default policy checkpoints after 256 MiB of WAL, and after 16 MiB once the
+store is short of memory, since what the WAL holds is in memory until the
+checkpoint is made; when a finite storage-size limit is smaller, the WAL
+threshold is reduced to half that limit to preserve headroom. Applications can replace or
 disable these thresholds with `AutoCheckpointPolicy`.
 
 Automatic maintenance is scheduled onto one store-owned worker after the

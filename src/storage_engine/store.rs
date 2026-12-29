@@ -35,12 +35,13 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::io::{ErrorKind, SeekFrom};
 use std::ops::{Bound, Deref};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use web_time::{Duration, Instant};
+use web_time::Instant;
 
+use super::commit_trace::{self, Part};
 use super::reads::{self, ReadFloor, Unsynced};
 
 const WAL_MAGIC: [u8; 4] = *b"OWLW";
@@ -484,8 +485,17 @@ fn damage_is_unsynced_tail(
 /// length. Each fill is as large as what is already filled, within these.
 const MIN_WAL_FILL: u64 = 64 * 1024;
 const MAX_WAL_FILL: u64 = 4 * 1024 * 1024;
-const DEFAULT_AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
-const DEFAULT_AUTO_CHECKPOINT_COMMITS: u64 = 10_000;
+/// How much log is written before a checkpoint is due. A checkpoint that
+/// folds the log into the base rewrites the base, so its cost goes with the
+/// size of the database and not with what was written: made every few
+/// megabytes it took a fifth of a busy server's processor time. The price
+/// is the restart after a stop without one, which replays the log at about
+/// the speed it was written: some fourteen seconds for this much on a
+/// laptop, against one second for sixteen megabytes.
+const DEFAULT_AUTO_CHECKPOINT_WAL_BYTES: u64 = 256 * 1024 * 1024;
+/// The same for a store that is short of memory, which holds what its log
+/// holds in memory until the checkpoint is made.
+const TIGHT_AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
 const MIN_DELTA_COMPACTION_BYTES: u64 = 64 * 1024;
 const COMPACTION_RUN_TARGET_BYTES: usize = 16 * 1024 * 1024;
 const COMPACTION_RUN_MAGIC: [u8; 4] = *b"OWCR";
@@ -558,12 +568,20 @@ impl AutoCheckpointPolicy {
         };
         Self {
             wal_bytes,
-            commits: DEFAULT_AUTO_CHECKPOINT_COMMITS,
+            commits: 0,
         }
     }
 
     fn enabled(self) -> bool {
         self.wal_bytes > 0 || self.commits > 0
+    }
+
+    /// The policy a store short of memory keeps to.
+    fn when_memory_is_short(mut self, short: bool) -> Self {
+        if short && self.wal_bytes > TIGHT_AUTO_CHECKPOINT_WAL_BYTES {
+            self.wal_bytes = TIGHT_AUTO_CHECKPOINT_WAL_BYTES;
+        }
+        self
     }
 }
 
@@ -895,7 +913,6 @@ struct State {
     unsynced: Unsynced,
     /// What open transactions need in order to tell, at commit, whether
     /// someone else changed a document they wrote.
-    conflicts: ConflictLog,
     /// The most documents held decoded in `object_directory`, or `None` for
     /// no limit. Past it the oldest are let go: a row a column segment
     /// holds is decoded from there again, and any other row from its
@@ -1265,6 +1282,10 @@ impl WrittenKeys {
 struct ConflictLog {
     /// Open transactions and the commit each one began after.
     open: BTreeMap<u64, u64>,
+    /// The last commit noted here. A transaction begins after it: every
+    /// later commit is noted while the transaction is open, and this one
+    /// was applied before the transaction could read anything.
+    last: u64,
     /// Committed batches newer than the oldest open transaction.
     recent: VecDeque<(u64, WrittenKeys)>,
     /// Batches at or below this commit were forgotten to bound memory, so
@@ -1306,6 +1327,7 @@ impl ConflictLog {
 
     /// Note a committed batch for the transactions still open.
     fn committed(&mut self, lsn: u64, written: WrittenKeys) {
+        self.last = lsn;
         if !self.open.is_empty() {
             self.recent.push_back((lsn, written));
             if self.recent.len() > Self::MOST_BATCHES {
@@ -1315,6 +1337,10 @@ impl ConflictLog {
             }
         }
         self.forget_unneeded();
+    }
+
+    fn begin(&mut self, id: u64) {
+        self.open.insert(id, self.last);
     }
 
     fn close(&mut self, id: u64) {
@@ -2793,8 +2819,12 @@ struct PendingCommit {
     operations: Vec<WriteOperation>,
     transaction: Option<u64>,
     reserved: ReservedRefs,
-    done: std::sync::Arc<(Mutex<Option<OQLResult<u64>>>, Condvar)>,
+    done: CommitDone,
 }
+
+/// Where a waiting commit finds its result, and when it was put there if
+/// commits are being timed.
+type CommitDone = Arc<(Mutex<Option<(OQLResult<u64>, Option<Instant>)>>, Condvar)>;
 
 #[derive(Default)]
 struct CommitQueue {
@@ -2860,8 +2890,10 @@ pub struct StoreCore {
     /// Leader-follower queue coalescing concurrent write batches under one
     /// lock acquisition and flush.
     commit_queue: Mutex<CommitQueue>,
-    /// Commits that have started and not yet written their frame.
-    commits_in_flight: AtomicUsize,
+    /// Kept apart from the state so that opening and closing a transaction
+    /// does not wait for the commits being applied. Taken after the state
+    /// where both are held.
+    conflicts: Mutex<ConflictLog>,
     next_transaction_id: AtomicU64,
     checkpoint_sequence: AtomicU64,
     /// The file system to publish through after each checkpoint, when the
@@ -2879,6 +2911,10 @@ pub struct StoreCore {
     published_at: Mutex<Option<(u64, u64)>>,
     record_delta_base_lsn: AtomicU64,
     auto_checkpoint_policy: Mutex<AutoCheckpointPolicy>,
+    /// Whether the state was short of memory when the last group of
+    /// commits was applied, kept here so that asking does not wait for
+    /// the state.
+    memory_short: AtomicBool,
     commits_since_checkpoint: AtomicU64,
     last_checkpoint: Mutex<Option<CheckpointInfo>>,
     last_maintenance_error: Mutex<Option<String>>,
@@ -3499,7 +3535,7 @@ impl RustStore {
             wal_written_len: AtomicU64::new(valid_wal_len),
             wal_filled_len: AtomicU64::new(valid_wal_len),
             commit_queue: Mutex::new(CommitQueue::default()),
-            commits_in_flight: AtomicUsize::new(0),
+            conflicts: Mutex::new(ConflictLog::default()),
             next_transaction_id: AtomicU64::new(1),
             checkpoint_sequence: AtomicU64::new(checkpoint_sequence),
             publisher: Mutex::new(None),
@@ -3508,6 +3544,7 @@ impl RustStore {
             wal_shipped_lsn: AtomicU64::new(recovered_lsn),
             published_at: Mutex::new(None),
             record_delta_base_lsn: AtomicU64::new(record_delta_base_lsn),
+            memory_short: AtomicBool::new(false),
             auto_checkpoint_policy: Mutex::new(AutoCheckpointPolicy::for_size_limit(
                 max_size_bytes,
             )),
@@ -3706,6 +3743,8 @@ impl RustStore {
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let mut parts = Self::breakdown_of(&state);
         drop(state);
+        let kept = self.conflicts.lock().map_or(0, |conflicts| conflicts.recent.len());
+        parts.push(("recent commits kept for open transactions".to_string(), kept, 0));
         if let Ok(built) = self.built_columns.lock() {
             let bytes: usize = built.collections.values().map(|kept| kept.bytes).sum();
             parts.push(("columns and row lists kept between queries".to_string(), built.collections.len(), bytes));
@@ -3760,7 +3799,6 @@ impl RustStore {
         let delta: usize = state.typed_delta_rows.values().map(BTreeMap::len).sum();
         parts.push(("rows changed since the column segments".to_string(), delta, delta * 72));
         parts.push(("order rows were decoded in".to_string(), state.decoded_order.len(), state.decoded_order.capacity() * 8));
-        parts.push(("recent commits kept for open transactions".to_string(), state.conflicts.recent.len(), 0));
         parts
     }
 
@@ -3828,7 +3866,8 @@ impl RustStore {
             ));
         }
 
-        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let began = commit_trace::now();
+        let done: CommitDone = Arc::new((Mutex::new(None), Condvar::new()));
         let is_leader = {
             let mut queue = self
                 .commit_queue
@@ -3857,13 +3896,22 @@ impl RustStore {
             .lock()
             .map_err(|_| OQLError::generic("commit result lock poisoned"))?;
         loop {
-            if let Some(result) = guard.take() {
+            if let Some((result, told)) = guard.take() {
+                drop(guard);
+                if !is_leader {
+                    commit_trace::since(Part::Wake, told);
+                    commit_trace::count(Part::Followers, 1);
+                }
+                let mut after = commit_trace::start();
                 let lsn = result?;
                 self.commits_since_checkpoint.fetch_add(1, Ordering::AcqRel);
                 self.schedule_maintenance();
                 if self.checkpoints_are_behind().unwrap_or(false) {
                     let _ = self.wait_for_maintenance();
                 }
+                after.lap(Part::After);
+                commit_trace::since(Part::Commit, began);
+                commit_trace::count(Part::Commits, 1);
                 return Ok(lsn);
             }
             guard = condvar
@@ -3873,33 +3921,34 @@ impl RustStore {
     }
 
     fn drain_commit_queue(&self) {
-        self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
+        let mut timer = commit_trace::start();
         // The queue is taken once the commit lock is held, so that every
         // commit that arrived while another was being applied goes in this
         // group. Taken before, each would be a group of its own, and they
         // would queue for the lock one by one.
         let commit = self.commit_lock.lock();
+        timer.lap(Part::LockWait);
         let batch_items = {
             let Ok(mut queue) = self.commit_queue.lock() else {
-                self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
                 return;
             };
             let items = std::mem::take(&mut queue.pending);
             queue.draining = false;
             if items.is_empty() {
-                self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             items
         };
 
         let (outcomes, max_lsn) = self.write_and_apply_group(batch_items, commit);
-        self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
+        commit_trace::count(Part::Groups, 1);
+        let mut timer = commit_trace::start();
 
         let sync_outcome = match max_lsn {
             Some(lsn) => self.sync_through(lsn),
             None => Ok(()),
         };
+        timer.lap(Part::SyncWait);
 
         for (done, item_outcome) in outcomes {
             let final_result = match (item_outcome, &sync_outcome) {
@@ -3909,20 +3958,19 @@ impl RustStore {
             };
             let (lock, condvar) = &*done;
             if let Ok(mut guard) = lock.lock() {
-                *guard = Some(final_result);
+                *guard = Some((final_result, commit_trace::now()));
                 condvar.notify_one();
             }
         }
+        timer.lap(Part::Notify);
     }
 
     fn write_and_apply_group(
         &self,
         items: Vec<PendingCommit>,
         commit: std::sync::LockResult<std::sync::MutexGuard<'_, ()>>,
-    ) -> (
-        Vec<(Arc<(Mutex<Option<OQLResult<u64>>>, Condvar)>, OQLResult<u64>)>,
-        Option<u64>,
-    ) {
+    ) -> (Vec<(CommitDone, OQLResult<u64>)>, Option<u64>) {
+        let mut waited = commit_trace::start();
         let mut outcomes = Vec::with_capacity(items.len());
         let mut max_lsn = None;
 
@@ -3960,6 +4008,8 @@ impl RustStore {
             return (outcomes, None);
         };
 
+        waited.lap(Part::StateWait);
+        let mut held = commit_trace::start();
         state.unsynced.forget_through(synced);
         for item in items {
             let PendingCommit {
@@ -3969,16 +4019,23 @@ impl RustStore {
                 done,
             } = item;
             let res = (|| -> OQLResult<u64> {
+                let mut step = commit_trace::start();
                 let written = WrittenKeys::of(&operations);
                 if let Some(id) = transaction {
-                    state.conflicts.check(id, &written)?;
+                    self.conflicts
+                        .lock()
+                        .map_err(|_| OQLError::generic("conflict log lock poisoned"))?
+                        .check(id, &written)?;
                 }
                 let lsn = state.committed_lsn.checked_add(1).ok_or_else(|| {
                     OQLError::storage_error("commit sequence number space exhausted", None)
                 })?;
+                step.lap(Part::Keys);
                 let mutations = Self::plan_mutations(&state, operations, &reserved)?;
+                step.lap(Part::Plan);
                 let batch = WalBatch { lsn, mutations };
                 let decoded = Self::validate_batch(&state, &batch)?;
+                step.lap(Part::Validate);
                 let payload = bincode::serialize(&batch).map_err(|e| {
                     OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
                 })?;
@@ -3988,13 +4045,21 @@ impl RustStore {
                         None,
                     ));
                 }
+                step.lap(Part::Encode);
                 self.append_frame_at(&wal, lsn, &payload)?;
+                step.lap(Part::Append);
                 Self::apply_batch(&mut state, batch, decoded)
                     .expect("a validated logged batch must remain applicable");
-                if let Some(id) = transaction {
-                    state.conflicts.open.remove(&id);
+                step.lap(Part::Apply);
+                // Only commits change what is noted, and they come one at
+                // a time, so nothing was noted since the check above.
+                if let Ok(mut conflicts) = self.conflicts.lock() {
+                    if let Some(id) = transaction {
+                        conflicts.open.remove(&id);
+                    }
+                    conflicts.committed(lsn, written);
                 }
-                state.conflicts.committed(lsn, written);
+                step.lap(Part::Record);
                 Ok(lsn)
             })();
             if let Ok(lsn) = res {
@@ -4002,6 +4067,9 @@ impl RustStore {
             }
             outcomes.push((done, res));
         }
+        self.memory_short.store(state.tight(), Ordering::Release);
+        drop(state);
+        held.lap(Part::Hold);
 
         (outcomes, max_lsn)
     }
@@ -4009,6 +4077,21 @@ impl RustStore {
     /// Whether a memory budget is set and the log has grown to several
     /// times the size at which a checkpoint is due.
     fn checkpoints_are_behind(&self) -> OQLResult<bool> {
+        // Asked after every commit, so the state is read only by a store
+        // short of memory, and then only once the log is past the size at
+        // which a checkpoint is due.
+        if !self.memory_short.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let policy = self
+            .auto_checkpoint_policy
+            .lock()
+            .map_err(|_| OQLError::generic("checkpoint policy lock poisoned"))?
+            .when_memory_is_short(true);
+        let wal_bytes = self.wal_written_len.load(Ordering::Acquire);
+        if policy.wal_bytes == 0 || wal_bytes < policy.wal_bytes {
+            return Ok(false);
+        }
         let (bounded, budget) = {
             let state = self.read_state()
                 .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
@@ -4023,14 +4106,6 @@ impl RustStore {
         if !bounded {
             return Ok(false);
         }
-        let policy = *self
-            .auto_checkpoint_policy
-            .lock()
-            .map_err(|_| OQLError::generic("checkpoint policy lock poisoned"))?;
-        if policy.wal_bytes == 0 {
-            return Ok(false);
-        }
-        let wal_bytes = self.wal_written_len.load(Ordering::Acquire);
         // A checkpoint is due at the policy's size, and one that is a
         // compaction can take a while. The writer goes on meanwhile, up
         // to a sixteenth of the memory budget in log: what that log holds
@@ -4046,14 +4121,11 @@ impl RustStore {
     /// Return once frame `lsn` is on disk.
     ///
     /// The first committer to arrive syncs; the others wait for it, and are
-    /// done if its sync covered their frame. Before syncing it gives
-    /// commits already under way a moment to write their frames, which is
-    /// what lets many commits share one sync. A commit with no company
-    /// syncs at once.
+    /// done if its sync covered their frame. It syncs at once: the commits
+    /// that write their frames while a sync runs share the next one, so
+    /// the busier the store, the more commits each sync covers, and a sync
+    /// is never put off to wait for company.
     fn sync_through(&self, lsn: u64) -> OQLResult<()> {
-        /// The longest a sync is put off for commits already under way.
-        const GATHER: Duration = Duration::from_micros(1_500);
-
         let lost = || OQLError::generic("durability lock poisoned");
         let mut durability = self.durability.lock().map_err(|_| lost())?;
         loop {
@@ -4073,12 +4145,7 @@ impl RustStore {
             durability.syncing = true;
             drop(durability);
 
-            let gathering = Instant::now();
-            while self.commits_in_flight.load(Ordering::Acquire) > 0
-                && gathering.elapsed() < GATHER
-            {
-                thread::yield_now();
-            }
+            let mut flushing = commit_trace::start();
             let sink = self
                 .wal_sink
                 .lock()
@@ -4128,6 +4195,8 @@ impl RustStore {
                     Ok(through)
                 });
             drop(shipping);
+            flushing.lap(Part::Flush);
+            commit_trace::flushed();
 
             durability = self.durability.lock().map_err(|_| lost())?;
             durability.syncing = false;
@@ -6254,10 +6323,11 @@ impl StoreCore {
         {
             return Ok(true);
         }
-        let policy = *self
+        let policy = self
             .auto_checkpoint_policy
             .lock()
-            .map_err(|_| OQLError::generic("checkpoint policy lock poisoned"))?;
+            .map_err(|_| OQLError::generic("checkpoint policy lock poisoned"))?
+            .when_memory_is_short(self.memory_short.load(Ordering::Acquire));
         if !policy.enabled() {
             return Ok(false);
         }
@@ -6353,15 +6423,13 @@ impl RustStore {
     /// work computed from a value someone else has since replaced is never
     /// applied. It is not checked for documents it only read.
     pub fn begin_transaction(&self) -> OQLResult<u64> {
+        let mut timer = commit_trace::start();
         let id = self.next_transaction_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            let began_after = state.committed_lsn;
-            state.conflicts.open.insert(id, began_after);
-        }
+        self.conflicts
+            .lock()
+            .map_err(|_| OQLError::generic("conflict log lock poisoned"))?
+            .begin(id);
+        timer.lap(Part::Begin);
         self.transactions
             .lock()
             .map_err(|_| OQLError::generic("transaction lock poisoned"))?
@@ -6465,11 +6533,12 @@ impl RustStore {
     }
 
     fn close_transaction(&self, id: u64) -> OQLResult<()> {
-        self.state
-            .write()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .conflicts
+        let mut timer = commit_trace::start();
+        self.conflicts
+            .lock()
+            .map_err(|_| OQLError::generic("conflict log lock poisoned"))?
             .close(id);
+        timer.lap(Part::Close);
         Ok(())
     }
 
@@ -16496,6 +16565,32 @@ fn storage_io(action: &str, path: &Path, error: std::io::Error) -> OQLError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transaction_conflicts_only_with_commits_made_after_it_began() {
+        let wrote = |id: &str| WrittenKeys {
+            everything: false,
+            documents: [("orders".to_string(), id.to_string())].into_iter().collect(),
+        };
+        let mut log = ConflictLog::default();
+        // With no transaction open a commit is not kept, only counted.
+        log.committed(7, wrote("a"));
+        assert!(log.recent.is_empty());
+
+        log.begin(1);
+        assert!(log.check(1, &wrote("a")).is_ok(), "commit 7 was made before it began");
+        log.committed(8, wrote("a"));
+        log.begin(2);
+        assert!(log.check(1, &wrote("a")).unwrap_err().is_transaction_conflict());
+        assert!(log.check(1, &wrote("b")).is_ok());
+        assert!(log.check(2, &wrote("a")).is_ok(), "commit 8 was made before it began");
+
+        // What is kept goes when the transactions it was kept for close.
+        log.close(1);
+        assert!(log.recent.is_empty());
+        log.close(2);
+        assert!(log.check(2, &wrote("a")).is_err(), "a closed transaction is not open");
+    }
 
     #[test]
     fn only_the_fields_that_changed_give_reverse_keys() {

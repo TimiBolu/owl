@@ -95,6 +95,12 @@ enum Command {
         /// A MongoDB server to load beside them, on this machine.
         #[arg(long)]
         mongodb: Option<String>,
+        /// Run only these mixes, by the names the table gives them.
+        #[arg(long, value_delimiter = ',')]
+        mixes: Vec<String>,
+        /// Time only these servers, by the names the table gives them.
+        #[arg(long, value_delimiter = ',')]
+        servers: Vec<String>,
     },
     /// Report Owl's memory at each stage of loading, checkpointing,
     /// reopening and querying a dataset. SQLite is not involved.
@@ -138,8 +144,8 @@ fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
         Command::Wire { orders, samples, postgres } => wire(orders, samples, &postgres),
-        Command::Load { orders, clients, seconds, pause, postgres, mongodb } => {
-            load_test(orders, &clients, (seconds, pause), &postgres, mongodb.as_deref())
+        Command::Load { orders, clients, seconds, pause, postgres, mongodb, mixes, servers } => {
+            load_test(orders, &clients, (seconds, pause), &postgres, mongodb.as_deref(), (&mixes, &servers))
         }
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
@@ -264,7 +270,14 @@ const POSTGRES_QUERIES: [(&str, &str); 3] = [
     ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
 ];
 
-fn load_test(orders: usize, clients: &[usize], timing: (u64, u64), connection: &str, mongodb: Option<&str>) -> Result<()> {
+fn load_test(
+    orders: usize,
+    clients: &[usize],
+    timing: (u64, u64),
+    connection: &str,
+    mongodb: Option<&str>,
+    only: (&[String], &[String]),
+) -> Result<()> {
     // SQLite counts its memory under one lock, which many connections queue
     // for. It can only be turned off before the library is first used.
     // SAFETY: nothing has opened a database or started a thread yet.
@@ -293,7 +306,7 @@ fn load_test(orders: usize, clients: &[usize], timing: (u64, u64), connection: &
         storefront::mongo::Mongo::connect(uri, true)?.load(&data).context("loading MongoDB")?;
     }
     println!("{} rows loaded into each engine ({orders} orders)", data.rows());
-    storefront::load::measure(&path, &data, &postgres, connection, mongodb, &embedded_path, clients, timing)
+    storefront::load::measure(&path, &data, &postgres, connection, mongodb, &embedded_path, clients, timing, only)
 }
 
 fn wire(orders: usize, samples: usize, connection: &str) -> Result<()> {

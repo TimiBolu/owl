@@ -7,6 +7,7 @@
 mod arena;
 mod backup;
 mod btree;
+mod commit_trace;
 mod checkpoint;
 mod column_segment;
 mod cow;

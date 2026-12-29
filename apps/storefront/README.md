@@ -104,7 +104,13 @@ is placed with two lines and only an order the test placed is removed. Before
 any mix, one order is placed in every database, read back and removed. Beside throughput it reports the machine's processor time a request, which
 is the client's with the server's, and the bytes and flushes the disks were sent
 for each write. `--pause` rests before each cell, and the last column counts
-the times the processor slowed itself for heat during it.
+the times the processor slowed itself for heat during it. `--mixes` and
+`--servers` run only the mixes and servers named, as the table names them.
+
+To see where Owl's commits spend their time during a run, set
+`OWL_COMMIT_TRACE` to a file before starting it and give that file to
+`tools/commit_trace/report.py` afterwards. The server the test starts writes its
+running totals there; nothing is timed without the variable.
 
 To keep a run's figures over time, with charts, give its outputs to
 `tools/bench_history/history.py add --label "what changed" run1.out run2.out`,
