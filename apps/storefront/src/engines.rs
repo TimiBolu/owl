@@ -497,6 +497,14 @@ impl Postgres {
         Ok(())
     }
 
+    /// Run statements that answer nothing.
+    pub fn execute(&self, statements: &str) -> Result<()> {
+        for statement in statements.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
+            self.client.borrow_mut().batch_execute(statement)?;
+        }
+        Ok(())
+    }
+
     /// Give the planner its statistics, as any deployment would.
     pub fn analyze(&self) -> Result<()> {
         Ok(self.client.borrow_mut().batch_execute("ANALYZE")?)

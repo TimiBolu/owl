@@ -93,6 +93,23 @@ reads must answer as Owl does.
 
 Run it natively: a virtual machine or a forwarded port is timed along with it.
 
+## The load test
+
+`load` also loads SQLite, in the load test's own process, with a connection a
+client, writes queued and its memory statistics off, which otherwise have the
+connections wait on one lock. SQLite and PostgreSQL get indexes that hold all the
+two lists show. The mixes are reads only, one request in ten a write, writes
+only, and orders placed and removed. A write changes an order's status; an order
+is placed with two lines and only an order the test placed is removed. Before
+any mix, one order is placed in every database, read back and removed. Beside throughput it reports the machine's processor time a request, which
+is the client's with the server's, and the bytes and flushes the disks were sent
+for each write. `--pause` rests before each cell, and the last column counts
+the times the processor slowed itself for heat during it.
+
+To keep a run's figures over time, with charts, give its outputs to
+`tools/bench_history/history.py add --label "what changed" run1.out run2.out`,
+which writes to `docs/benchmarks/`.
+
 ## Results
 
 Run on 2026-12-26 on an 8-core Linux machine (i7-1185G7, 30 GiB), at 100,000

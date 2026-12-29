@@ -85,6 +85,10 @@ enum Command {
         /// Measured seconds for each cell, after two of warm-up.
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+        /// Seconds of rest before each cell, so that a machine that slows as
+        /// it warms does not charge one cell for the heat of the last.
+        #[arg(long, default_value_t = 0)]
+        pause: u64,
         /// The PostgreSQL server, on this machine.
         #[arg(long)]
         postgres: String,
@@ -134,8 +138,8 @@ fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Check { orders, postgres } => check(orders, postgres.as_deref()),
         Command::Wire { orders, samples, postgres } => wire(orders, samples, &postgres),
-        Command::Load { orders, clients, seconds, postgres, mongodb } => {
-            load_test(orders, &clients, seconds, &postgres, mongodb.as_deref())
+        Command::Load { orders, clients, seconds, pause, postgres, mongodb } => {
+            load_test(orders, &clients, (seconds, pause), &postgres, mongodb.as_deref())
         }
         Command::Memory { orders } => memory(orders),
         Command::Time { orders, spin, queries } => {
@@ -260,7 +264,12 @@ const POSTGRES_QUERIES: [(&str, &str); 3] = [
     ("q12_category_tree", include_str!("../queries/q12_category_tree.pg.sql")),
 ];
 
-fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str, mongodb: Option<&str>) -> Result<()> {
+fn load_test(orders: usize, clients: &[usize], timing: (u64, u64), connection: &str, mongodb: Option<&str>) -> Result<()> {
+    // SQLite counts its memory under one lock, which many connections queue
+    // for. It can only be turned off before the library is first used.
+    // SAFETY: nothing has opened a database or started a thread yet.
+    let set = unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
+    anyhow::ensure!(set == rusqlite::ffi::SQLITE_OK, "SQLite was already in use");
     let data = data::generate(orders);
     let directory = storefront::scratch()?;
     let path = directory.path().join("storefront.owl");
@@ -272,11 +281,19 @@ fn load_test(orders: usize, clients: &[usize], seconds: u64, connection: &str, m
     let postgres =
         Postgres::open(connection, "owl_check_storefront", include_str!("../schema.sql"))?;
     postgres.load(&data).context("loading PostgreSQL")?;
+    postgres.execute(storefront::load::LIST_INDEXES)?;
+    postgres.execute("VACUUM ANALYZE")?;
+    let embedded_path = directory.path().join("storefront.sqlite");
+    let mut embedded = Sqlite::open(&embedded_path)?;
+    embedded.load(&data).context("loading SQLite")?;
+    embedded.connection().execute_batch(storefront::load::LIST_INDEXES)?;
+    embedded.connection().execute_batch("ANALYZE")?;
+    drop(embedded);
     if let Some(uri) = mongodb {
         storefront::mongo::Mongo::connect(uri, true)?.load(&data).context("loading MongoDB")?;
     }
     println!("{} rows loaded into each engine ({orders} orders)", data.rows());
-    storefront::load::measure(&path, &data, &postgres, connection, mongodb, clients, seconds)
+    storefront::load::measure(&path, &data, &postgres, connection, mongodb, &embedded_path, clients, timing)
 }
 
 fn wire(orders: usize, samples: usize, connection: &str) -> Result<()> {

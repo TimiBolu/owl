@@ -162,13 +162,34 @@ impl Mongo {
                     .collection("orders")
                     .update_one(doc! { "_id": params[0] }, doc! { "$set": { "status": params[1] } })
                     .await?;
-                anyhow::ensure!(changed.modified_count == 1, "updated {}", changed.modified_count);
+                anyhow::ensure!(changed.matched_count == 1, "updated {}", changed.matched_count);
             } else {
                 let mut rows = self.read(statement, params).await?;
                 while rows.advance().await? {}
             }
             Ok(())
         })
+    }
+
+    /// Place an order: one document with its lines and what it is shown with.
+    /// `params` are the order's id, customer, status, time and two products,
+    /// `copies` the buyer's name and country and the two products' names.
+    pub fn place(&self, params: &[&str], copies: &[&str]) -> Result<()> {
+        let items = vec![
+            doc! { "product": params[4], "name": copies[2], "qty": 1_i64, "price": 10.0 },
+            doc! { "product": params[5], "name": copies[3], "qty": 2_i64, "price": 10.25 },
+        ];
+        let order = doc! { "_id": params[0], "customer": params[1], "buyer": copies[0], "country": copies[1],
+                           "status": params[2], "placed": params[3], "total": 30.5, "items": items };
+        self.runtime.block_on(async { self.collection("orders").insert_one(order).await })?;
+        Ok(())
+    }
+
+    /// Remove an order, and the lines in it.
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let removed = self.runtime.block_on(async { self.collection("orders").delete_one(doc! { "_id": id }).await })?;
+        anyhow::ensure!(removed.deleted_count == 1, "removed {}", removed.deleted_count);
+        Ok(())
     }
 
     /// The rows of a read, as JSON, its `_id` under the name the others use.
