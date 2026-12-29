@@ -5,7 +5,7 @@ import type { About, Answer, Loading, Stopped } from "../lib/owl";
 import { SAMPLES, SHOP, SHOP_VECTORS } from "../lib/playShop";
 import { GITHUB_URL } from "../lib/seo";
 import { usePerch } from "../lib/usePerch";
-import { Owl } from "./Hero";
+import { Owl, Sculpture, Valley } from "./Depth";
 import { PlayData } from "./PlayData";
 import { PlayLoad } from "./PlayLoad";
 import { Footer, InkFilters } from "./Sections";
@@ -329,6 +329,8 @@ export function Playground() {
       <PlayHud />
       <main id="top">
         <section className="hero play-hero">
+          <Valley />
+          <Sculpture of="machine" />
           <h1 className="cut">
             <span className="cut-line l1">Ask it</span>
             <span className="cut-line l2">yourself.</span>

@@ -11,7 +11,7 @@ export function Language() {
           Use them on everything.
         </h2>
         <p className="sub">
-          Seven short chapters, from describing your data to questions that are hard in SQL. Every one runs on the
+          Nine short chapters, from describing your data to questions that are hard in SQL. Every one runs on the
           same six orders, and every answer shown came from a real Owl server.
         </p>
         <Tour />

@@ -34,7 +34,7 @@ export const Route = createFileRoute("/")({
       { property: "og:description", content: SHARE_DESCRIPTION },
       { property: "og:image", content: OG_IMAGE.url },
       { property: "og:image:secure_url", content: OG_IMAGE.url },
-      { property: "og:image:type", content: "image/png" },
+      { property: "og:image:type", content: "image/jpeg" },
       { property: "og:image:width", content: String(OG_IMAGE.width) },
       { property: "og:image:height", content: String(OG_IMAGE.height) },
       { property: "og:image:alt", content: OG_IMAGE.alt },

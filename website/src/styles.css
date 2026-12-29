@@ -68,8 +68,7 @@ code, pre, kbd { font-family: var(--mono); }
   display: flex; flex-direction: column; align-items: center;
   padding: clamp(96px, 11svh, 120px) 20px 0; text-align: center; overflow: hidden;
 }
-.hills { position: absolute; left: 0; right: 0; bottom: 0; width: 100%; height: 62%; }
-.hero > *:not(.hills) { position: relative; }
+.hero > * { position: relative; }
 
 .cut {
   margin: 0; display: flex; flex-direction: column; align-items: center;
@@ -120,16 +119,6 @@ code, pre, kbd { font-family: var(--mono); }
 
 .perch { margin-top: auto; padding-top: 24px; margin-bottom: -6px; width: 100%; display: flex; justify-content: center; }
 .owl { width: clamp(150px, min(18vw, 21svh), 240px); overflow: visible; display: block; }
-.owl .ink { fill: var(--ink); }
-.owl .branch { fill: none; stroke: var(--ink); stroke-width: 9; stroke-linecap: round; }
-.owl .twig { fill: none; stroke: var(--ink); stroke-width: 5; stroke-linecap: round; }
-.owl .feather { fill: none; stroke: var(--paper); stroke-width: 2.5; stroke-linecap: round; opacity: .4; }
-.owl .eye circle { fill: var(--paper-2); }
-.owl .eye .pupil { fill: var(--ink); }
-.owl .eye { transform-box: fill-box; transform-origin: center; transition: transform .09s; }
-.owl.blink .eye { transform: scaleY(.08); }
-.owl .beak { fill: var(--tape); }
-.owl .feet { stroke: var(--tape); stroke-width: 5; stroke-linecap: round; }
 
 /* ---------- Scroll sentence ---------- */
 .say { padding: 22vh 20px; }
@@ -261,7 +250,7 @@ h3 { margin: 0 0 10px; font: 800 21px/1.2 var(--body); }
 
 /* ---------- Hand-drawn ink ---------- */
 .cut-line { filter: url(#rough); }
-.hills, .stamp { filter: url(#rough-fine); }
+.stamp { filter: url(#rough-fine); }
 .night-eyes { filter: none; }
 
 /* ---------- Hero graph ---------- */
