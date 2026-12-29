@@ -312,11 +312,30 @@ pub struct BTreeIndex {
     inner: RwLock<BTreeIndexInner>,
 }
 
+/// What the index holds in memory under one key.
+#[derive(Default)]
+struct Held {
+    /// The key's objects. None means the key is gone: whatever the
+    /// checkpoint beneath holds under it no longer counts.
+    postings: Postings,
+    /// Whether this changed since the last checkpoint took what had.
+    dirty: bool,
+}
+
+impl Held {
+    fn clean(postings: Postings) -> Self {
+        Self { postings, dirty: false }
+    }
+}
+
 #[derive(Default)]
 struct BTreeIndexInner {
-    entries: BTreeMap<Vec<u8>, Postings>,
-    tombstones: BTreeSet<Vec<u8>>,
-    dirty: BTreeSet<Vec<u8>>,
+    /// Every key touched since the checkpoint beneath, the ones since
+    /// removed among them. Kept in the one map, so that a write goes down
+    /// one tree and holds one copy of its key.
+    entries: BTreeMap<Vec<u8>, Held>,
+    /// How many entries are dirty.
+    dirty: usize,
     base: Option<Arc<dyn OrderedIndexBase>>,
     /// Empty for every index but the reverse reference index.
     maps: Vec<FieldMap>,
@@ -324,14 +343,20 @@ struct BTreeIndexInner {
 
 impl BTreeIndexInner {
     /// Keep any map of this key's field in step with a change to it.
-    fn map_changed(&mut self, key: &[u8], value: ObjRef, added: bool) {
-        if self.maps.is_empty() {
+    fn map_changed_if_new(maps: &mut [FieldMap], key: &[u8], held: &Held, value: ObjRef) {
+        if !maps.is_empty() && !held.postings.contains(&value) {
+            Self::map_changed(maps, key, value, true);
+        }
+    }
+
+    fn map_changed(maps: &mut [FieldMap], key: &[u8], value: ObjRef, added: bool) {
+        if maps.is_empty() {
             return;
         }
         let Some((collection, target, field)) = referrer_key(key) else {
             return;
         };
-        for held in &mut self.maps {
+        for held in maps {
             if held.collection != collection || *held.field != *field {
                 continue;
             }
@@ -358,25 +383,24 @@ impl BTreeIndexInner {
         visitor: &mut dyn FnMut(&[u8], ObjRef),
     ) -> Result<(), String> {
         // The entries in memory are newer than the checkpoint beneath them:
-        // a key held here replaces the checkpointed one, and a tombstone
-        // removes it. The two are walked together, in key order.
+        // a key held here replaces the checkpointed one, and one held with
+        // no objects removes it. The two are walked together, in key order.
         let mut newer = self
             .entries
             .range((start.clone(), end.clone()))
             .peekable();
         if let Some(base) = &self.base {
             base.visit_range(start, end, &mut |key, postings| {
-                while let Some((newer_key, newer_postings)) =
+                while let Some((newer_key, newer_held)) =
                     newer.next_if(|(newer_key, _)| newer_key.as_slice() < key)
                 {
-                    for object_ref in newer_postings {
+                    for object_ref in &newer_held.postings {
                         visitor(newer_key, *object_ref);
                     }
                 }
                 if newer
                     .peek()
                     .is_some_and(|(newer_key, _)| newer_key.as_slice() == key)
-                    || self.tombstones.contains(key)
                 {
                     return;
                 }
@@ -385,8 +409,8 @@ impl BTreeIndexInner {
                 }
             })?;
         }
-        for (key, postings) in newer {
-            for object_ref in postings {
+        for (key, held) in newer {
+            for object_ref in &held.postings {
                 visitor(key, *object_ref);
             }
         }
@@ -459,9 +483,7 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
-        let dirty = inner.dirty.clone();
-        inner.entries.retain(|key, _| dirty.contains(key));
-        inner.tombstones.retain(|key| dirty.contains(key));
+        inner.entries.retain(|_, held| held.dirty);
         // The maps stay: a checkpoint moves the postings and does not
         // change them.
         inner.base = Some(base);
@@ -552,11 +574,9 @@ impl BTreeIndex {
         let bytes: usize = inner
             .entries
             .iter()
-            .map(|(key, held)| entry(key) + std::mem::size_of::<Postings>() + postings(held))
-            .sum::<usize>()
-            + inner.tombstones.iter().map(entry).sum::<usize>()
-            + inner.dirty.iter().map(entry).sum::<usize>();
-        (inner.entries.len() + inner.tombstones.len() + inner.dirty.len(), bytes)
+            .map(|(key, held)| entry(key) + std::mem::size_of::<Held>() + postings(&held.postings))
+            .sum::<usize>();
+        (inner.entries.len(), bytes)
     }
 
     pub(crate) fn clear_overlay(&self) -> Result<(), String> {
@@ -565,8 +585,7 @@ impl BTreeIndex {
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
         inner.entries.clear();
-        inner.tombstones.clear();
-        inner.dirty.clear();
+        inner.dirty = 0;
         inner.maps.clear();
         Ok(())
     }
@@ -581,16 +600,10 @@ impl BTreeIndex {
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
         inner.maps.clear();
-        inner.entries.remove(&key);
-        inner.tombstones.remove(&key);
-        match postings {
-            Some(postings) => {
-                inner.entries.insert(key, postings.into_iter().collect());
-            }
-            None => {
-                inner.tombstones.insert(key);
-            }
-        }
+        // Whether the key had changed since the last checkpoint is not
+        // changed by this.
+        let held = inner.entries.entry(key).or_default();
+        held.postings = postings.unwrap_or_default().into_iter().collect();
         Ok(())
     }
 
@@ -603,19 +616,15 @@ impl BTreeIndex {
                 .inner
                 .read()
                 .map_err(|_| "B-tree read lock poisoned".to_string())?;
-            let mut overlays = inner
+            let overlays = inner
                 .entries
                 .iter()
-                .map(|(key, postings)| {
-                    (
-                        key.clone(),
-                        Some(postings.iter().copied().collect::<Vec<_>>()),
-                    )
+                .map(|(key, held)| {
+                    let now = (!held.postings.is_empty())
+                        .then(|| held.postings.iter().copied().collect::<Vec<_>>());
+                    (key.clone(), now)
                 })
                 .collect::<BTreeMap<_, _>>();
-            for key in &inner.tombstones {
-                overlays.insert(key.clone(), None);
-            }
             (inner.base.clone(), overlays)
         };
         let mut overlays = overlays.into_iter().peekable();
@@ -648,7 +657,7 @@ impl BTreeIndex {
     /// Whether the index answers from pages with nothing laid over them.
     pub(crate) fn is_base_alone(&self) -> bool {
         self.inner.read().is_ok_and(|inner| {
-            inner.base.is_some() && inner.entries.is_empty() && inner.tombstones.is_empty()
+            inner.base.is_some() && inner.entries.is_empty()
         })
     }
 
@@ -664,14 +673,11 @@ impl BTreeIndex {
                 .inner
                 .read()
                 .map_err(|_| "B-tree read lock poisoned".to_string())?;
-            let mut overlays = inner
+            let overlays = inner
                 .entries
                 .iter()
-                .map(|(key, postings)| (key.clone(), postings.iter().copied().collect::<Vec<_>>()))
+                .map(|(key, held)| (key.clone(), held.postings.iter().copied().collect::<Vec<_>>()))
                 .collect::<BTreeMap<_, _>>();
-            for key in &inner.tombstones {
-                overlays.insert(key.clone(), Vec::new());
-            }
             (inner.base.clone(), overlays)
         };
         for (key, now) in overlays {
@@ -689,26 +695,34 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
-        let BTreeIndexInner { entries, tombstones, base, .. } = &mut *inner;
-        let postings = match entries.entry(key.clone()) {
-            Entry::Occupied(held) => held.into_mut(),
+        let BTreeIndexInner { entries, dirty, base, maps } = &mut *inner;
+        let place = match entries.entry(key) {
+            // Held already, if only as a key that is gone.
+            Entry::Occupied(place) => place,
             // A key first touched since the checkpoint starts from what the
             // checkpoint holds for it.
             Entry::Vacant(place) => {
                 let held = match base {
-                    Some(base) if !tombstones.contains(&key) => base.search_key(&key)?,
-                    _ => Vec::new(),
+                    Some(base) => base.search_key(place.key())?,
+                    None => Vec::new(),
                 };
-                place.insert(held.into_iter().collect())
+                place.insert_entry(Held::clean(held.into_iter().collect()))
             }
         };
-        tombstones.remove(&key);
-        if unique && !postings.is_empty() && !postings.contains(&value) {
-            return Err("unique index key already belongs to another object".to_string());
+        let key = place.key().as_slice();
+        Self::unique_or_same(place.get(), value, unique)?;
+        // The key is read for the maps before the entry is changed.
+        BTreeIndexInner::map_changed_if_new(maps, key, place.get(), value);
+        let held = place.into_mut();
+        if held.postings.insert(value) && !std::mem::replace(&mut held.dirty, true) {
+            *dirty += 1;
         }
-        if postings.insert(value) {
-            inner.map_changed(&key, value, true);
-            inner.dirty.insert(key);
+        Ok(())
+    }
+
+    fn unique_or_same(held: &Held, value: ObjRef, unique: bool) -> Result<(), String> {
+        if unique && !held.postings.is_empty() && !held.postings.contains(&value) {
+            return Err("unique index key already belongs to another object".to_string());
         }
         Ok(())
     }
@@ -718,11 +732,8 @@ impl BTreeIndex {
             .inner
             .read()
             .map_err(|_| "B-tree read lock poisoned".to_string())?;
-        if let Some(postings) = inner.entries.get(key) {
-            return Ok(postings.iter().copied().collect());
-        }
-        if inner.tombstones.contains(key) {
-            return Ok(Vec::new());
+        if let Some(held) = inner.entries.get(key) {
+            return Ok(held.postings.iter().copied().collect());
         }
         inner
             .base
@@ -736,30 +747,29 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
-        if !inner.entries.contains_key(key) && !inner.tombstones.contains(key) {
-            let base_postings = inner
-                .base
-                .as_ref()
-                .map(|base| base.search_key(key))
-                .transpose()?
-                .unwrap_or_default();
-            if !base_postings.is_empty() {
-                inner
-                    .entries
-                    .insert(key.to_vec(), base_postings.into_iter().collect());
+        let BTreeIndexInner { entries, dirty, base, maps } = &mut *inner;
+        if !entries.contains_key(key) {
+            // A key first touched since the checkpoint starts from what the
+            // checkpoint holds for it, and is not held if that is nothing.
+            let Some(base) = base else {
+                return Ok(false);
+            };
+            let below = base.search_key(key)?;
+            if below.is_empty() {
+                return Ok(false);
             }
+            entries.insert(key.to_vec(), Held::clean(below.into_iter().collect()));
         }
-        let Some(postings) = inner.entries.get_mut(key) else {
+        let Some(held) = entries.get_mut(key) else {
             return Ok(false);
         };
-        let removed = postings.remove(&value);
-        if postings.is_empty() {
-            inner.entries.remove(key);
-            inner.tombstones.insert(key.to_vec());
-        }
+        // Left with no objects, the entry stays to say the key is gone.
+        let removed = held.postings.remove(&value);
         if removed {
-            inner.map_changed(key, value, false);
-            inner.dirty.insert(key.to_vec());
+            if !std::mem::replace(&mut held.dirty, true) {
+                *dirty += 1;
+            }
+            BTreeIndexInner::map_changed(maps, key, value, false);
         }
         Ok(removed)
     }
@@ -888,7 +898,7 @@ impl BTreeIndex {
             .read()
             .map_err(|_| "B-tree read lock poisoned".to_string())?;
         let range = inner.entries.range((start.clone(), end.clone()));
-        let range: Box<dyn Iterator<Item = (&Vec<u8>, &Postings)>> = if descending {
+        let range: Box<dyn Iterator<Item = (&Vec<u8>, &Held)>> = if descending {
             Box::new(range.rev())
         } else {
             Box::new(range)
@@ -924,19 +934,21 @@ impl BTreeIndex {
             let before = page.len();
             for (key, postings) in &entries {
                 while page.len() < wanted {
-                    let Some((mine, held_postings)) = memory
+                    let Some((mine, mine_held)) = memory
                         .next_if(|(mine, _)| if descending { *mine > key } else { *mine < key })
                     else {
                         break;
                     };
-                    held(&mut page, mine, held_postings);
+                    held(&mut page, mine, &mine_held.postings);
                 }
                 if page.len() >= wanted {
                     break;
                 }
-                if let Some((mine, held_postings)) = memory.next_if(|(mine, _)| *mine == key) {
-                    held(&mut page, mine, held_postings);
-                } else if !inner.tombstones.contains(key) {
+                // Held in memory, the key is as it is there: with no
+                // objects if it is gone.
+                if let Some((mine, mine_held)) = memory.next_if(|(mine, _)| *mine == key) {
+                    held(&mut page, mine, &mine_held.postings);
+                } else {
                     Self::give(&mut page, key, postings.iter(), after, take, descending);
                 }
             }
@@ -967,7 +979,7 @@ impl BTreeIndex {
                         if page.len() >= wanted {
                             break;
                         }
-                        held(&mut page, mine, held_postings);
+                        held(&mut page, mine, &held_postings.postings);
                     }
                     break;
                 }
@@ -1054,7 +1066,7 @@ impl BTreeIndex {
                 .inner
                 .read()
                 .map_err(|_| "B-tree read lock poisoned".to_string())?;
-            (inner.entries.is_empty() && inner.tombstones.is_empty())
+            inner.entries.is_empty()
                 .then(|| inner.base.clone())
                 .flatten()
         };
@@ -1128,8 +1140,8 @@ impl BTreeIndex {
                 };
                 let range = inner.entries.range((start, end));
                 if descending {
-                    'keys: for (key, postings) in range.rev() {
-                        for object_ref in postings.iter().rev().copied() {
+                    'keys: for (key, held) in range.rev() {
+                        for object_ref in held.postings.iter().rev().copied() {
                             if page.len() >= wanted {
                                 break 'keys;
                             }
@@ -1139,8 +1151,8 @@ impl BTreeIndex {
                         }
                     }
                 } else {
-                    'keys: for (key, postings) in range {
-                        for object_ref in postings.iter().copied() {
+                    'keys: for (key, held) in range {
+                        for object_ref in held.postings.iter().copied() {
                             if page.len() >= wanted {
                                 break 'keys;
                             }
@@ -1256,7 +1268,7 @@ impl BTreeIndex {
             let (mut given, mut lost) = (0usize, 0usize);
             for (at, (key, postings)) in entries.iter().enumerate() {
                 given += postings.len();
-                if inner.tombstones.contains(key) {
+                if inner.entries.get(key).is_some_and(|held| held.postings.is_empty()) {
                     lost += postings.len();
                     removed.push(at);
                 }
@@ -1267,9 +1279,14 @@ impl BTreeIndex {
             extra = lost.max(extra.saturating_mul(2));
         };
         let local: Vec<_> = {
-            let range = inner.entries.range((start, end));
+            // Keys that are gone are not among what is held: they only
+            // take keys out of what the checkpoint gave, above.
+            let range = inner
+                .entries
+                .range((start, end))
+                .filter(|(_, held)| !held.postings.is_empty());
             let take = base_limit.unwrap_or(usize::MAX);
-            let copy = |(key, postings): (&Vec<u8>, &Postings)| (key.clone(), postings.clone());
+            let copy = |(key, held): (&Vec<u8>, &Held)| (key.clone(), held.postings.clone());
             match descending {
                 true => range.rev().take(take).map(copy).collect(),
                 false => range.take(take).map(copy).collect(),
@@ -1315,25 +1332,30 @@ impl BTreeIndex {
             .inner
             .write()
             .map_err(|_| "B-tree write lock poisoned".to_string())?;
-        let dirty = std::mem::take(&mut inner.dirty);
-        Ok(dirty
-            .into_iter()
-            .map(|key| {
-                let postings = inner
-                    .entries
-                    .get(&key)
-                    .map(|postings| postings.iter().copied().collect());
-                (key, postings)
-            })
-            .collect())
+        let mut delta = Vec::with_capacity(std::mem::take(&mut inner.dirty));
+        if delta.capacity() == 0 {
+            return Ok(delta);
+        }
+        for (key, held) in &mut inner.entries {
+            if std::mem::take(&mut held.dirty) {
+                let now = (!held.postings.is_empty())
+                    .then(|| held.postings.iter().copied().collect());
+                delta.push((key.clone(), now));
+            }
+        }
+        Ok(delta)
     }
 
     pub(crate) fn mark_clean(&self) -> Result<(), String> {
-        self.inner
+        let mut inner = self
+            .inner
             .write()
-            .map_err(|_| "B-tree write lock poisoned".to_string())?
-            .dirty
-            .clear();
+            .map_err(|_| "B-tree write lock poisoned".to_string())?;
+        if std::mem::take(&mut inner.dirty) > 0 {
+            for held in inner.entries.values_mut() {
+                held.dirty = false;
+            }
+        }
         Ok(())
     }
 
@@ -1343,12 +1365,8 @@ impl BTreeIndex {
             .inner
             .read()
             .map_err(|_| "B-tree read lock poisoned".to_string())?;
-        Ok(inner.dirty.iter().fold(0u64, |total, key| {
-            let posting_bytes = inner
-                .entries
-                .get(key)
-                .map_or(0, |postings| postings.len() as u64 * 8);
-            total.saturating_add(8 + key.len() as u64 + posting_bytes)
+        Ok(inner.entries.iter().filter(|(_, held)| held.dirty).fold(0u64, |total, (key, held)| {
+            total.saturating_add(8 + key.len() as u64 + held.postings.len() as u64 * 8)
         }))
     }
 
@@ -1751,6 +1769,37 @@ mod tests {
             index.range_keys(b"a", b"z").unwrap(),
             vec![base_object, overlay_object]
         );
+    }
+
+    #[test]
+    fn a_key_that_is_gone_is_held_as_gone_and_told_to_the_checkpoint_once() {
+        let index = BTreeIndex::create(0, 0).unwrap();
+        let (one, two) = (ObjRef::from_parts(1, 1, 1), ObjRef::from_parts(1, 2, 1));
+        index.insert_key(b"a".to_vec(), one, false).unwrap();
+        index.insert_key(b"b".to_vec(), two, false).unwrap();
+        assert_eq!(
+            index.take_delta().unwrap(),
+            vec![(b"a".to_vec(), Some(vec![one])), (b"b".to_vec(), Some(vec![two]))]
+        );
+        assert!(index.take_delta().unwrap().is_empty(), "nothing changed since");
+
+        assert!(index.delete_key(b"a", one).unwrap());
+        assert!(!index.delete_key(b"a", one).unwrap(), "it is already gone");
+        assert!(!index.delete_key(b"c", one).unwrap(), "it was never there");
+        assert!(index.search_key(b"a").unwrap().is_empty());
+        assert_eq!(index.range_keys(b"a", b"z").unwrap(), vec![two]);
+        // Putting an object where it already is changes nothing.
+        index.insert_key(b"b".to_vec(), two, false).unwrap();
+        assert_eq!(index.take_delta().unwrap(), vec![(b"a".to_vec(), None)]);
+
+        // A key that is gone can be taken by another object, unique or not.
+        index.insert_key(b"a".to_vec(), two, true).unwrap();
+        assert!(index.insert_key(b"a".to_vec(), one, true).is_err());
+        assert_eq!(index.search_key(b"a").unwrap(), vec![two]);
+        assert_eq!(index.take_delta().unwrap(), vec![(b"a".to_vec(), Some(vec![two]))]);
+        index.delete_key(b"b", two).unwrap();
+        index.mark_clean().unwrap();
+        assert!(index.take_delta().unwrap().is_empty());
     }
 
     #[test]
