@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Regenerates public/og-image.png (the picture shown when the site is shared) and the icon
+# Regenerates public/og-image.jpg (the picture shown when the site is shared) and the icon
 # set. Needs Google Chrome and rsvg-convert (brew install librsvg). Run after `npm install`,
 # since og.html reads the fonts from node_modules.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+WORK="$(mktemp -d)"
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 "$CHROME" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
   --window-size=1200,630 --virtual-time-budget=3000 \
-  --screenshot="$PWD/public/og-image.png" "file://$PWD/scripts/og/og.html" >/dev/null 2>&1
-WORK="$(mktemp -d)"
+  --allow-file-access-from-files --screenshot="$WORK/og.png" "file://$PWD/scripts/og/og.html" >/dev/null 2>&1
+# A photograph-like picture is far smaller as a JPEG, and some apps skip a preview that is too large.
+sips -s format jpeg -s formatOptions 82 "$WORK/og.png" --out public/og-image.jpg >/dev/null
 # App icons: the mark on a full-bleed dark tile, so a round or squircle mask cuts nothing off.
 cat > "$WORK/icon.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#14120f"/><g transform="translate(8 8) scale(0.75)"><circle cx="21" cy="30" r="13" fill="#f4eedd"/><circle cx="43" cy="30" r="13" fill="#f4eedd"/><circle cx="23" cy="31" r="5.5" fill="#14120f"/><circle cx="45" cy="31" r="5.5" fill="#14120f"/><path d="M32 40l-5 7 5 6 5-6z" fill="#f2c230"/></g></svg>

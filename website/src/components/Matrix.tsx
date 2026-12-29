@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import areas from "../lib/matrix.json";
+import { Sculpture, Valley } from "./Depth";
 import { GITHUB_URL } from "../lib/seo";
 import { Footer, InkFilters } from "./Sections";
 
@@ -520,6 +521,8 @@ export function Matrix() {
       <MatrixHud />
       <main id="top">
         <section className="hero mx-hero">
+          <Valley />
+          <Sculpture of="scale" />
           <h1 className="cut">
             <span className="cut-line l1">Can Owl</span>
             <span className="cut-line l2">say that?</span>

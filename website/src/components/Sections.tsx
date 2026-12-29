@@ -1,3 +1,4 @@
+import { Morning } from "./Depth";
 import type { CSSProperties } from "react";
 import { GITHUB_URL, SECTIONS, SPONSOR_URL } from "../lib/seo";
 
@@ -354,6 +355,8 @@ export function Join() {
 /** `home` is where the sections are: nothing on the home page itself, "/" from any other. */
 export function Footer({ home = "" }: { home?: string }) {
   return (
+    <>
+    <Morning />
     <footer className="foot">
       <nav className="foot-nav" aria-label={home ? "Sections of the home page" : "Sections of this page"}>
         {SECTIONS.map(([id, name]) => (
@@ -372,7 +375,8 @@ export function Footer({ home = "" }: { home?: string }) {
         </a>
       </nav>
       <span>owl</span>
-      <span>An object-graph database, written in Rust. MIT licensed. Still awake.</span>
+      <span>An object-graph database, written in Rust. MIT licensed. Asleep until dark.</span>
     </footer>
+    </>
   );
 }

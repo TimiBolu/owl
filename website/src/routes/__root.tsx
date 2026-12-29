@@ -4,6 +4,9 @@ import type { ReactNode } from "react";
 import { SITE_NAME } from "../lib/seo";
 import antonLatin from "../../node_modules/@fontsource/anton/files/anton-latin-400-normal.woff2?url";
 import lexendLatin from "../../node_modules/@fontsource-variable/lexend/files/lexend-latin-wght-normal.woff2?url";
+import { Owl, Valley, useDepth } from "../components/Depth";
+import { InkFilters } from "../components/Sections";
+import depth from "../depth.css?url";
 import styles from "../styles.css?url";
 
 // Runs before first paint. Marks <html class="js"> so styles that hide content until it is
@@ -25,6 +28,7 @@ export const Route = createRootRoute({
       { rel: "preload", href: antonLatin, as: "font", type: "font/woff2", crossOrigin: "anonymous" },
       { rel: "preload", href: lexendLatin, as: "font", type: "font/woff2", crossOrigin: "anonymous" },
       { rel: "stylesheet", href: styles },
+      { rel: "stylesheet", href: depth },
       { rel: "icon", href: "/favicon.ico", sizes: "48x48" },
       { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
       { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
@@ -40,6 +44,8 @@ function NotFound() {
     <main className="lost">
       <title>Page not found — Owl</title>
       <meta name="robots" content="noindex, follow" />
+      <InkFilters />
+      <Valley />
       <h1 className="cut">
         <span className="cut-line l1">Nothing</span>
         <span className="cut-line l2">points here.</span>
@@ -50,11 +56,15 @@ function NotFound() {
           Back to Owl
         </a>
       </div>
+      <div className="perch">
+        <Owl />
+      </div>
     </main>
   );
 }
 
 function RootComponent() {
+  useDepth();
   return (
     <RootDocument>
       <Outlet />
@@ -69,7 +79,7 @@ function RootDocument({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: BOOT_SCRIPT }} />
         <HeadContent />
       </head>
-      <body>
+      <body className="deep">
         {children}
         <Scripts />
       </body>

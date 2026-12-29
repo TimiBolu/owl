@@ -17,7 +17,7 @@ export const SHARE_DESCRIPTION =
   "An object-graph database written in Rust. Follow references instead of writing joins.";
 
 export const OG_IMAGE = {
-  url: `${SITE_URL}/og-image.png`,
+  url: `${SITE_URL}/og-image.jpg`,
   width: 1200,
   height: 630,
   alt: "Owl, an object-graph database. Your data is already a graph. Query it that way.",
@@ -37,7 +37,7 @@ export const MATRIX_DESCRIPTION =
   "What SQL and MongoDB can say, and whether Owl can: every feature marked yes, another way or no. Each yes is an OQL query that a test runs and checks.";
 
 export const SECTIONS = [
-  ["language", "The language", "A seven-chapter tour of OQL, from a schema to recursion and row positions."],
+  ["language", "The language", "A nine-chapter tour of OQL, from a schema to recursion and row positions."],
   ["forms", "Chain and block forms", "The two equivalent ways to write any OQL query, and what a block adds."],
   ["functions", "Functions", "Naming a measure, a rule, a test or a path, and keeping it in the database."],
   ["writing", "Writing data", "Insert, update, upsert and delete, the schema's rules, and transactions."],

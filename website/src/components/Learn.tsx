@@ -4,6 +4,7 @@ import { LessonEngine } from "../lib/lessonEngine";
 import { LESSONS, missed, schemasIn } from "../lib/lessons";
 import type { Lesson as LessonData } from "../lib/lessons";
 import type { Answer, Loading, Stopped } from "../lib/owl";
+import { Sculpture, Valley } from "./Depth";
 import { AnswerCard, PlayHud } from "./Playground";
 import { Footer, InkFilters } from "./Sections";
 
@@ -42,6 +43,8 @@ export function LearnIndex() {
       <PlayHud />
       <main id="top">
         <section className="hero play-hero">
+          <Valley />
+          <Sculpture of="book" />
           <h1 className="cut">
             <span className="cut-line l1">Learn one</span>
             <span className="cut-line l2">idea at a time.</span>
@@ -51,7 +54,7 @@ export function LearnIndex() {
             <br className="wide" /> so you read a line, change it, and see what it does.
           </p>
         </section>
-        <section className="band">
+        <section className="band" id="lessons">
           <div className="wrap">
             <ol className="learn-list">
               {LESSONS.map((lesson, i) => (
@@ -197,6 +200,7 @@ export function LessonPage({ lesson }: { lesson: LessonData }) {
       <PlayHud />
       <main id="top">
         <section className="hero play-hero learn-hero">
+          <Valley />
           <p className="learn-kicker">
             <a href="/learn">Learn</a> · {lesson.minutes} minutes
           </p>
