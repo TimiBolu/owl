@@ -85,6 +85,27 @@ fn a_function_is_there_after_the_database_is_opened_again() {
     assert_eq!(ask(&store, "staff.select { answer: count() }").unwrap(), integers(&[3]));
 }
 
+/// The first function a database is given is seen by its own transaction at
+/// once, and by everyone when that commits.
+#[test]
+fn the_first_function_is_seen_as_soon_as_it_is_there() {
+    let directory = TempDir::new().unwrap();
+    let store = open(&directory.path().join("owl"));
+    assert!(script(&store, "schema staff { id: String, pay: Integer }\nstaff.insert { id: \"a\", pay: 10 }").is_empty());
+    let doubled = "staff.select { answer: doubled(.pay) }";
+    assert!(ask(&store, doubled).is_err());
+
+    let transaction = store.begin_transaction().unwrap();
+    {
+        let _bound = store.bind_transaction(transaction).unwrap();
+        assert!(script(&store, "fn doubled(pay) { pay * 2 }").is_empty());
+        assert_eq!(ask(&store, doubled).unwrap(), integers(&[20]));
+    }
+    assert!(ask(&store, doubled).is_err(), "seen before it was committed");
+    store.commit_transaction(transaction).unwrap();
+    assert_eq!(ask(&store, doubled).unwrap(), integers(&[20]));
+}
+
 #[test]
 fn the_latest_definition_is_the_one_kept() {
     let directory = TempDir::new().unwrap();

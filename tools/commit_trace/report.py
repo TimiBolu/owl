@@ -58,6 +58,11 @@ def report(burst):
     print(f"    {'opening the transaction':<40}{us('begin', commits):9.1f}")
     print(f"    {'closing the transaction':<40}{us('close', commits):9.1f}")
     print(f"    {'after the result':<40}{us('after', commits):9.1f}")
+    if d.get("state_reads"):
+        print(
+            f"    the state taken to read {d['state_reads'] / commits:.1f} times, waiting "
+            f"{us('state_read_wait', commits):.1f} µs in all ({us('state_read_wait', d['state_reads']):.2f} each)"
+        )
     print("  µs for each group")
     for name, words in [
         ("lock_wait", "leader waits for the commit lock"),

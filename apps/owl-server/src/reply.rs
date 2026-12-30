@@ -132,4 +132,46 @@ mod tests {
             assert_eq!(String::from_utf8(written).unwrap(), tree, "{query}");
         }
     }
+
+    /// References are written as ids when several rows point at one
+    /// document, and as null when the open transaction deleted it.
+    #[test]
+    fn a_reference_is_written_as_the_transaction_sees_it() {
+        let home = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(RustStore::new(home.path().join("reply.owl"), 64 << 20).unwrap());
+        let executor = QueryExecutor::new_with_real_clock(store.clone());
+        let run = |query: &str| executor.execute_query(&owl_db::parse_oql(query).unwrap()).unwrap();
+        let file = owl_db::parse_oql_file(
+            "schema people { id: String }\n\
+             schema things { id: String, owner: Ref(people), also: List(Ref(people)) }",
+        )
+        .unwrap();
+        assert!(owl_db::execute_oql_file(&file, &executor).unwrap().errors.is_empty());
+        for person in 0..20 {
+            run(&format!("people.insert {{ id: \"p{person}\" }}"));
+        }
+        for thing in 0..10 {
+            run(&format!(
+                "things.insert {{ id: \"t{thing}\", owner: \"p{}\", also: [\"p{}\", \"p7\"] }}",
+                thing * 2,
+                thing * 2 + 1
+            ));
+        }
+        let rows = run("things.sort { .id.asc }");
+        let reply = || {
+            let mut written = Vec::new();
+            write_rows(&executor, &rows, &mut written).ok().unwrap();
+            String::from_utf8(written).unwrap()
+        };
+        assert!(reply().contains(r#""also":["p9","p7"]"#));
+
+        let transaction = store.begin_transaction().unwrap();
+        {
+            let _bound = store.bind_transaction(transaction).unwrap();
+            owl_db::DocumentStore::delete_document(&*store, "people", &"p7".to_string()).unwrap();
+            assert!(reply().contains(r#""also":["p9",null]"#));
+        }
+        assert!(reply().contains(r#""also":["p9","p7"]"#));
+        store.rollback_transaction(transaction).unwrap();
+    }
 }

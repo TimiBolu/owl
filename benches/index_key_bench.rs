@@ -12,6 +12,7 @@ use owl_db::storage_engine::{BTreeIndex, ObjRef, TypedKey};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
 
 const ROWS: usize = 100_000;
@@ -374,6 +375,181 @@ fn engine_in_groups(orders: &[Order], moves: &[(usize, usize)], index: usize, gr
 }
 
 /// The least of three runs, which is the one least disturbed.
+/// Rows under a key, as the engine holds them: one without an allocation.
+#[derive(Clone)]
+enum Under {
+    One(ObjRef),
+    Few(Vec<ObjRef>),
+}
+
+/// A node of a tree that is copied where it is changed, so that a reader
+/// holding an earlier root goes on seeing the tree as it was.
+#[derive(Clone)]
+enum Node {
+    Leaf(Vec<(Arc<[u8]>, Under)>),
+    /// Each child with the least key it may hold.
+    Inner(Vec<(Arc<[u8]>, Arc<Node>)>),
+}
+
+struct Copied<const WIDTH: usize> {
+    root: Arc<Node>,
+}
+
+impl<const WIDTH: usize> Copied<WIDTH> {
+    fn new() -> Self {
+        Self { root: Arc::new(Node::Leaf(Vec::new())) }
+    }
+
+    fn child(children: &[(Arc<[u8]>, Arc<Node>)], key: &[u8]) -> usize {
+        children.partition_point(|(least, _)| &least[..] <= key).saturating_sub(1)
+    }
+
+    /// Change what is under `key`. Returns the node's upper half when it
+    /// grew past the width.
+    fn change(
+        node: &mut Arc<Node>,
+        key: &[u8],
+        change: &mut dyn FnMut(Option<&mut Under>) -> Change,
+    ) -> Option<(Arc<[u8]>, Arc<Node>)> {
+        match Arc::make_mut(node) {
+            Node::Leaf(entries) => {
+                match entries.binary_search_by(|(held, _)| held[..].cmp(key)) {
+                    Ok(at) => {
+                        if let Change::Remove = change(Some(&mut entries[at].1)) {
+                            entries.remove(at);
+                        }
+                    }
+                    Err(at) => {
+                        if let Change::Add(under) = change(None) {
+                            entries.insert(at, (key.into(), under));
+                        }
+                    }
+                }
+                (entries.len() > WIDTH).then(|| {
+                    let upper = entries.split_off(entries.len() / 2);
+                    (upper[0].0.clone(), Arc::new(Node::Leaf(upper)))
+                })
+            }
+            Node::Inner(children) => {
+                let at = Self::child(children, key);
+                if let Some(split) = Self::change(&mut children[at].1, key, change) {
+                    children.insert(at + 1, split);
+                }
+                (children.len() > WIDTH).then(|| {
+                    let upper = children.split_off(children.len() / 2);
+                    (upper[0].0.clone(), Arc::new(Node::Inner(upper)))
+                })
+            }
+        }
+    }
+
+    fn apply(&mut self, key: &[u8], mut change: impl FnMut(Option<&mut Under>) -> Change) {
+        if let Some(split) = Self::change(&mut self.root, key, &mut change) {
+            let least: Arc<[u8]> = Vec::new().into();
+            let lower = std::mem::replace(&mut self.root, Arc::new(Node::Leaf(Vec::new())));
+            self.root = Arc::new(Node::Inner(vec![(least, lower), split]));
+        }
+    }
+
+    fn put(&mut self, key: &[u8], row: ObjRef) {
+        self.apply(key, |under| match under {
+            None => Change::Add(Under::One(row)),
+            Some(Under::One(held)) if *held == row => Change::Keep,
+            Some(under) => {
+                let mut rows = match under {
+                    Under::One(held) => vec![*held],
+                    Under::Few(rows) => std::mem::take(rows),
+                };
+                if let Err(at) = rows.binary_search(&row) {
+                    rows.insert(at, row);
+                }
+                *under = Under::Few(rows);
+                Change::Keep
+            }
+        });
+    }
+
+    fn take(&mut self, key: &[u8], row: ObjRef) {
+        self.apply(key, |under| match under {
+            None => Change::Keep,
+            Some(Under::One(held)) => {
+                if *held == row {
+                    Change::Remove
+                } else {
+                    Change::Keep
+                }
+            }
+            Some(Under::Few(rows)) => {
+                if let Ok(at) = rows.binary_search(&row) {
+                    rows.remove(at);
+                }
+                if rows.is_empty() {
+                    Change::Remove
+                } else {
+                    Change::Keep
+                }
+            }
+        });
+    }
+
+    fn rows(node: &Node, into: &mut Vec<ObjRef>) {
+        match node {
+            Node::Leaf(entries) => {
+                for (_, under) in entries {
+                    match under {
+                        Under::One(row) => into.push(*row),
+                        Under::Few(rows) => into.extend(rows),
+                    }
+                }
+            }
+            Node::Inner(children) => children.iter().for_each(|(_, child)| Self::rows(child, into)),
+        }
+    }
+}
+
+enum Change {
+    Keep,
+    Add(Under),
+    Remove,
+}
+
+/// A tree copied where it changes, with the root handed to a reader after
+/// every `group` moves and held until the next: what a writer pays to let
+/// readers go on without a lock. A group of 0 never hands the root over.
+fn copied_where_changed<const WIDTH: usize>(
+    orders: &[Order],
+    moves: &[(usize, usize)],
+    index: usize,
+    group: usize,
+) -> (f64, Vec<ObjRef>) {
+    let mut tree = Copied::<WIDTH>::new();
+    let mut status: Vec<usize> = orders.iter().map(|order| order.status).collect();
+    for order in orders {
+        tree.put(&order.key(index, order.status), order.row);
+    }
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = moves
+        .iter()
+        .map(|&(order, to)| {
+            let from = std::mem::replace(&mut status[order], to);
+            (orders[order].key(index, from), orders[order].key(index, to))
+        })
+        .collect();
+    let mut read = (group > 0).then(|| tree.root.clone());
+    let began = Instant::now();
+    for (at, ((old, new), &(order, _))) in keys.iter().zip(moves).enumerate() {
+        tree.take(old, orders[order].row);
+        tree.put(new, orders[order].row);
+        if group > 0 && at % group == group - 1 {
+            read = Some(tree.root.clone());
+        }
+    }
+    let each = began.elapsed().as_nanos() as f64 / moves.len() as f64;
+    black_box(read);
+    let mut rows = Vec::new();
+    Copied::<WIDTH>::rows(&tree.root, &mut rows);
+    (each, rows)
+}
+
 fn least(mut run: impl FnMut() -> f64) -> f64 {
     (0..3).map(|_| run()).fold(f64::MAX, f64::min)
 }
@@ -427,5 +603,26 @@ fn main() {
         show::<Inline>(&orders, &moves, index, &expected);
         show::<Words>(&orders, &moves, index, &expected);
         show::<Stripped<2>>(&orders, &moves, index, &expected);
+        println!("a tree copied where it changes, its root handed to a reader:");
+        println!("  {:<34}{:>12}{:>12}{:>12}", "", "16 wide", "32 wide", "64 wide");
+        for (group, name) in [(0, "never"), (1_000, "every 1,000 moves"), (100, "every 100"), (18, "every 18"), (4, "every 4"), (1, "every move")] {
+            fn run<const WIDTH: usize>(orders: &[Order], moves: &[(usize, usize)], index: usize, group: usize, expected: &[ObjRef]) -> f64 {
+                let mut order = Vec::new();
+                let each = least(|| {
+                    let (each, rows) = copied_where_changed::<WIDTH>(orders, moves, index, group);
+                    order = rows;
+                    each
+                });
+                assert!(order == expected, "the copied tree orders its keys differently");
+                each
+            }
+            println!(
+                "  {:<34}{:>12.0}{:>12.0}{:>12.0}",
+                name,
+                run::<16>(&orders, &moves, index, group, &expected),
+                run::<32>(&orders, &moves, index, group, &expected),
+                run::<64>(&orders, &moves, index, group, &expected),
+            );
+        }
     }
 }

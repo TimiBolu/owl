@@ -4648,7 +4648,10 @@ impl StoreCore {
     /// The state, to read. A tracked statement that reads it this way is
     /// taken to depend on everything committed.
     fn read_state(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, State>> {
+        let began = commit_trace::now();
         let state = self.state.read();
+        commit_trace::count(Part::StateReads, 1);
+        commit_trace::since(Part::StateReadWait, began);
         if reads::counting() {
             if let Ok(state) = &state {
                 reads::note(state.committed_lsn);
@@ -4682,10 +4685,13 @@ impl StoreCore {
         // Looked for after the read: a commit that changed what was read
         // made its entry in the hold of the lock that changed it, and the
         // entry is gone only if the commit is on disk.
+        let began = commit_trace::now();
         let state = self
             .state
             .read()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        commit_trace::count(Part::StateReads, 1);
+        commit_trace::since(Part::StateReadWait, began);
         let needs = needs(&state, &found)?;
         reads::note(needs.max(state.unsynced.catalog));
         Ok(found)

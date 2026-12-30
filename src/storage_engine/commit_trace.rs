@@ -72,13 +72,17 @@ pub(crate) enum Part {
     ApplyRow,
     /// Inside apply: letting rows go to keep to the memory budget.
     ApplyBudget,
+    /// Times the state was taken to read, and the time spent waiting for it.
+    StateReads,
+    StateReadWait,
 }
 
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 31] = [
     "commits", "followers", "groups", "flushes", "commit", "begin", "close",
     "lock_wait", "state_wait", "hold", "keys", "plan", "validate", "encode", "append", "apply",
     "record", "sync_wait", "flush", "notify", "wake", "after", "forget", "unlock", "apply_before",
-    "apply_indexes", "apply_references", "apply_row", "apply_budget",
+    "apply_indexes", "apply_references", "apply_row", "apply_budget", "state_reads",
+    "state_read_wait",
 ];
 
 static TOTALS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
