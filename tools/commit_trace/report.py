@@ -15,7 +15,7 @@ import argparse
 # inside the hold of the state.
 IN_ORDER = ["keys", "plan", "validate", "encode", "append", "record"]
 IN_HOLD = ["forget", "apply", "unlock"]
-IN_APPLY = ["apply_before", "apply_indexes", "apply_references", "apply_row", "apply_budget"]
+IN_APPLY = ["apply_before", "apply_indexes", "apply_references", "apply_row", "apply_budget", "apply_helpers"]
 
 
 def bursts(path, gap):

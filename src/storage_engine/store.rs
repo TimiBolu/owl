@@ -42,6 +42,7 @@ use std::thread::{self, JoinHandle};
 use web_time::Instant;
 
 use super::commit_trace::{self, Part};
+use super::index_work::IndexWork;
 use super::ordered::{Changes, ConflictLog, Ordered, UniqueKey, UniqueKeys, WrittenKeys};
 use super::reads::{self, ReadFloor, Unsynced};
 
@@ -3952,10 +3953,18 @@ impl RustStore {
             let mut held = commit_trace::start();
             state.unsynced.forget_through(synced);
             held.lap(Part::Forget);
+            // Making or dropping an index goes by the rows and the indexes
+            // as they are, so nothing may be left for later beside it.
+            let mut index_work = if batches.iter().any(|(batch, _)| batch.changes_catalog()) {
+                IndexWork::inline()
+            } else {
+                IndexWork::of(batches.iter().map(|(batch, _)| batch.mutations.len()).sum())
+            };
             for (batch, decoded) in batches {
-                Self::apply_batch(&mut state, batch, decoded)
+                Self::apply_batch(&mut state, batch, decoded, &mut index_work)
                     .expect("a validated logged batch must remain applicable");
             }
+            index_work.finish().expect("a validated logged batch must remain applicable");
             held.lap(Part::Apply);
             // While the state is held, so that a transaction that begins
             // after this reads what was applied.
@@ -4543,7 +4552,7 @@ impl RustStore {
                     None,
                 ));
             }
-            Self::apply_batch(&mut state, batch, Vec::new())?;
+            Self::apply_batch(&mut state, batch, Vec::new(), &mut IndexWork::inline())?;
             applied_any = true;
         }
         let lsn = state.committed_lsn;
@@ -7541,7 +7550,13 @@ impl RustStore {
                         None,
                     ));
                 }
-                Self::apply_batch_with_index_mode(&mut state, batch, index_mode, Vec::new())?;
+                Self::apply_batch_with_index_mode(
+                    &mut state,
+                    batch,
+                    index_mode,
+                    Vec::new(),
+                    &mut IndexWork::inline(),
+                )?;
             }
             valid_len = valid_len.saturating_add(frame_len);
         }
@@ -7550,8 +7565,13 @@ impl RustStore {
 
     /// `decoded` holds the documents [`Self::validate_batch`] made of the
     /// batch's records, or nothing when the records are still to be read.
-    fn apply_batch(state: &mut State, batch: WalBatch, decoded: Vec<Document>) -> OQLResult<()> {
-        Self::apply_batch_with_index_mode(state, batch, IndexReplayMode::Maintain, decoded)
+    fn apply_batch(
+        state: &mut State,
+        batch: WalBatch,
+        decoded: Vec<Document>,
+        index_work: &mut IndexWork,
+    ) -> OQLResult<()> {
+        Self::apply_batch_with_index_mode(state, batch, IndexReplayMode::Maintain, decoded, index_work)
     }
 
     fn apply_batch_with_index_mode(
@@ -7559,8 +7579,9 @@ impl RustStore {
         batch: WalBatch,
         index_mode: IndexReplayMode,
         decoded: Vec<Document>,
+        index_work: &mut IndexWork,
     ) -> OQLResult<()> {
-        Self::apply_mutations(state, batch, index_mode, decoded)?;
+        Self::apply_mutations(state, batch, index_mode, decoded, index_work)?;
         let mut timer = commit_trace::start();
         let enforced = enforce_decoded_budget(state);
         timer.lap(Part::ApplyBudget);
@@ -7572,6 +7593,7 @@ impl RustStore {
         batch: WalBatch,
         index_mode: IndexReplayMode,
         decoded: Vec<Document>,
+        index_work: &mut IndexWork,
     ) -> OQLResult<()> {
         let batch_lsn = batch.lsn;
         let mut decoded = decoded.into_iter();
@@ -7656,6 +7678,7 @@ impl RustStore {
                             Some(&document),
                             object_ref,
                             batch_lsn,
+                            index_work,
                         )?;
                     }
                     timer.lap(Part::ApplyIndexes);
@@ -7712,7 +7735,14 @@ impl RustStore {
                         audit.touched.entry(object_ref).or_insert(previous.is_some());
                     }
                     if index_mode == IndexReplayMode::Maintain {
-                        update_document_indexes(state, previous.as_deref(), None, object_ref, batch_lsn)?;
+                        update_document_indexes(
+                            state,
+                            previous.as_deref(),
+                            None,
+                            object_ref,
+                            batch_lsn,
+                            index_work,
+                        )?;
                     }
                     if index_mode == IndexReplayMode::Maintain {
                         update_reverse_reference_index(
@@ -12204,6 +12234,7 @@ fn update_document_indexes(
     current: Option<&Document>,
     object_ref: ObjRef,
     lsn: u64,
+    index_work: &mut IndexWork,
 ) -> OQLResult<()> {
     let schema = current
         .map(|document| document.schema.as_str())
@@ -12236,18 +12267,12 @@ fn update_document_indexes(
         let index = scalar_index_data.get(&identity).ok_or_else(|| {
             OQLError::storage_error("scalar index catalog has no runtime index", None)
         })?;
-        if let Some(key) = old {
-            index
-                .delete_key(&key, object_ref)
-                .map_err(|error| OQLError::storage_error(&error, None))?;
-            unsynced.rekeyed(lsn, &definition.schema, &definition.name, key);
-        }
-        if let Some(key) = new {
+        for key in old.iter().chain(&new) {
             unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
-            index
-                .insert_key(key, object_ref, definition.unique)
-                .map_err(|error| OQLError::storage_error(&error, None))?;
         }
+        index_work
+            .change(index, object_ref, old, new, definition.unique)
+            .map_err(|error| OQLError::storage_error(&error, None))?;
     }
     Ok(())
 }

@@ -14,6 +14,7 @@ mod cow;
 mod delta;
 mod group_commit;
 mod index_delta;
+mod index_work;
 mod key;
 mod object_ref;
 mod object_store;
