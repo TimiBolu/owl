@@ -12,7 +12,8 @@ its own, from its first line to its last. Standard library only.
 import argparse
 
 # Parts timed once for each commit, inside the hold of the state.
-IN_HOLD = ["keys", "plan", "validate", "encode", "append", "apply", "record"]
+IN_HOLD = ["forget", "keys", "plan", "validate", "encode", "append", "apply", "record", "unlock"]
+IN_APPLY = ["apply_before", "apply_indexes", "apply_references", "apply_row", "apply_budget"]
 
 
 def bursts(path, gap):
@@ -47,6 +48,11 @@ def report(burst):
     print(f"    {'state held':<40}{us('hold', commits):9.1f}")
     for name in IN_HOLD:
         print(f"      {name:<38}{us(name, commits):9.1f}")
+        if name == "apply":
+            for part in IN_APPLY:
+                print(f"        {part:<36}{us(part, commits):9.1f}")
+            rest = d["apply"] - sum(d[part] for part in IN_APPLY)
+            print(f"        {'the rest of apply':<36}{rest / 1000 / commits:9.1f}")
     rest = d["hold"] - sum(d[name] for name in IN_HOLD)
     print(f"      {'the rest of the hold':<38}{rest / 1000 / commits:9.1f}")
     print(f"    {'opening the transaction':<40}{us('begin', commits):9.1f}")

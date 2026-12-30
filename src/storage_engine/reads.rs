@@ -95,8 +95,11 @@ pub(crate) struct Unsynced {
     target_order: VecDeque<(u64, ObjRef)>,
     /// Keys that entered or left an index: collection, index and key, in
     /// commit order. They are few, being only those not yet on disk, and
-    /// are searched one by one.
-    keys: VecDeque<(u64, String, String, Vec<u8>)>,
+    /// are searched one by one. The index is its place in `indexes`.
+    keys: VecDeque<(u64, u32, Vec<u8>)>,
+    /// The collection and name of every index a key was noted for, so
+    /// that noting a key copies neither. They are as few as the indexes.
+    indexes: Vec<(String, String)>,
 }
 
 impl Unsynced {
@@ -125,7 +128,15 @@ impl Unsynced {
 
     /// A commit added `key` to an index, or removed it.
     pub(crate) fn rekeyed(&mut self, lsn: u64, schema: &str, index: &str, key: Vec<u8>) {
-        self.keys.push_back((lsn, schema.to_string(), index.to_string(), key));
+        let at = self.index(schema, index).unwrap_or_else(|| {
+            self.indexes.push((schema.to_string(), index.to_string()));
+            self.indexes.len() - 1
+        });
+        self.keys.push_back((lsn, at as u32, key));
+    }
+
+    fn index(&self, schema: &str, index: &str) -> Option<usize> {
+        self.indexes.iter().position(|(of, named)| of == schema && named == index)
     }
 
     /// Drop what commits up to `synced` wrote.
@@ -173,9 +184,12 @@ impl Unsynced {
         index: &str,
         bounds: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
     ) -> u64 {
+        let Some(at) = self.index(schema, index) else {
+            return 0;
+        };
         self.keys
             .iter()
-            .filter(|(_, of, named, key)| of == schema && named == index && bounds.contains(key))
+            .filter(|(_, of, key)| *of == at as u32 && bounds.contains(key))
             .map(|(lsn, ..)| *lsn)
             .max()
             .unwrap_or(0)

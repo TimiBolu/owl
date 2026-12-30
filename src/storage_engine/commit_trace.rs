@@ -58,12 +58,27 @@ pub(crate) enum Part {
     Wake,
     /// What a commit does after it has its result.
     After,
+    /// Inside the hold: dropping what commits now on disk wrote.
+    Forget,
+    /// Inside the hold: letting the state go, which wakes who waits for it.
+    Unlock,
+    /// Inside apply: reading the record's header and the row as it was.
+    ApplyBefore,
+    /// Inside apply: the row's keys in its collection's indexes.
+    ApplyIndexes,
+    /// Inside apply: what the row refers to.
+    ApplyReferences,
+    /// Inside apply: putting the row and its record where reads find them.
+    ApplyRow,
+    /// Inside apply: letting rows go to keep to the memory budget.
+    ApplyBudget,
 }
 
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 29] = [
     "commits", "followers", "groups", "flushes", "commit", "begin", "close",
     "lock_wait", "state_wait", "hold", "keys", "plan", "validate", "encode", "append", "apply",
-    "record", "sync_wait", "flush", "notify", "wake", "after",
+    "record", "sync_wait", "flush", "notify", "wake", "after", "forget", "unlock", "apply_before",
+    "apply_indexes", "apply_references", "apply_row", "apply_budget",
 ];
 
 static TOTALS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];

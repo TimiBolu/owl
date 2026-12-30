@@ -4009,8 +4009,10 @@ impl RustStore {
         };
 
         waited.lap(Part::StateWait);
+        let held_since = commit_trace::now();
         let mut held = commit_trace::start();
         state.unsynced.forget_through(synced);
+        held.lap(Part::Forget);
         for item in items {
             let PendingCommit {
                 operations,
@@ -4068,8 +4070,10 @@ impl RustStore {
             outcomes.push((done, res));
         }
         self.memory_short.store(state.tight(), Ordering::Release);
+        let mut letting_go = commit_trace::start();
         drop(state);
-        held.lap(Part::Hold);
+        letting_go.lap(Part::Unlock);
+        commit_trace::since(Part::Hold, held_since);
 
         (outcomes, max_lsn)
     }
@@ -7565,7 +7569,10 @@ impl RustStore {
         decoded: Vec<Document>,
     ) -> OQLResult<()> {
         Self::apply_mutations(state, batch, index_mode, decoded)?;
-        enforce_decoded_budget(state)
+        let mut timer = commit_trace::start();
+        let enforced = enforce_decoded_budget(state);
+        timer.lap(Part::ApplyBudget);
+        enforced
     }
 
     fn apply_mutations(
@@ -7615,6 +7622,7 @@ impl RustStore {
                     state.compiled_schemas.insert(key, compiled);
                 }
                 Mutation::PutDocument { record, object_ref } => {
+                    let mut timer = commit_trace::start();
                     let header = RecordCodec::header(&record)?;
                     if header.object_ref != object_ref {
                         return Err(OQLError::storage_error(
@@ -7648,6 +7656,7 @@ impl RustStore {
                     if let Some(audit) = &mut state.open_audit {
                         audit.touched.entry(object_ref).or_insert(previous.is_some());
                     }
+                    timer.lap(Part::ApplyBefore);
                     if index_mode == IndexReplayMode::Maintain {
                         update_document_indexes(
                             state,
@@ -7657,6 +7666,7 @@ impl RustStore {
                             batch_lsn,
                         )?;
                     }
+                    timer.lap(Part::ApplyIndexes);
                     if index_mode == IndexReplayMode::Maintain {
                         update_reverse_reference_index(
                             state,
@@ -7667,6 +7677,7 @@ impl RustStore {
                         )?;
                     }
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
+                    timer.lap(Part::ApplyReferences);
                     let delta_schema = document.schema.to_string();
                     let delta_id = document.id.clone();
                     state.unsynced.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
@@ -7697,6 +7708,7 @@ impl RustStore {
                             .or_default()
                             .insert(delta_id, Some(object_ref));
                     }
+                    timer.lap(Part::ApplyRow);
                 }
                 Mutation::DeleteDocument {
                     schema,
@@ -12164,39 +12176,62 @@ fn update_document_indexes(
     let Some(schema) = schema else {
         return Ok(());
     };
-    let definitions = state
-        .scalar_indexes
-        .get(schema)
-        .cloned()
-        .unwrap_or_default();
+    // The catalog is read where it lies and the changed keys are noted
+    // beside it: a write copies no definition, and encodes no key of an
+    // index whose fields it left as they were.
+    let State { scalar_indexes, scalar_index_data, unsynced, .. } = state;
+    let Some(definitions) = scalar_indexes.get(schema) else {
+        return Ok(());
+    };
     for definition in definitions {
-        let identity = (definition.schema.clone(), definition.name.clone());
-        let index = state.scalar_index_data.get(&identity).ok_or_else(|| {
-            OQLError::storage_error("scalar index catalog has no runtime index", None)
-        })?;
-        let old = previous.map(|document| document_index_key(document, &definition)).transpose()?;
-        let new = current.map(|document| document_index_key(document, &definition)).transpose()?;
+        if let (Some(previous), Some(current)) = (previous, current) {
+            if index_fields_are_the_same(previous, current, definition) {
+                continue;
+            }
+        }
+        let old = previous.map(|document| document_index_key(document, definition)).transpose()?;
+        let new = current.map(|document| document_index_key(document, definition)).transpose()?;
         // A key that stays as it is leaves the index as it is. Taking it out
         // and putting it back would read its entries from the checkpoint and
         // mark them changed.
         if old == new {
             continue;
         }
-        for key in old.iter().chain(&new) {
-            state.unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
-        }
+        let identity = (definition.schema.clone(), definition.name.clone());
+        let index = scalar_index_data.get(&identity).ok_or_else(|| {
+            OQLError::storage_error("scalar index catalog has no runtime index", None)
+        })?;
         if let Some(key) = old {
             index
                 .delete_key(&key, object_ref)
                 .map_err(|error| OQLError::storage_error(&error, None))?;
+            unsynced.rekeyed(lsn, &definition.schema, &definition.name, key);
         }
         if let Some(key) = new {
+            unsynced.rekeyed(lsn, &definition.schema, &definition.name, key.clone());
             index
                 .insert_key(key, object_ref, definition.unique)
                 .map_err(|error| OQLError::storage_error(&error, None))?;
         }
     }
     Ok(())
+}
+
+/// Whether two versions of a row plainly have the same key in an index: the
+/// index is of fields of the row itself, and each holds an equal value in
+/// both. Anything else is settled by making the keys.
+fn index_fields_are_the_same(
+    previous: &Document,
+    current: &Document,
+    index: &ScalarIndexDefinition,
+) -> bool {
+    previous.schema == current.schema
+        && index.fields.iter().all(|path| {
+            let field = path.trim_start_matches('.');
+            let in_the_row = !field.contains(['.', '('])
+                && !matches!(field, "id" | "schema" | "created_at" | "updated_at" | "version");
+            in_the_row && previous.fields.get(field) == current.fields.get(field)
+        })
 }
 
 fn sidecar_path(database_path: &Path, suffix: &str) -> PathBuf {

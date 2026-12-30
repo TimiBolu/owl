@@ -329,6 +329,50 @@ fn engine(orders: &[Order], moves: &[(usize, usize)], index: usize) -> f64 {
     began.elapsed().as_nanos() as f64 / moves.len() as f64
 }
 
+/// The engine's index with the moves taken a group at a time, as commits
+/// are applied: each group's removals and insertions in the order they
+/// came, or sorted by key first.
+fn engine_in_groups(orders: &[Order], moves: &[(usize, usize)], index: usize, group: usize, sorted: bool) -> f64 {
+    let held = BTreeIndex::create(0, 0).unwrap();
+    let mut status: Vec<usize> = orders.iter().map(|order| order.status).collect();
+    for order in orders {
+        held.insert_key(order.key(index, order.status), order.row, false).unwrap();
+    }
+    // An order moves once in a group at most, so that sorting a group
+    // cannot change what it does.
+    let mut steps: Vec<Vec<(Vec<u8>, ObjRef, bool)>> = Vec::new();
+    for chunk in moves.chunks(group) {
+        let mut seen = std::collections::HashSet::new();
+        let mut step = Vec::with_capacity(chunk.len() * 2);
+        for &(order, to) in chunk {
+            if !seen.insert(order) {
+                continue;
+            }
+            let from = std::mem::replace(&mut status[order], to);
+            step.push((orders[order].key(index, from), orders[order].row, false));
+            step.push((orders[order].key(index, to), orders[order].row, true));
+        }
+        steps.push(step);
+    }
+    let count: usize = steps.iter().map(|step| step.len() / 2).sum();
+    let began = Instant::now();
+    for mut step in steps {
+        if sorted {
+            // Removals before insertions under one key, as they came.
+            step.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        }
+        for (key, row, put) in step {
+            if put {
+                held.insert_key(key, row, false).unwrap();
+            } else {
+                held.delete_key(&key, row).unwrap();
+            }
+        }
+    }
+    black_box(held);
+    began.elapsed().as_nanos() as f64 / count as f64
+}
+
 /// The least of three runs, which is the one least disturbed.
 fn least(mut run: impl FnMut() -> f64) -> f64 {
     (0..3).map(|_| run()).fold(f64::MAX, f64::min)
@@ -357,6 +401,15 @@ fn main() {
             "one map with both facts in its entries, 4 numbers",
             least(|| with_sets_within(&orders, &moves, index))
         );
+        println!("the engine's index, a group of moves at a time:      as they came   sorted by key");
+        for group in [10, 30, 100, 1_000, 10_000] {
+            println!(
+                "  {:<50}{:>10.0}{:>16.0}",
+                format!("groups of {group}"),
+                least(|| engine_in_groups(&orders, &moves, index, group, false)),
+                least(|| engine_in_groups(&orders, &moves, index, group, true)),
+            );
+        }
         println!("the map alone, by layout of its keys:");
         let (_, expected) = map_alone::<Vec<u8>>(&orders, &moves, index);
         fn show<K: Layout>(orders: &[Order], moves: &[(usize, usize)], index: usize, expected: &[ObjRef]) {
