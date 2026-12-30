@@ -1,0 +1,4 @@
+query q($p1: string) {
+  var(func: uid($p1)) { a as follows { b as follows { c as follows } } }
+  q(func: uid(a, b, c)) { n: count(uid) }
+}

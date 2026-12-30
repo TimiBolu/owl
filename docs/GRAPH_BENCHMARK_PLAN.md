@@ -3,7 +3,7 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: steps 1 and 2 are done, in `apps/graphbench`. The rest is a plan.
+Status: steps 1 to 3 are done, in `apps/graphbench`. The rest is a plan.
 
 ## What it has to answer
 
@@ -181,6 +181,42 @@ What Owl should fix, from this:
 
 Repeat it with
 `cargo build --release -p owl-server -p graphbench && target/release/graphbench reads`.
+
+## Step 3: Neo4j and Dgraph answer alike
+
+2026-12-30. All nine reads, in every form in `queries/`, gave the same
+answers on Owl, PostgreSQL, Neo4j and Dgraph for 40 askings each on the full
+graph. Owl with Neo4j, and Owl with Dgraph, also agreed on a sparse graph of
+5,000 people, where some have no path between them.
+
+| | Neo4j | Dgraph |
+|---|---|---|
+| A person | a node found by a unique `id` | a node whose uid is the id, so no index is needed |
+| A follow | a relationship with its time | an edge with `@reverse`, its time a facet |
+| Protocol | Bolt | gRPC, reading the latest commit |
+| Two to four hops | `*1..n`, counted distinct | nested blocks, or `@recurse` |
+| Shortest path | `shortestPath`, or `SHORTEST 1` | `shortest`, or three hops from each end |
+
+- **Dgraph cannot break ties in r7.** It sorts by a computed count and by
+  nothing after it. Its ten are checked against the graph instead: the same
+  counts, for different people, each the true one.
+- **One short round was timed, without warming up**, to see that no form was
+  hopeless. It is not a result. It showed Dgraph's own `shortest` taking 150
+  ms, so a form that starts from both ends was written: 4 ms and 32 ms.
+
+For step 4 to settle:
+
+- Neo4j needs its warm-up: its first read took 1.2 ms and the same read
+  0.27 ms later on.
+- The Neo4j client sends a reset, one more round trip, each time it takes a
+  connection from its pool. A connection should be held instead, or the
+  small reads time the client.
+- Dgraph asks Zero for a timestamp for every read. Its `best_effort` reads
+  do not, and may be stale; they belong in the relaxed column.
+
+Repeat it with
+`target/release/graphbench reads --rounds 0 --checks 20`, and `--systems
+owl,dgraph` for some of them.
 
 ## Downloaded for step 1, with a yes
 

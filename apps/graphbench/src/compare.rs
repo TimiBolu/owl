@@ -1,9 +1,12 @@
 //! Checks that the systems answer the reads alike, then times them.
 
 use crate::graph::{Graph, Random};
+use crate::dgraph::DgraphServer;
+use crate::neo4j::Neo4jServer;
 use crate::reads::{Read, READS};
-use crate::systems::{OwlServer, PostgresServer, System};
+use crate::systems::{OwlServer, PostgresServer, Rows, System};
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// The hundred requests, the same for every system, are asked in turn.
@@ -19,6 +22,9 @@ pub struct Settings {
     pub time: Duration,
     /// Only the reads of these names, where any are given.
     pub only: Vec<String>,
+    /// Only the systems whose names begin with one of these, where any are
+    /// given.
+    pub systems: Vec<String>,
 }
 
 impl Settings {
@@ -34,6 +40,20 @@ type Medians = Vec<Vec<f64>>;
 fn median(times: &mut [f64]) -> f64 {
     times.sort_by(f64::total_cmp);
     times[times.len() / 2]
+}
+
+/// Whether an answer is as right as the expected one, though it chose others
+/// among people of equal counts: the same counts, for different people, and
+/// each the true one.
+fn differs_only_in_ties(graph: &Graph, person: u32, answer: &Rows, expected: &Rows) -> bool {
+    let counts = |rows: &Rows| rows.iter().map(|row| row[1].clone()).collect::<Vec<_>>();
+    let truth = graph.followed_by_theirs(person);
+    let mut seen = HashSet::new();
+    counts(answer) == counts(expected)
+        && answer.iter().all(|row| {
+            let followed = row[0].parse::<u32>().ok();
+            seen.insert(&row[0]) && followed.and_then(|one| truth.get(&one)).is_some_and(|by| by.to_string() == row[1])
+        })
 }
 
 fn check(systems: &mut [Box<dyn System>], graph: &Graph, settings: &Settings) -> Result<()> {
@@ -52,12 +72,16 @@ fn check(systems: &mut [Box<dyn System>], graph: &Graph, settings: &Settings) ->
                             rows += answer.len();
                             expected = Some((*file, answer));
                         }
-                        Some((first, theirs)) if *theirs != answer => bail!(
+                        Some((_, theirs)) if *theirs == answer => {}
+                        Some((_, theirs))
+                            if read.name == "r7"
+                                && !system.orders_ties()
+                                && differs_only_in_ties(graph, people[0], &answer, theirs) => {}
+                        Some((first, theirs)) => bail!(
                             "{file} and {first} differ about {people:?}: {:?} and {:?}",
                             answer.iter().take(12).collect::<Vec<_>>(),
                             theirs.iter().take(12).collect::<Vec<_>>()
                         ),
-                        Some(_) => {}
                     }
                 }
             }
@@ -84,12 +108,23 @@ pub fn run(settings: &Settings) -> Result<()> {
     let folder = storefront::scratch()?;
     let graph = Graph::new(settings.people, settings.follows);
     println!("{} people, {} follows", graph.people, graph.follows.len());
-    let began = Instant::now();
-    let mut systems: Vec<Box<dyn System>> = vec![Box::new(OwlServer::load(folder.path(), &graph)?)];
-    println!("Owl loaded in {:.1} s", began.elapsed().as_secs_f64());
-    let began = Instant::now();
-    systems.push(Box::new(PostgresServer::load(&graph)?));
-    println!("PostgreSQL loaded in {:.1} s\n", began.elapsed().as_secs_f64());
+    type Load<'a> = &'a dyn Fn() -> Result<Box<dyn System>>;
+    let loads: [(&str, Load); 4] = [
+        ("Owl", &|| Ok(Box::new(OwlServer::load(folder.path(), &graph)?))),
+        ("PostgreSQL", &|| Ok(Box::new(PostgresServer::load(&graph)?))),
+        ("Neo4j", &|| Ok(Box::new(Neo4jServer::load(&graph)?))),
+        ("Dgraph", &|| Ok(Box::new(DgraphServer::load(&graph)?))),
+    ];
+    let mut systems: Vec<Box<dyn System>> = Vec::new();
+    for (name, load) in loads {
+        let wanted = |given: &String| name.to_lowercase().starts_with(&given.to_lowercase());
+        if settings.systems.is_empty() || settings.systems.iter().any(wanted) {
+            let began = Instant::now();
+            systems.push(load().with_context(|| name)?);
+            println!("{name} loaded in {:.1} s", began.elapsed().as_secs_f64());
+        }
+    }
+    println!();
 
     check(&mut systems, &graph, settings)?;
     if settings.rounds == 0 {
@@ -127,4 +162,36 @@ pub fn run(settings: &Settings) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_true_answer_passes_for_one_that_differs_in_ties() {
+        let graph = Graph::new(500, 5_000);
+        let person = graph.following_many[0];
+        let mut everyone: Vec<_> = graph.followed_by_theirs(person).into_iter().collect();
+        everyone.sort_by_key(|(followed, by)| (std::cmp::Reverse(*by), *followed));
+        let rows = |people: &[(u32, u32)]| -> Rows {
+            people.iter().map(|(followed, by)| vec![followed.to_string(), by.to_string()]).collect()
+        };
+        let expected = rows(&everyone[..10]);
+        let passes = |answer: &Rows| differs_only_in_ties(&graph, person, answer, &expected);
+        // The people of one count the other way round.
+        let mut turned = everyone.clone();
+        turned.sort_by_key(|(followed, by)| (std::cmp::Reverse(*by), std::cmp::Reverse(*followed)));
+        let turned = rows(&turned[..10]);
+        assert_ne!(turned, expected);
+        assert!(passes(&turned));
+        // One left out, one twice, and one with another's count.
+        assert!(!passes(&expected[..9].to_vec()));
+        let mut twice = expected.clone();
+        twice[9] = twice[8].clone();
+        assert!(!passes(&twice));
+        let mut wrong = expected.clone();
+        wrong[0][0] = everyone[everyone.len() - 1].0.to_string();
+        assert!(!passes(&wrong));
+    }
 }

@@ -1,6 +1,6 @@
 //! The people and who follows whom, the same every time for the same sizes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct Follow {
     pub follower: u32,
@@ -107,6 +107,17 @@ impl Graph {
             .filter(|person| small.contains(&out[*person as usize]) && small.contains(&back[*person as usize]))
             .collect();
         Self { people, few, following_many: most(&out), followed_by_many: most(&back), follows: made }
+    }
+
+    /// How many of those a person follows follow each other person.
+    pub fn followed_by_theirs(&self, person: u32) -> HashMap<u32, u32> {
+        let theirs: HashSet<u32> =
+            self.follows.iter().filter(|follow| follow.follower == person).map(|follow| follow.followed).collect();
+        let mut counts = HashMap::new();
+        for follow in self.follows.iter().filter(|follow| theirs.contains(&follow.follower)) {
+            *counts.entry(follow.followed).or_default() += 1;
+        }
+        counts
     }
 }
 

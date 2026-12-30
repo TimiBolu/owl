@@ -8,7 +8,7 @@ bench=$(cd "$(dirname "$0")/../../../target/bench" && pwd)
 run=$bench/dgraph-run
 case $1 in
   start)
-    "$(dirname "$0")/ports-free.sh" 55080 57080 59080
+    "$(dirname "$0")/ports-free.sh" 55080 56080 57080 59080
     survive=${2:-filesystem}
     rm -rf "$run"
     mkdir -p "$run"

@@ -1,10 +1,11 @@
 //! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first two steps.
+//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first three steps.
 
 mod compare;
 mod dgraph;
 mod durability;
 mod graph;
+mod neo4j;
 mod reads;
 mod started;
 mod systems;
@@ -29,7 +30,7 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
     },
-    /// Load Owl and PostgreSQL with the graph, require the nine reads to be
+    /// Load each system with the graph, require the nine reads to be
     /// answered alike, and time them for one client.
     Reads {
         #[arg(long, default_value_t = 50_000)]
@@ -48,19 +49,23 @@ enum Command {
         /// Only these reads, as in `r8,r9`.
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
+        /// Only these systems, as in `owl,neo4j`.
+        #[arg(long, value_delimiter = ',')]
+        systems: Vec<String>,
     },
 }
 
 fn main() -> anyhow::Result<()> {
     match Arguments::parse().command {
         Command::Durability { seconds, only } => durability::run(seconds, &only),
-        Command::Reads { people, follows, checks, rounds, time, only } => compare::run(&compare::Settings {
+        Command::Reads { people, follows, checks, rounds, time, only, systems } => compare::run(&compare::Settings {
             people,
             follows,
             checks,
             rounds,
             time: std::time::Duration::from_millis(time),
             only,
+            systems,
         }),
     }
 }

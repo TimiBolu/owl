@@ -81,19 +81,7 @@ fn mongodb(journal: bool) -> Result<(Add, Box<dyn std::any::Any>)> {
 fn neo4j() -> Result<(Add, Box<dyn std::any::Any>)> {
     let server = Started::new("neo4j", &[])?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let graph = runtime.block_on(async {
-        // The port answers a little before the database does.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let graph = neo4rs::Graph::new("bolt://127.0.0.1:57687", "", "")?;
-            let made = graph.run(neo4rs::query("CREATE CONSTRAINT FOR (p:Person) REQUIRE p.id IS UNIQUE")).await;
-            match made {
-                Ok(_) => return Ok(graph),
-                Err(error) if Instant::now() > deadline => return Err(anyhow::Error::from(error)),
-                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
-            }
-        }
-    })?;
+    let graph = crate::neo4j::connect(&runtime)?;
     let add = move |id: &str| {
         let create = neo4rs::query("CREATE (:Person {id: $id, name: $name})").param("id", id).param("name", "Ada");
         runtime.block_on(graph.run(create))?;

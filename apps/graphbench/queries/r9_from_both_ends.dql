@@ -1,0 +1,10 @@
+query q($p1: string, $p2: string) {
+  var(func: uid($p1)) { a1 as follows { a2 as follows { a3 as follows } } }
+  var(func: uid($p2)) { b1 as ~follows { b2 as ~follows { b3 as ~follows } } }
+  s1(func: uid(a1), first: 1) @filter(uid($p2)) { uid }
+  s2(func: uid(a1), first: 1) @filter(uid(b1)) { uid }
+  s3(func: uid(a2), first: 1) @filter(uid(b1)) { uid }
+  s4(func: uid(a2), first: 1) @filter(uid(b2)) { uid }
+  s5(func: uid(a3), first: 1) @filter(uid(b2)) { uid }
+  s6(func: uid(a3), first: 1) @filter(uid(b3)) { uid }
+}

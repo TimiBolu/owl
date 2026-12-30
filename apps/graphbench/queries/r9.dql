@@ -1,0 +1,5 @@
+query q($p1: string, $p2: string) {
+  a as var(func: uid($p1))
+  b as var(func: uid($p2))
+  shortest(from: uid(a), to: uid(b), depth: 6) { follows }
+}

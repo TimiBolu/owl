@@ -1,0 +1,5 @@
+query q($p1: string) {
+  var(func: uid($p1)) { a as follows }
+  var(func: uid(a)) { theirs as count(follows @filter(uid(a))) }
+  q() { n: sum(val(theirs)) }
+}

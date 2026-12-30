@@ -30,6 +30,8 @@ pub struct Read {
     pub fields: &'static [&'static str],
     pub oql: &'static [Form],
     pub postgres: &'static [Form],
+    pub cypher: &'static [Form],
+    pub dql: &'static [Form],
 }
 
 pub static READS: [Read; 9] = [
@@ -40,6 +42,8 @@ pub static READS: [Read; 9] = [
         fields: &["id", "name", "joined"],
         oql: forms!("r1.oql"),
         postgres: forms!("r1.pg.sql"),
+        cypher: forms!("r1.cypher"),
+        dql: forms!("r1.dql"),
     },
     Read {
         name: "r2",
@@ -48,6 +52,8 @@ pub static READS: [Read; 9] = [
         fields: &["id", "name", "at"],
         oql: forms!("r2.oql", "r2_from_follows.oql"),
         postgres: forms!("r2.pg.sql"),
+        cypher: forms!("r2.cypher", "r2_named_last.cypher"),
+        dql: forms!("r2.dql"),
     },
     Read {
         name: "r3",
@@ -56,6 +62,8 @@ pub static READS: [Read; 9] = [
         fields: &[],
         oql: forms!("r3.oql", "r3_from_follows.oql"),
         postgres: forms!("r3.pg.sql"),
+        cypher: forms!("r3.cypher", "r3_by_match.cypher"),
+        dql: forms!("r3.dql"),
     },
     Read {
         name: "r4",
@@ -64,6 +72,8 @@ pub static READS: [Read; 9] = [
         fields: &[],
         oql: forms!("r4.oql"),
         postgres: forms!("r4.pg.sql", "r4_by_level.pg.sql"),
+        cypher: forms!("r4.cypher", "r4_by_level.cypher"),
+        dql: forms!("r4.dql", "r4_by_recurse.dql"),
     },
     Read {
         name: "r5",
@@ -72,6 +82,8 @@ pub static READS: [Read; 9] = [
         fields: &[],
         oql: forms!("r5.oql"),
         postgres: forms!("r5.pg.sql", "r5_by_level.pg.sql"),
+        cypher: forms!("r5.cypher"),
+        dql: forms!("r5.dql", "r5_by_recurse.dql"),
     },
     Read {
         name: "r6",
@@ -80,6 +92,8 @@ pub static READS: [Read; 9] = [
         fields: &[],
         oql: forms!("r6.oql"),
         postgres: forms!("r6.pg.sql", "r6_by_level.pg.sql"),
+        cypher: forms!("r6.cypher"),
+        dql: forms!("r6.dql", "r6_by_recurse.dql"),
     },
     Read {
         name: "r7",
@@ -88,6 +102,8 @@ pub static READS: [Read; 9] = [
         fields: &["followed", "by"],
         oql: forms!("r7.oql", "r7_named_last.oql"),
         postgres: forms!("r7.pg.sql"),
+        cypher: forms!("r7.cypher", "r7_named_last.cypher"),
+        dql: forms!("r7.dql", "r7_by_paths.dql"),
     },
     Read {
         name: "r8",
@@ -96,6 +112,8 @@ pub static READS: [Read; 9] = [
         fields: &[],
         oql: forms!("r8.oql", "r8_by_exists.oql"),
         postgres: forms!("r8.pg.sql"),
+        cypher: forms!("r8.cypher", "r8_by_list.cypher"),
+        dql: forms!("r8.dql"),
     },
     Read {
         name: "r9",
@@ -104,6 +122,8 @@ pub static READS: [Read; 9] = [
         fields: &["steps"],
         oql: forms!("r9.oql"),
         postgres: forms!("r9.pg.sql", "r9_from_both_ends.pg.sql"),
+        cypher: forms!("r9.cypher", "r9_by_shortest_1.cypher"),
+        dql: forms!("r9.dql", "r9_from_both_ends.dql"),
     },
 ];
 

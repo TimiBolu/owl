@@ -1,0 +1,1 @@
+query q($p1: string) { q(func: uid($p1)) { n: count(~follows) } }

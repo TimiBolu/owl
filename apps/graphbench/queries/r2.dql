@@ -1,0 +1,3 @@
+query q($p1: string) {
+  q(func: uid($p1)) { follows (first: 10) @facets(orderdesc: at) { id: uid name } }
+}

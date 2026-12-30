@@ -1,0 +1,5 @@
+query q($p1: string) {
+  var(func: uid($p1)) { a as follows }
+  var(func: uid(a)) { one as math(1) follows { by as math(one) } }
+  q(func: uid(by), orderdesc: val(by), first: 10) { followed: uid by: val(by) }
+}

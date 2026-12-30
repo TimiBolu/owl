@@ -4,6 +4,7 @@ use crate::graph::{joined, name, Graph};
 use crate::reads::{Form, Read, READS};
 use crate::started::Started;
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::Value as Json;
 use std::io::Write;
 use std::path::Path;
 use storefront::{engines::Owl, wire};
@@ -17,6 +18,12 @@ pub trait System {
     /// The ways this system has of asking a read.
     fn forms(&self, read: &Read) -> &'static [Form];
 
+    /// Whether it can sort by a count and then by something else. Dgraph
+    /// cannot, so which of those with equal counts come first is its choice.
+    fn orders_ties(&self) -> bool {
+        true
+    }
+
     /// Ask, wait for the whole answer, and leave it undecoded.
     fn ask(&mut self, read: usize, form: usize, people: &[u32]) -> Result<()>;
 
@@ -24,7 +31,8 @@ pub trait System {
     fn answer(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Rows>;
 }
 
-const BATCH: usize = 5_000;
+/// Rows to a commit while loading.
+pub const BATCH: usize = 5_000;
 
 pub struct OwlServer {
     client: wire::Binary,
@@ -107,32 +115,34 @@ impl System for OwlServer {
     }
 
     fn answer(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Rows> {
-        use serde_json::Value as Json;
-        let text = |value: &Json| match value {
-            // A person's id is a number in the others.
+        let bytes = self.send(read, form, people)?;
+        // A person's id is a number in the others.
+        rows_of(&READS[read], serde_json::from_slice(&bytes)?, |value| match value {
             Json::String(text) => match text.strip_prefix('p').and_then(|digits| digits.parse::<u32>().ok()) {
                 Some(person) => person.to_string(),
                 None => text.clone(),
             },
             other => other.to_string(),
-        };
-        let bytes = self.send(read, form, people)?;
-        let rows: Vec<Json> = serde_json::from_slice(&bytes)?;
-        let fields = READS[read].fields;
-        rows.iter()
-            .map(|row| match row {
-                Json::Object(held) if fields.is_empty() => {
-                    ensure!(held.len() == 1, "one number was expected, not {row}");
-                    Ok(held.values().map(text).collect())
-                }
-                Json::Object(held) => fields
-                    .iter()
-                    .map(|field| held.get(*field).map(text).ok_or_else(|| anyhow!("{row} has no {field}")))
-                    .collect(),
-                one => Ok(vec![text(one)]),
-            })
-            .collect()
+        })
     }
+}
+
+/// The rows of an answer in JSON, with the fields in the order of the read.
+pub fn rows_of(read: &Read, rows: Vec<Json>, text: impl Fn(&Json) -> String) -> Result<Rows> {
+    rows.iter()
+        .map(|row| match row {
+            Json::Object(held) if read.fields.is_empty() => {
+                ensure!(held.len() == 1, "one number was expected, not {row}");
+                Ok(held.values().map(&text).collect())
+            }
+            Json::Object(held) => read
+                .fields
+                .iter()
+                .map(|field| held.get(*field).map(&text).ok_or_else(|| anyhow!("{row} has no {field}")))
+                .collect(),
+            one => Ok(vec![text(one)]),
+        })
+        .collect()
 }
 
 pub struct PostgresServer {

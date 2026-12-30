@@ -1,0 +1,4 @@
+query q($p1: string) {
+  var(func: uid($p1)) @recurse(depth: 2, loop: false) { a as follows }
+  q(func: uid(a)) { n: count(uid) }
+}
