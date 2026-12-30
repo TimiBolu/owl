@@ -7,6 +7,7 @@ use crate::reads::{Read, READS};
 use crate::systems::{OwlServer, PostgresServer, Rows, System};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 /// The hundred requests, the same for every system, are asked in turn.
@@ -33,9 +34,6 @@ impl Settings {
         READS.iter().enumerate().filter(move |(_, read)| wanted(read))
     }
 }
-
-/// A read's median in milliseconds, for each form and round.
-type Medians = Vec<Vec<f64>>;
 
 fn median(times: &mut [f64]) -> f64 {
     times.sort_by(f64::total_cmp);
@@ -104,6 +102,65 @@ fn time(system: &mut dyn System, read: usize, form: usize, requests: &[Vec<u32>]
     Ok(median(&mut times))
 }
 
+/// Ask until two readings running agree within a twentieth, or for ten
+/// readings.
+fn settle(system: &mut dyn System, read: usize, form: usize, requests: &[Vec<u32>], one: Duration) -> Result<()> {
+    let mut last = time(system, read, form, requests, one)?;
+    for _ in 0..10 {
+        let next = time(system, read, form, requests, one)?;
+        if (next - last).abs() <= last * 0.05 {
+            break;
+        }
+        last = next;
+    }
+    Ok(())
+}
+
+/// Ask every read in every form, over and over, until three times more makes
+/// them no faster than 3% on average. Java compiles what it runs often, and
+/// until it has, the first reads asked would look the slowest.
+fn warm(system: &mut dyn System, graph: &Graph, settings: &Settings) -> Result<()> {
+    let began = Instant::now();
+    let mut random = Random(4_242);
+    let mut asked = Vec::new();
+    for (at, read) in settings.reads() {
+        for many in [false, true] {
+            let requests: Vec<_> = (0..REQUESTS).map(|_| read.people(graph, many, &mut random)).collect();
+            asked.extend((0..system.forms(read).len()).map(|form| (at, form, requests.clone())));
+        }
+    }
+    let mut passes: Vec<f64> = Vec::new();
+    while passes.len() < 30 {
+        let mut logarithms = 0.0;
+        for (read, form, requests) in &asked {
+            logarithms += time(system, *read, *form, requests, Duration::from_millis(100))?.ln();
+        }
+        passes.push((logarithms / asked.len() as f64).exp());
+        if passes.len() > 3 && passes[passes.len() - 1] > passes[passes.len() - 4] * 0.97 {
+            break;
+        }
+    }
+    println!(
+        "{} warm after {} passes and {:.0} s: {:.3} ms on average at first, {:.3} at last",
+        system.name(),
+        passes.len(),
+        began.elapsed().as_secs_f64(),
+        passes[0],
+        passes[passes.len() - 1]
+    );
+    Ok(())
+}
+
+/// The speed in GHz of the core that now runs fastest: this laptop slows as
+/// it heats, and a system asked while it was hot would seem slower.
+fn clock() -> f64 {
+    let speed = |core: usize| {
+        let path = format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq");
+        std::fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()
+    };
+    (0..256).map_while(speed).fold(0.0, f64::max) / 1e6
+}
+
 pub fn run(settings: &Settings) -> Result<()> {
     let folder = storefront::scratch()?;
     let graph = Graph::new(settings.people, settings.follows);
@@ -131,35 +188,78 @@ pub fn run(settings: &Settings) -> Result<()> {
         return Ok(());
     }
 
+    println!();
+    for system in &mut systems {
+        warm(system.as_mut(), &graph, settings)?;
+    }
     println!("\nmilliseconds, the median of each round's median, and the lowest and highest");
+    let mut clocks: Vec<Vec<f64>> = vec![Vec::new(); systems.len()];
+    let mut summary = String::new();
     for many in [false, true] {
-        println!("\nabout people of {} follows", if many { "many" } else { "few" });
+        let title = format!("people of {} follows", if many { "many" } else { "few" });
+        println!("\nabout {title}");
+        let names: Vec<_> = systems.iter().map(|system| system.name()).collect();
+        writeln!(summary, "\n| {title} | {} |\n|---|{}", names.join(" | "), "---:|".repeat(names.len()))?;
         for (at, read) in settings.reads() {
             let mut random = Random(4_242);
             let requests: Vec<_> = (0..REQUESTS).map(|_| read.people(&graph, many, &mut random)).collect();
-            let mut medians: Vec<Medians> =
-                systems.iter().map(|system| vec![Vec::new(); system.forms(read).len()]).collect();
-            for _ in 0..settings.rounds {
-                for (system, medians) in systems.iter_mut().zip(&mut medians) {
-                    for (form, medians) in medians.iter_mut().enumerate() {
-                        medians.push(time(system.as_mut(), at, form, &requests, settings.time)?);
+            // A way of asking, and its median in each round.
+            struct Way {
+                system: usize,
+                form: usize,
+                relaxed: bool,
+                medians: Vec<f64>,
+            }
+            let mut ways = Vec::new();
+            for (system, asked) in systems.iter_mut().enumerate() {
+                let relaxes = asked.relax(false);
+                for form in 0..asked.forms(read).len() {
+                    settle(asked.as_mut(), at, form, &requests, settings.time)?;
+                    ways.push(Way { system, form, relaxed: false, medians: Vec::new() });
+                    if relaxes {
+                        ways.push(Way { system, form, relaxed: true, medians: Vec::new() });
                     }
                 }
             }
-            println!("{} {}", read.name, read.question);
-            for (system, medians) in systems.iter().zip(&mut medians) {
-                for ((file, _), medians) in system.forms(read).iter().zip(medians) {
-                    let middle = median(medians);
-                    println!(
-                        "    {:<11} {:<30} {middle:>9.3}  ({:.3} to {:.3})",
-                        system.name(),
-                        file,
-                        medians[0],
-                        medians[medians.len() - 1]
-                    );
+            for round in 0..settings.rounds {
+                // Every other round goes backwards, so that none is always
+                // asked when the machine is hottest.
+                let mut order: Vec<_> = ways.iter_mut().collect();
+                if round % 2 == 1 {
+                    order.reverse();
+                }
+                for way in order {
+                    let system = systems[way.system].as_mut();
+                    system.relax(way.relaxed);
+                    way.medians.push(time(system, at, way.form, &requests, settings.time)?);
+                    clocks[way.system].push(clock());
                 }
             }
+            println!("{} {}", read.name, read.question);
+            let mut best = vec![f64::INFINITY; systems.len()];
+            for way in &mut ways {
+                let middle = median(&mut way.medians);
+                let system = &systems[way.system];
+                println!(
+                    "    {:<11} {:<28} {:<8} {middle:>9.3}  ({:.3} to {:.3})",
+                    system.name(),
+                    system.forms(read)[way.form].0,
+                    if way.relaxed { "relaxed" } else { "" },
+                    way.medians[0],
+                    way.medians[way.medians.len() - 1]
+                );
+                if !way.relaxed {
+                    best[way.system] = best[way.system].min(middle);
+                }
+            }
+            let best: Vec<_> = best.iter().map(|best| format!("{best:.3}")).collect();
+            writeln!(summary, "| {} {} | {} |", read.name, read.question, best.join(" | "))?;
         }
+    }
+    println!("\nthe faster form of each, none of them relaxed\n{summary}");
+    for (system, clocks) in systems.iter().zip(&mut clocks) {
+        let middle = median(clocks);
+        println!("{:<11} fastest core at {middle:.2} GHz, {:.2} to {:.2}", system.name(), clocks[0], clocks[clocks.len() - 1]);
     }
     Ok(())
 }

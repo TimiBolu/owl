@@ -3,7 +3,7 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: steps 1 to 3 are done, in `apps/graphbench`. The rest is a plan.
+Status: steps 1 to 4 are done, in `apps/graphbench`. The rest is a plan.
 
 ## What it has to answer
 
@@ -122,7 +122,7 @@ disk. The disk's own count of flushes is beside each.
 | PostgreSQL 18 | 3,156 | 0.31 ms | 1 | 36,817 |
 | MongoDB 9.0.9 | 2,868 | 0.33 ms | 1 | 17,949 |
 | SQLite, no network | 2,563 | 0.27 ms | 1 | 60,164 |
-| Neo4j 2026.11 | 1,891 | 0.51 ms | 1 | none found |
+| Neo4j 2026.11 | 2,178 | 0.44 ms | 1 | none found |
 | Dgraph 25.5.2 | 186 | 5.20 ms | 19 | 932 |
 
 - Every system's durable setting does flush before it answers, so the durable
@@ -131,6 +131,8 @@ disk. The disk's own count of flushes is beside each.
 - Dgraph's 19 are its own. A trace shows it syncing its Raft log, that log's
   index, its value log and its memory table, each several times a commit. It
   looks the id up in the same request, as is usual there to keep it unique.
+- Neo4j was 1,891 through the community's Rust client, which makes a second
+  round trip for each query. The figure above is from step 4's own client.
 - Neo4j had 25 seconds to warm up; with three it made 448 commits a second.
 - One run of five seconds each, so differences of a few percent mean nothing.
 
@@ -204,19 +206,82 @@ graph. Owl with Neo4j, and Owl with Dgraph, also agreed on a sparse graph of
   hopeless. It is not a result. It showed Dgraph's own `shortest` taking 150
   ms, so a form that starts from both ends was written: 4 ms and 32 ms.
 
-For step 4 to settle:
-
-- Neo4j needs its warm-up: its first read took 1.2 ms and the same read
-  0.27 ms later on.
-- The Neo4j client sends a reset, one more round trip, each time it takes a
-  connection from its pool. A connection should be held instead, or the
-  small reads time the client.
-- Dgraph asks Zero for a timestamp for every read. Its `best_effort` reads
-  do not, and may be stale; they belong in the relaxed column.
-
 Repeat it with
 `target/release/graphbench reads --rounds 0 --checks 20`, and `--systems
 owl,dgraph` for some of them.
+
+## Step 4: the reads
+
+One client, 2026-12-30, on the charger. Milliseconds, the median of the
+rounds' medians, over a hundred people each. Every form in `queries/` was
+timed, and the fastest stands for each system. r2 and r3 are from a second
+run of five rounds, the rest from one of three.
+
+| People of few follows | Owl | PostgreSQL | Neo4j | Dgraph |
+|---|---:|---:|---:|---:|
+| r1 one person | **0.017** | 0.022 | 0.092 | 0.380 |
+| r2 ten newest | **0.028** | 0.035 | 0.114 | 0.511 |
+| r3 follower count | **0.020** | 0.025 | 0.102 | 0.378 |
+| r4 two hops | **0.029** | 0.063 | 0.128 | 0.544 |
+| r5 three hops | **0.094** | 0.296 | 0.205 | 1.255 |
+| r6 four hops | **0.681** | 2.053 | 0.842 | 6.181 |
+| r7 whom theirs follow | 0.098 | **0.056** | 0.153 | 0.645 |
+| r8 triangles | 0.101 | **0.043** | 0.122 | 0.565 |
+| r9 shortest path | 64.681 | 0.614 | **0.242** | 4.062 |
+
+| People of many follows | Owl | PostgreSQL | Neo4j | Dgraph |
+|---|---:|---:|---:|---:|
+| r1 one person | **0.016** | 0.022 | 0.091 | 0.385 |
+| r2 ten newest | 0.126 | **0.044** | 0.144 | 0.864 |
+| r3 follower count | 0.131 | **0.065** | 0.093 | 0.596 |
+| r4 two hops | **0.674** | 1.939 | 0.987 | 6.536 |
+| r5 three hops | **4.794** | 13.047 | 4.969 | 21.880 |
+| r6 four hops | 23.155 | 57.918 | **18.356** | 93.301 |
+| r7 whom theirs follow | 5.141 | **1.619** | 1.968 | 8.586 |
+| r8 triangles | 5.423 | **1.004** | 1.126 | 5.227 |
+| r9 shortest path | 119.323 | 14.800 | **0.226** | 24.148 |
+
+Against what was expected:
+
+- **Ahead of PostgreSQL on hops**, by two to three and a half times. As in
+  step 2, the lead does not grow with each hop.
+- **Ahead of Neo4j on r1 to r3 only for people of few follows.** For people
+  of many, r2 is level and r3 is lost.
+- **Hops against Neo4j**: ahead while few people are reached, level at three
+  hops from people of many follows, and 1.3 times behind at four. Neo4j gains
+  as the walk grows, so Owl spends more on each follow and less on each
+  query.
+- **Behind on r7 and r8** against PostgreSQL everywhere, and against Neo4j
+  for people of many follows, by 2.6 and 4.8 times.
+- **Behind Neo4j on r9**, as foreseen, but by some 270 and 530 times.
+- **Dgraph is behind Owl on all but r9**, and level on r8 for people of many
+  follows.
+
+How far to trust them:
+
+- **Small reads measure the server's front as much as its store.** A query
+  that finds one person takes Neo4j 0.09 ms and Dgraph 0.38 ms.
+- **Relaxed, Dgraph** answers r1 in 0.22 ms and r3 in 0.20 ms, about 0.17 ms
+  less, which is what asking Zero for a timestamp costs. Long reads gain
+  nothing. The others have no such reads.
+- **Neo4j is given its follower's id on each follow, with an index** on that
+  and the time. Without them r2 for people of many follows took 2.46 ms. It
+  is one more index to keep in step 5.
+- **Neo4j is asked by a small client of its own** in `src/bolt.rs`, as Owl
+  is. The community's made a second round trip for each query.
+- **Everybody was warm**: each system was asked every read over and over
+  until it got no faster, which took Neo4j 45 seconds and Dgraph 156.
+- **The clock differed.** The fastest core ran at a median of 3.7 GHz for
+  Owl, 3.6 for PostgreSQL, 3.5 for Neo4j and 3.1 for Dgraph, which spreads
+  its work over more cores. Differences under a fifth mean little.
+- Neo4j is the Community edition, and Dgraph is made for clusters.
+
+What Owl should fix, first the largest: r9, by searching from both ends; r8
+and r7, which read whole rows for one field; r3 and r2, which grow with how
+many follow or are followed; then the cost of each follow in a long walk.
+
+Repeat it with `target/release/graphbench reads --checks 20`, in a quarter of
+an hour, or `--only r2,r3` for some.
 
 ## Downloaded for step 1, with a yes
 
@@ -225,7 +290,7 @@ owl,dgraph` for some of them.
 | Neo4j Community 2026.11.0 | 245 MiB | step 1 |
 | Java 21 runtime (Temurin) | 49 MiB | step 1, to run Neo4j |
 | Dgraph 25.5.2 | 37 MiB | step 1 |
-| `neo4rs`, a Rust client for Neo4j | small | step 1 |
+| `neo4rs`, a Rust client for Neo4j, no longer used | small | step 1 |
 | `tonic` and `prost`, to call Dgraph | small | step 1 |
 
 `neo4rs` is made by the community, not by Neo4j, which has no Rust client.

@@ -52,7 +52,7 @@ pub static READS: [Read; 9] = [
         fields: &["id", "name", "at"],
         oql: forms!("r2.oql", "r2_from_follows.oql"),
         postgres: forms!("r2.pg.sql"),
-        cypher: forms!("r2.cypher", "r2_named_last.cypher"),
+        cypher: forms!("r2.cypher", "r2_named_last.cypher", "r2_from_index.cypher"),
         dql: forms!("r2.dql"),
     },
     Read {

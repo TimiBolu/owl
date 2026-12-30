@@ -99,6 +99,8 @@ pub struct DgraphServer {
     client: Dgraph,
     /// A person's uid less this is their number.
     before: u64,
+    /// Whether to read without asking Zero what the latest commit is.
+    best_effort: bool,
     _server: Started,
 }
 
@@ -142,7 +144,7 @@ impl DgraphServer {
             }
             add(quads)?;
         }
-        Ok(Self { client, before, _server: server })
+        Ok(Self { client, before, best_effort: false, _server: server })
     }
 
     fn send(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Vec<u8>> {
@@ -151,7 +153,7 @@ impl DgraphServer {
         };
         let vars = people.iter().enumerate().map(uid).collect();
         let query = READS[read].dql[form].1.to_string();
-        Ok(self.client.query(Request { query, vars, read_only: true, ..Default::default() })?.json)
+        Ok(self.client.query(Request { query, vars, read_only: true, best_effort: self.best_effort, ..Default::default() })?.json)
     }
 }
 
@@ -166,6 +168,11 @@ impl System for DgraphServer {
 
     fn orders_ties(&self) -> bool {
         false
+    }
+
+    fn relax(&mut self, on: bool) -> bool {
+        self.best_effort = on;
+        true
     }
 
     fn ask(&mut self, read: usize, form: usize, people: &[u32]) -> Result<()> {

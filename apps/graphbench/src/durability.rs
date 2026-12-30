@@ -80,12 +80,10 @@ fn mongodb(journal: bool) -> Result<(Add, Box<dyn std::any::Any>)> {
 
 fn neo4j() -> Result<(Add, Box<dyn std::any::Any>)> {
     let server = Started::new("neo4j", &[])?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let graph = crate::neo4j::connect(&runtime)?;
+    let mut bolt = crate::neo4j::connect()?;
     let add = move |id: &str| {
-        let create = neo4rs::query("CREATE (:Person {id: $id, name: $name})").param("id", id).param("name", "Ada");
-        runtime.block_on(graph.run(create))?;
-        Ok(())
+        let person = serde_json::json!({ "id": id, "name": "Ada" });
+        bolt.run("CREATE (:Person {id: $id, name: $name})", &person, true).map(|_| ())
     };
     Ok((Box::new(add), Box::new(server)))
 }

@@ -1,6 +1,7 @@
 //! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first three steps.
+//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first four steps.
 
+mod bolt;
 mod compare;
 mod dgraph;
 mod durability;
@@ -40,7 +41,7 @@ enum Command {
         /// People asked about in checking each read, of each size.
         #[arg(long, default_value_t = 5)]
         checks: usize,
-        /// Times the systems take turns at each read. None only checks.
+        /// Times the systems take turns, once each is warm, at each read. None only checks.
         #[arg(long, default_value_t = 3)]
         rounds: usize,
         /// Milliseconds for each form of each read in a round.

@@ -24,6 +24,12 @@ pub trait System {
         true
     }
 
+    /// Allow answers that may be out of date, or stop. `false` when the system
+    /// has no such reads.
+    fn relax(&mut self, _on: bool) -> bool {
+        false
+    }
+
     /// Ask, wait for the whole answer, and leave it undecoded.
     fn ask(&mut self, read: usize, form: usize, people: &[u32]) -> Result<()>;
 

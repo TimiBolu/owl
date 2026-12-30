@@ -1,84 +1,70 @@
 //! Neo4j, over Bolt.
 
+use crate::bolt::{Answer, Bolt};
 use crate::graph::{joined, name, Graph};
 use crate::reads::{Form, Read, READS};
 use crate::started::Started;
 use crate::systems::{rows_of, Rows, System, BATCH};
 use anyhow::Result;
-use neo4rs::{query, BoltType};
-use serde_json::{Map, Value as Json};
+use serde_json::{json, Value as Json};
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
 
-pub fn connect(runtime: &Runtime) -> Result<neo4rs::Graph> {
-    runtime.block_on(async {
-        // The port answers a little before the database does.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let graph = neo4rs::Graph::new("bolt://127.0.0.1:57687", "", "")?;
-            let made = graph.run(query("CREATE CONSTRAINT FOR (p:Person) REQUIRE p.id IS UNIQUE")).await;
-            match made {
-                Ok(_) => return Ok(graph),
-                Err(error) if Instant::now() > deadline => return Err(anyhow::Error::from(error)),
-                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
-            }
+/// Connect, once the server is ready, and make ids unique.
+pub fn connect() -> Result<Bolt> {
+    // The port answers a little before the database does.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let made = Bolt::connect("127.0.0.1:57687").and_then(|mut bolt| {
+            bolt.run("CREATE CONSTRAINT FOR (p:Person) REQUIRE p.id IS UNIQUE", &json!({}), true)?;
+            Ok(bolt)
+        });
+        match made {
+            Ok(bolt) => return Ok(bolt),
+            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
-    })
+    }
 }
 
 pub struct Neo4jServer {
-    runtime: Runtime,
-    graph: neo4rs::Graph,
+    bolt: Bolt,
     _server: Started,
 }
 
 impl Neo4jServer {
     pub fn load(graph: &Graph) -> Result<Self> {
         let server = Started::new("neo4j", &[])?;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let client = connect(&runtime)?;
-        let run = |cypher: &str, rows: Vec<Vec<BoltType>>| {
-            runtime.block_on(client.run(query(cypher).param("rows", rows)))
-        };
+        let mut bolt = connect()?;
         let everyone: Vec<u32> = (1..=graph.people).collect();
         for batch in everyone.chunks(BATCH) {
-            let row = |person: &u32| vec![(*person).into(), name(*person).into(), joined(*person).into()];
-            run(
-                "UNWIND $rows AS row CREATE (:Person {id: row[0], name: row[1], joined: row[2]})",
-                batch.iter().map(row).collect(),
-            )?;
+            let rows: Vec<Json> =
+                batch.iter().map(|person| json!([person, name(*person), joined(*person)])).collect();
+            let create = "UNWIND $rows AS row CREATE (:Person {id: row[0], name: row[1], joined: row[2]})";
+            bolt.run(create, &json!({ "rows": rows }), true)?;
         }
         for batch in graph.follows.chunks(BATCH) {
-            let row = |follow: &crate::graph::Follow| {
-                vec![follow.follower.into(), follow.followed.into(), follow.at.into()]
-            };
-            run(
-                "UNWIND $rows AS row MATCH (a:Person {id: row[0]}), (b:Person {id: row[1]})
-                 CREATE (a)-[:FOLLOWS {at: row[2]}]->(b)",
-                batch.iter().map(row).collect(),
-            )?;
+            let rows: Vec<Json> =
+                batch.iter().map(|follow| json!([follow.follower, follow.followed, follow.at])).collect();
+            let create = "UNWIND $rows AS row MATCH (a:Person {id: row[0]}), (b:Person {id: row[1]})
+                          CREATE (a)-[:FOLLOWS {follower: row[0], at: row[2]}]->(b)";
+            bolt.run(create, &json!({ "rows": rows }), true)?;
         }
+        // An index is on what a relationship holds, not on where it starts, so
+        // the follower's id is held too: the newest are then together, as the
+        // indexes of Owl and PostgreSQL have them.
+        bolt.run("CREATE INDEX FOR ()-[f:FOLLOWS]-() ON (f.follower, f.at)", &json!({}), true)?;
         // The plans go by the counts and indexes there are now.
-        runtime.block_on(async {
-            client.run(query("CALL db.awaitIndexes()")).await?;
-            client.run(query("CALL db.prepareForReplanning()")).await
-        })?;
-        Ok(Self { runtime, graph: client, _server: server })
+        bolt.run("CALL db.awaitIndexes()", &json!({}), true)?;
+        bolt.run("CALL db.prepareForReplanning()", &json!({}), true)?;
+        Ok(Self { bolt, _server: server })
     }
 
-    fn send(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Vec<neo4rs::Row>> {
-        let mut asked = query(READS[read].cypher[form].1).param("p1", people[0]);
-        if let Some(second) = people.get(1) {
-            asked = asked.param("p2", *second);
-        }
-        self.runtime.block_on(async {
-            let mut stream = self.graph.execute(asked).await?;
-            let mut rows = Vec::new();
-            while let Some(row) = stream.next().await? {
-                rows.push(row);
-            }
-            Ok(rows)
-        })
+    fn send(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Answer> {
+        let parameters = match people {
+            [one] => json!({ "p1": one }),
+            _ => json!({ "p1": people[0], "p2": people[1] }),
+        };
+        self.bolt.run(READS[read].cypher[form].1, &parameters, false)
     }
 }
 
@@ -96,9 +82,8 @@ impl System for Neo4jServer {
     }
 
     fn answer(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Rows> {
-        let rows = self.send(read, form, people)?;
-        let rows = rows.iter().map(|row| Ok(Json::Object(row.to::<Map<String, Json>>()?)));
-        rows_of(&READS[read], rows.collect::<Result<_>>()?, |value| match value {
+        let rows = self.send(read, form, people)?.rows()?;
+        rows_of(&READS[read], rows, |value| match value {
             Json::String(text) => text.clone(),
             other => other.to_string(),
         })
