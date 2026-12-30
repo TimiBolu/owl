@@ -374,7 +374,6 @@ fn engine_in_groups(orders: &[Order], moves: &[(usize, usize)], index: usize, gr
     began.elapsed().as_nanos() as f64 / count as f64
 }
 
-/// The least of three runs, which is the one least disturbed.
 /// Rows under a key, as the engine holds them: one without an allocation.
 #[derive(Clone)]
 enum Under {
@@ -550,6 +549,7 @@ fn copied_where_changed<const WIDTH: usize>(
     (each, rows)
 }
 
+/// The least of three runs, which is the one least disturbed.
 fn least(mut run: impl FnMut() -> f64) -> f64 {
     (0..3).map(|_| run()).fold(f64::MAX, f64::min)
 }

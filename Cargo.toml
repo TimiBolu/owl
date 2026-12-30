@@ -166,6 +166,11 @@ name = "index_key_bench"
 path = "benches/index_key_bench.rs"
 harness = false
 
+[[bench]]
+name = "row_copy_bench"
+path = "benches/row_copy_bench.rs"
+harness = false
+
 # In a browser, randomness comes from the browser.
 # Patterns. In a browser the engine is fetched before it runs, so its size is
 # a wait: there regex is built without the parts that only make it faster,
