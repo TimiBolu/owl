@@ -38,7 +38,7 @@ pub(crate) enum Part {
     Hold,
     /// For each commit in a group, in turn: the keys it writes and the check
     /// against other transactions; planning its changes; validating them;
-    /// encoding the log frame; writing it; applying it to memory, once the
+    /// encoding the log frame; writing the group's frames; applying it to memory, once the
     /// whole group is ordered; recording it for later conflict checks.
     Keys,
     Plan,
@@ -81,14 +81,16 @@ pub(crate) enum Part {
     /// Inside apply: once the rows are done, finishing the index work, or
     /// waiting for the helpers that are.
     ApplyHelpers,
+    /// Making a commit ready on its own thread, before it queues.
+    Prepare,
 }
 
-const NAMES: [&str; 33] = [
+const NAMES: [&str; 34] = [
     "commits", "followers", "groups", "flushes", "commit", "begin", "close",
     "lock_wait", "state_wait", "hold", "keys", "plan", "validate", "encode", "append", "apply",
     "record", "sync_wait", "flush", "notify", "wake", "after", "forget", "unlock", "apply_before",
     "apply_indexes", "apply_references", "apply_row", "apply_budget", "state_reads",
-    "state_read_wait", "order", "apply_helpers",
+    "state_read_wait", "order", "apply_helpers", "prepare",
 ];
 
 static TOTALS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];

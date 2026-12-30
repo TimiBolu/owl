@@ -385,6 +385,15 @@ impl RecordCodec {
         Ok(record)
     }
 
+    /// Give an encoded record the reference its document is stored under.
+    pub(crate) fn place(record: &mut [u8], object_ref: ObjRef) {
+        put_u16(record, 16, object_ref.collection_id());
+        put_u16(record, 18, object_ref.generation());
+        put_u32(record, 20, object_ref.object_id());
+        let checksum = record_checksum(record);
+        put_u32(record, 64, checksum);
+    }
+
     pub(crate) fn header(record: &[u8]) -> OQLResult<RecordHeader> {
         validate_header(record)
     }

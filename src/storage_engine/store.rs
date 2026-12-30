@@ -44,6 +44,7 @@ use web_time::Instant;
 use super::commit_trace::{self, Part};
 use super::index_work::IndexWork;
 use super::ordered::{Changes, ConflictLog, Ordered, UniqueKey, UniqueKeys, WrittenKeys};
+use super::prepared::{Catalog, CatalogId, CollectionCatalog, Prepared, PreparedPut};
 use super::reads::{self, ReadFloor, Unsynced};
 
 const WAL_MAGIC: [u8; 4] = *b"OWLW";
@@ -76,6 +77,9 @@ const WAL_LEGACY_VERSION: u16 = 2;
 const WAL_HEADER_LEN: usize = 24;
 const WAL_SYNCED_POINT_LEN: usize = 8;
 const MAX_WAL_FRAME: usize = 64 * 1024 * 1024;
+/// Past this much of a group's log, what is ordered is written and applied
+/// before more is.
+const MOST_FRAMES_HELD: usize = 1024 * 1024;
 
 /// CRC-16/CCITT-FALSE. Small enough to fit the two reserved header bytes
 /// while still detecting every single-bit and every burst error up to 16 bits
@@ -864,6 +868,9 @@ enum Rows<'a> {
 
 #[derive(Default)]
 struct State {
+    /// Changes with every change to a schema, an index, or the fields a
+    /// collection's records are encoded with.
+    catalog_id: CatalogId,
     /// For each collection, the commit that last wrote one of its rows.
     /// What is built from a collection's rows is good until this moves.
     collection_stamps: HashMap<String, u64>,
@@ -2707,6 +2714,7 @@ struct PendingCommit {
     operations: Vec<WriteOperation>,
     transaction: Option<u64>,
     reserved: ReservedRefs,
+    prepared: Option<Prepared>,
     done: CommitDone,
 }
 
@@ -2793,6 +2801,9 @@ pub struct StoreCore {
     /// says so, and a promised reference under its write lock, so whichever
     /// comes later sees the other's.
     ordered_object_ids: Mutex<HashMap<u16, u32>>,
+    /// The state's catalog, for commits to be made ready by without the
+    /// state. Made when one asks and forgotten when it changes.
+    catalog: RwLock<Option<Arc<Catalog>>>,
     next_transaction_id: AtomicU64,
     checkpoint_sequence: AtomicU64,
     /// The file system to publish through after each checkpoint, when the
@@ -3444,6 +3455,7 @@ impl RustStore {
             commit_queue: Mutex::new(CommitQueue::default()),
             conflicts: Mutex::new(ConflictLog::default()),
             ordered_object_ids: Mutex::default(),
+            catalog: RwLock::default(),
             next_transaction_id: AtomicU64::new(1),
             checkpoint_sequence: AtomicU64::new(checkpoint_sequence),
             publisher: Mutex::new(None),
@@ -3775,6 +3787,8 @@ impl RustStore {
         }
 
         let began = commit_trace::now();
+        let prepared = self.prepare(&operations);
+        commit_trace::since(Part::Prepare, began);
         let done: CommitDone = Arc::new((Mutex::new(None), Condvar::new()));
         let is_leader = {
             let mut queue = self
@@ -3785,6 +3799,7 @@ impl RustStore {
                 operations,
                 transaction,
                 reserved: reserved.clone(),
+                prepared,
                 done: done.clone(),
             });
             if queue.draining {
@@ -3826,6 +3841,23 @@ impl RustStore {
                 .wait(guard)
                 .map_err(|_| OQLError::generic("commit result lock poisoned"))?;
         }
+    }
+
+    /// Do what can be done of a commit before it queues.
+    fn prepare(&self, operations: &[WriteOperation]) -> Option<Prepared> {
+        let held = self.catalog.read().ok()?.clone();
+        let catalog = match held {
+            Some(catalog) => catalog,
+            None => {
+                // Kept while the state is still held to read: a commit that
+                // changes the catalog forgets it with the state held to write.
+                let state = self.state.read().ok()?;
+                let catalog = Arc::new(catalog_of(&state));
+                *self.catalog.write().ok()? = Some(catalog.clone());
+                catalog
+            }
+        };
+        Prepared::of(&catalog, operations)
     }
 
     fn drain_commit_queue(&self) {
@@ -3906,19 +3938,22 @@ impl RustStore {
             let ordering_since = commit_trace::now();
             let mut ordered = Ordered::default();
             let mut batches: Vec<(WalBatch, Vec<Document>)> = Vec::new();
+            let mut frames = Vec::new();
             let first = outcomes.len();
             // A change to a schema or an index is planned against the state
             // alone, and one to a collection's fields changes what later
             // commits are encoded with. So the first has everything ahead
             // of it applied, and either is applied before what follows.
-            while let Some(item) = items.next_if(|item| batches.is_empty() || !item.changes_catalog()) {
+            while let Some(item) = items.next_if(|item| {
+                batches.is_empty() || (!item.changes_catalog() && frames.len() < MOST_FRAMES_HELD)
+            }) {
                 let done = item.done.clone();
                 let lsn = batches.last().map_or(state.committed_lsn, |(batch, _)| batch.lsn);
                 let followed = items.peek().is_some();
                 let mut last = false;
                 outcomes.push((
                     done,
-                    self.order_commit(&state, &wal, &mut ordered, item, lsn, followed).map(|batch| {
+                    self.order_commit(&state, &mut frames, &mut ordered, item, lsn, followed).map(|batch| {
                         let lsn = batch.0.lsn;
                         last = batch.0.changes_catalog();
                         batches.push(batch);
@@ -3929,11 +3964,24 @@ impl RustStore {
                     break;
                 }
             }
-            drop(state);
-            commit_trace::since(Part::Order, ordering_since);
             let Some(through) = batches.last().map(|(batch, _)| batch.lsn) else {
                 continue;
             };
+            let mut appending = commit_trace::start();
+            let appended = self.append_frames(&wal, through, &frames);
+            appending.lap(Part::Append);
+            drop(state);
+            commit_trace::since(Part::Order, ordering_since);
+            if let Err(error) = appended {
+                // How much of them the log has is not known, so none is
+                // applied, and the store takes no more commits.
+                for (_, outcome) in &mut outcomes[first..] {
+                    if outcome.is_ok() {
+                        *outcome = Err(error.clone());
+                    }
+                }
+                continue;
+            }
 
             let mut waited = commit_trace::start();
             let Ok(mut state) = self.state.write() else {
@@ -3971,6 +4019,11 @@ impl RustStore {
             if let Ok(mut conflicts) = self.conflicts.lock() {
                 conflicts.applied(through);
             }
+            if let Ok(mut catalog) = self.catalog.write() {
+                if catalog.as_ref().is_some_and(|held| held.id != state.catalog_id) {
+                    *catalog = None;
+                }
+            }
             max_lsn = Some(through);
             self.memory_short.store(state.tight(), Ordering::Release);
             let mut letting_go = commit_trace::start();
@@ -3983,19 +4036,20 @@ impl RustStore {
     }
 
     /// Give one commit its place after commit `after`: check it, plan it,
-    /// number it and log it. It is not applied. `followed` says whether
-    /// another may be ordered before it is, and must see what it changes.
+    /// number it and put its log frame after those in `frames`. It is
+    /// neither written nor applied. `followed` says whether another may be
+    /// ordered before it is, and must see what it changes.
     fn order_commit(
         &self,
         state: &State,
-        wal: &Option<Box<dyn FileHandle>>,
+        frames: &mut Vec<u8>,
         ordered: &mut Ordered,
         item: PendingCommit,
         after: u64,
         followed: bool,
     ) -> OQLResult<(WalBatch, Vec<Document>)> {
-        // Asked for each: an append that failed in this group left the end
-        // of the log unknown.
+        // Asked for each: an append that failed earlier in this group left
+        // the end of the log unknown.
         if self.poisoned.load(Ordering::Acquire) {
             return Err(OQLError::storage_error(
                 "storage writer is poisoned after a failed WAL append; reopen to recover",
@@ -4006,6 +4060,7 @@ impl RustStore {
             operations,
             transaction,
             reserved,
+            prepared,
             done: _,
         } = item;
         let mut step = commit_trace::start();
@@ -4020,10 +4075,17 @@ impl RustStore {
             OQLError::storage_error("commit sequence number space exhausted", None)
         })?;
         step.lap(Part::Keys);
-        let (mutations, changes) = Self::plan_mutations(state, ordered, operations, &reserved, followed)?;
+        // Made ready by another catalog, it is planned from the start.
+        let prepared = prepared.filter(|prepared| prepared.catalog == state.catalog_id);
+        let (puts, documents) = prepared.map(|made| (made.puts, made.documents)).unzip();
+        let (mutations, changes) =
+            Self::plan_mutations(state, ordered, operations, &reserved, puts, followed)?;
         step.lap(Part::Plan);
         let batch = WalBatch { lsn, mutations };
-        let decoded = Self::validate_batch(state, &batch)?;
+        let decoded = match documents {
+            Some(documents) => documents,
+            None => Self::validate_batch(state, &batch)?,
+        };
         step.lap(Part::Validate);
         let payload = bincode::serialize(&batch).map_err(|e| {
             OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
@@ -4045,8 +4107,8 @@ impl RustStore {
                 *held = (*held).max(*next);
             }
         }
-        self.append_frame_at(wal, lsn, &payload)?;
-        step.lap(Part::Append);
+        self.add_frame(frames, lsn, &payload)?;
+        step.lap(Part::Encode);
         // Commits are ordered one at a time, so nothing was noted since the
         // check above.
         if let Ok(mut conflicts) = self.conflicts.lock() {
@@ -6602,10 +6664,11 @@ impl RustStore {
         ordered: &Ordered,
         operations: Vec<WriteOperation>,
         reserved: &ReservedRefs,
+        prepared: Option<Vec<PreparedPut>>,
         followed: bool,
     ) -> OQLResult<(Vec<Mutation>, Changes)> {
         if !operations.iter().any(WriteOperation::changes_catalog) {
-            return Self::plan_data_mutations(state, ordered, operations, reserved, followed);
+            return Self::plan_data_mutations(state, ordered, operations, reserved, prepared, followed);
         }
 
         let mut collection_ids = state.collection_ids.clone();
@@ -6778,6 +6841,7 @@ impl RustStore {
         ordered: &Ordered,
         operations: Vec<WriteOperation>,
         reserved: &ReservedRefs,
+        prepared: Option<Vec<PreparedPut>>,
         followed: bool,
     ) -> OQLResult<(Vec<Mutation>, Changes)> {
         let stored_ref = |schema: &str, id: &DocumentId| match ordered.row(schema, id) {
@@ -6786,6 +6850,7 @@ impl RustStore {
         };
         let mut changes = Changes::default();
         let multi = operations.len() > 1;
+        let mut prepared = prepared.map(Vec::into_iter);
         let mut new_collection_ids = HashMap::<String, u16>::new();
         let mut next_collection_id = state.next_collection_id.max(1);
         let mut known_documents = HashMap::<(String, DocumentId), Option<ObjRef>>::new();
@@ -6796,8 +6861,9 @@ impl RustStore {
         for operation in operations {
             match operation {
                 WriteOperation::PutDocument(document) => {
+                    let ready = prepared.as_mut().and_then(Iterator::next);
                     let schema = state.schemas.get(document.schema.as_str());
-                    if let Some(schema) = schema {
+                    if let (Some(schema), None) = (schema, &ready) {
                         schema.validate_document(&document.fields)?;
                     }
                     let collection_id =
@@ -6861,23 +6927,36 @@ impl RustStore {
                         }
                     }
 
-                    let mut unique_keys = Vec::new();
-                    if let Some(indexes) = state.scalar_indexes.get(document.schema.as_str()) {
-                        for (place, index) in indexes.iter().enumerate() {
-                            validate_index_definition(index)?;
-                            let key = document_index_key(&document, index)?;
-                            if index.unique {
-                                let key = (collection_id, place, key);
-                                let written = [&changes.unique, &ordered.unique];
-                                if unique_key_is_taken(state, written, index, object_ref, &key)? {
-                                    return Err(unique_violation(index, &document));
+                    let indexes = state.scalar_indexes.get(document.schema.as_str());
+                    let indexes = indexes.map_or(&[][..], Vec::as_slice);
+                    let (record, unique_keys) = match ready {
+                        Some(ready) => (Some(ready.record), ready.unique_keys),
+                        None => {
+                            let mut unique_keys = Vec::new();
+                            for (place, index) in indexes.iter().enumerate() {
+                                validate_index_definition(index)?;
+                                let key = document_index_key(&document, index)?;
+                                if index.unique {
+                                    unique_keys.push((collection_id, place, key));
                                 }
-                                unique_keys.push(key);
                             }
+                            (None, unique_keys)
+                        }
+                    };
+                    for key in &unique_keys {
+                        let index = &indexes[key.1];
+                        let written = [&changes.unique, &ordered.unique];
+                        if unique_key_is_taken(state, written, index, object_ref, key)? {
+                            return Err(unique_violation(index, &document));
                         }
                     }
                     if (multi || followed) && !unique_keys.is_empty() {
                         changes.unique.set(object_ref, unique_keys);
+                    }
+                    if let Some(mut record) = record {
+                        RecordCodec::place(&mut record, object_ref);
+                        mutations.push(Mutation::PutDocument { record, object_ref });
+                        continue;
                     }
 
                     let previous = new_schema_versions
@@ -6972,9 +7051,6 @@ impl RustStore {
         Ok((mutations, changes))
     }
 
-    /// Write one frame at the end of the WAL using positional `write_at` so
-    /// appends can run concurrently with `wal.sync()`. It is in the file when
-    /// this returns, and on disk once a sync follows.
     /// Fill the log with zeros ahead of a frame that ends at `end`, if it
     /// used up what was filled. Failing to is no failure of the commit: the
     /// frame is written, and only its sync costs more.
@@ -6999,47 +7075,55 @@ impl RustStore {
         self.wal_filled_len.store(at, Ordering::Release);
     }
 
-    fn append_frame_at(
+    /// Write a group's frames at the end of the WAL using positional
+    /// `write_at` so appends can run concurrently with `wal.sync()`. They are
+    /// in the file when this returns, and on disk once a sync follows.
+    fn append_frames(
         &self,
         wal: &Option<Box<dyn FileHandle>>,
-        lsn: u64,
-        payload: &[u8],
+        last_lsn: u64,
+        frames: &[u8],
     ) -> OQLResult<()> {
-        let current_size = self.wal_written_len.load(Ordering::Acquire) as usize;
-        let frame_size = (WAL_HEADER_LEN + WAL_SYNCED_POINT_LEN).saturating_add(payload.len());
-        if self.max_size_bytes > 0 && current_size.saturating_add(frame_size) > self.max_size_bytes
-        {
+        let end = self.wal_written_len.load(Ordering::Acquire);
+        let new_len = end + frames.len() as u64;
+        let written = match wal.as_ref() {
+            Some(wal) => {
+                // Filled before the frames are written, so that nothing done
+                // to the disk stands between logging commits and applying
+                // them.
+                self.fill_wal_past(wal.as_ref(), new_len);
+                write_all_at(wal.as_ref(), frames, end)
+                    .map_err(|error| storage_io("append WAL batch", &self.wal_path, error))
+            }
+            None => Err(OQLError::storage_error("active WAL handle is unavailable", None)),
+        };
+        if written.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+            return written;
+        }
+        self.wal_written_len.store(new_len, Ordering::Release);
+        self.written_lsn.store(last_lsn, Ordering::Release);
+        if let Ok(mut cursor) = self.wal_cursor.lock() {
+            *cursor = (last_lsn, new_len);
+        }
+        Ok(())
+    }
+
+    /// Put a commit's frame after the `frames` that are to be appended to
+    /// the log together.
+    fn add_frame(&self, frames: &mut Vec<u8>, lsn: u64, payload: &[u8]) -> OQLResult<()> {
+        let start = self.wal_written_len.load(Ordering::Acquire) as usize + frames.len();
+        let size = (WAL_HEADER_LEN + WAL_SYNCED_POINT_LEN).saturating_add(payload.len());
+        if self.max_size_bytes > 0 && start.saturating_add(size) > self.max_size_bytes {
             return Err(OQLError::storage_error(
                 "configured storage size limit reached",
                 None,
             ));
         }
-
-        let head = encode_wal_frame_head(
-            lsn,
-            self.wal_synced_len.load(Ordering::Acquire).min(current_size as u64),
-            payload,
-        );
-        let mut frame = Vec::with_capacity(frame_size);
-        frame.extend_from_slice(&head);
-        frame.extend_from_slice(payload);
-
-        let wal = wal
-            .as_ref()
-            .ok_or_else(|| OQLError::storage_error("active WAL handle is unavailable", None))?;
-        // Filled before the frame is written, so that nothing done to the
-        // disk stands between logging a commit and applying it.
-        let new_len = (current_size + frame_size) as u64;
-        self.fill_wal_past(wal.as_ref(), new_len);
-        if let Err(error) = write_all_at(wal.as_ref(), &frame, current_size as u64) {
-            self.poisoned.store(true, Ordering::Release);
-            return Err(storage_io("append WAL batch", &self.wal_path, error));
-        }
-        self.wal_written_len.store(new_len, Ordering::Release);
-        self.written_lsn.store(lsn, Ordering::Release);
-        if let Ok(mut cursor) = self.wal_cursor.lock() {
-            *cursor = (lsn, new_len);
-        }
+        let synced = self.wal_synced_len.load(Ordering::Acquire).min(start as u64);
+        frames.reserve(size);
+        frames.extend_from_slice(&encode_wal_frame_head(lsn, synced, payload));
+        frames.extend_from_slice(payload);
         Ok(())
     }
 
@@ -7603,6 +7687,7 @@ impl RustStore {
         }
         for mutation in batch.mutations {
             if !matches!(mutation, Mutation::PutDocument { .. } | Mutation::DeleteDocument { .. }) {
+                state.catalog_id = CatalogId::default();
                 state.unsynced.catalog = batch_lsn;
             }
             match mutation {
@@ -11743,7 +11828,7 @@ fn validate_index_definition(index: &ScalarIndexDefinition) -> OQLResult<()> {
     Ok(())
 }
 
-fn document_index_key(document: &Document, index: &ScalarIndexDefinition) -> OQLResult<Vec<u8>> {
+pub(super) fn document_index_key(document: &Document, index: &ScalarIndexDefinition) -> OQLResult<Vec<u8>> {
     if document.schema != index.schema {
         return Err(OQLError::storage_error(
             "document schema does not match scalar index",
@@ -11818,6 +11903,31 @@ fn unique_violation(index: &ScalarIndexDefinition, candidate: &Document) -> OQLE
             index.schema, candidate.id
         ),
     }
+}
+
+/// What commits can be made ready by, of the state as it is.
+fn catalog_of(state: &State) -> Catalog {
+    let mut collections = HashMap::with_capacity(state.collection_ids.len());
+    for (name, &id) in &state.collection_ids {
+        let schema = state.schemas.get(name).cloned();
+        let compiled = state
+            .current_schema_versions
+            .get(name)
+            .and_then(|version| state.compiled_schemas.get(&(id, *version)));
+        let Some(compiled) = compiled else {
+            continue;
+        };
+        let settled = schema.as_ref().is_none_or(|schema| {
+            compiled.fields.len() == schema.fields.len()
+                && compiled.fields.iter().all(|field| schema.fields.contains_key(&field.name))
+        });
+        let indexes = state.scalar_indexes.get(name).cloned().unwrap_or_default();
+        if settled && indexes.iter().all(|index| validate_index_definition(index).is_ok()) {
+            let compiled = compiled.clone();
+            collections.insert(name.clone(), CollectionCatalog { id, schema, compiled, indexes });
+        }
+    }
+    Catalog { id: state.catalog_id, collections }
 }
 
 /// Whether a row other than `row` has `key` in a unique index, by what
@@ -20163,7 +20273,11 @@ mod tests {
     fn commit_together(store: &RustStore, batches: Vec<Vec<WriteOperation>>) -> Vec<Result<u64, String>> {
         let items = batches
             .into_iter()
-            .map(|operations| PendingCommit {
+            .enumerate()
+            .map(|(at, operations)| PendingCommit {
+                // Before anything ahead of it in the group is ordered, as
+                // a commit that queues is; and some not at all.
+                prepared: (at % 4 != 3).then(|| store.prepare(&operations)).flatten(),
                 operations,
                 transaction: None,
                 reserved: ReservedRefs::new(),
@@ -20288,6 +20402,86 @@ mod tests {
             }
         }
         assert!(accepted > 1_000 && refused.len() == 2, "{accepted} accepted, refused for {refused:?}");
+    }
+
+    /// A commit is made ready by the catalog as it is, so one made ready
+    /// before the catalog changed must be told from one made ready after.
+    #[test]
+    fn commits_are_made_ready_by_the_catalog_as_it_is() {
+        let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(43));
+        let store = RustStore::new_with_fs("ready.owl", 64 * 1024 * 1024, files).unwrap();
+        let put = |id: &str, fields: &[&str]| {
+            let fields = fields.iter().map(|name| (name.to_string(), Value::Integer(7)));
+            vec![WriteOperation::PutDocument(Document::with_id(
+                id.into(),
+                "users".into(),
+                crate::document::Fields::from_iter(fields),
+            ))]
+        };
+        let now = |store: &RustStore| store.state.read().unwrap().catalog_id;
+
+        assert!(store.prepare(&put("a", &["email"])).is_none(), "the collection is not there yet");
+        store.write_batch(put("a", &["email"])).unwrap();
+        let before = store.prepare(&put("b", &["email"])).expect("nothing new in it");
+        assert!(before.catalog == now(&store));
+        assert_eq!(before.puts.len(), 1);
+        assert!(before.puts[0].unique_keys.is_empty());
+        assert!(store.prepare(&put("b", &["email", "phone"])).is_none(), "a field is new");
+
+        store.write_batch(put("a", &["email"])).unwrap();
+        assert!(before.catalog == now(&store), "a row changes no catalog");
+
+        let index = ScalarIndexDefinition {
+            name: "email".into(),
+            schema: "users".into(),
+            fields: vec!["email".into()],
+            unique: true,
+        };
+        store.write_batch(vec![WriteOperation::PutScalarIndex(index)]).unwrap();
+        assert!(before.catalog != now(&store));
+        let after = store.prepare(&put("b", &["email"])).expect("nothing new in it");
+        assert!(after.catalog == now(&store));
+        assert_eq!(after.puts[0].unique_keys.len(), 1);
+
+        // Made ready before there was an index to be unique in.
+        let late = PendingCommit {
+            operations: put("b", &["email"]),
+            transaction: None,
+            reserved: ReservedRefs::new(),
+            prepared: Some(before),
+            done: Arc::new((Mutex::new(None), Condvar::new())),
+        };
+        let (outcomes, _) = store.write_and_apply_group(vec![late], store.commit_lock.lock());
+        assert!(outcomes[0].1.as_ref().unwrap_err().to_string().contains("unique"));
+        store.write_batch(put("a", &["email"])).unwrap();
+    }
+
+    /// A group's frames are written together, so when that fails none of its
+    /// commits is taken, and no later one is until the store is opened again.
+    #[test]
+    fn a_group_whose_frames_cannot_be_written_is_refused_whole() {
+        let files = Arc::new(SimulatedFileSystem::new(44));
+        let open = || RustStore::new_with_fs("refused.owl", 64 * 1024 * 1024, files.clone()).unwrap();
+        let store = open();
+        let put = |id: &str| {
+            vec![WriteOperation::PutDocument(Document::with_id(
+                id.into(),
+                "notes".into(),
+                crate::document::Fields::from_iter([("n".into(), Value::Integer(1))]),
+            ))]
+        };
+        store.write_batch(put("a")).unwrap();
+        // With no log to write to, nothing of the group can be in it.
+        let log = store.wal.write().unwrap().take();
+        let outcomes = commit_together(&store, vec![put("b"), put("c"), put("d")]);
+        assert!(outcomes.iter().all(Result::is_err), "{outcomes:?}");
+        *store.wal.write().unwrap() = log;
+        assert!(store.write_batch(put("e")).is_err());
+        assert_eq!(everything_in(&store).len(), 2);
+        drop(store);
+        let store = open();
+        assert_eq!(everything_in(&store).len(), 2);
+        store.write_batch(put("b")).unwrap();
     }
 
     /// One commit of a group that cannot be logged is refused alone.

@@ -47,6 +47,7 @@ def report(burst):
     print(f"  state held for writing {100 * d['hold'] / 1e9 / seconds:.0f}% of the time")
     print("  µs for each commit")
     print(f"    {'whole commit, as its thread saw it':<40}{us('commit', commits):9.1f}")
+    print(f"    {'prepared, before it queues':<40}{us('prepare', commits):9.1f}")
     print(f"    {'ordered, with readers going on':<40}{us('order', commits):9.1f}")
     for name in IN_ORDER:
         print(f"      {name:<38}{us(name, commits):9.1f}")

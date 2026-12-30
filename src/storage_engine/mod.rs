@@ -20,6 +20,7 @@ mod object_ref;
 mod object_store;
 mod ordered;
 mod parts;
+mod prepared;
 mod reads;
 mod record;
 mod s3;
