@@ -4308,14 +4308,15 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
                 match &aggregate.input {
                     RowInput::Rows => accumulator.count += 1,
-                    RowInput::Slot(slot) => accumulator.push(current[*slot])?,
+                    RowInput::Slot(slot) => self.accumulate(accumulator, current[*slot])?,
                     evaluated => {
                         match self.fold_input(evaluated, document, &current, &mut memos, &mut remembered)? {
                             Held::Owned(value) => {
-                                accumulator.push(Some(ProjectedValueRef::Value(&value)))?
+                                self.accumulate(accumulator, Some(ProjectedValueRef::Value(&value)))?
                             }
-                            Held::Remembered(index) => accumulator
-                                .push(Some(ProjectedValueRef::Value(&remembered[index])))?,
+                            Held::Remembered(index) => {
+                                self.accumulate(accumulator, Some(ProjectedValueRef::Value(&remembered[index])))?
+                            }
                         }
                     }
                 }
@@ -5964,7 +5965,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(Some(documents));
         }
 
-        if Self::filters_on_a_reference(filters, &schema) {
+        if Self::filters_on_a_reference(filters, &schema)
+            || Self::sorts_by_a_reference(&query.operations, &schema)
+        {
             return Ok(None);
         }
 
@@ -6085,7 +6088,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         }
         // The types whose keys an index orders as `sort` does. A reference
-        // is not one: `sort` leaves references as it found them.
+        // is not one: an index holds where its row is, not that row's id.
         let declared = match crate::schema::DocumentSystemField::from_name(field) {
             Some(system) => system.field_type(),
             None => match schema.fields.get(field.as_str()) {
@@ -6616,7 +6619,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Some(schema) = schema else {
             return Ok(None);
         };
-        if Self::filters_on_a_reference(&query.operations, &schema) {
+        if Self::filters_on_a_reference(&query.operations, &schema)
+            || Self::sorts_by_a_reference(&query.operations, &schema)
+        {
             return Ok(None);
         }
         // Planned once and remembered, a refusal included: a query the
@@ -6715,6 +6720,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
             collection: query.collection.clone(),
             operations, ..Default::default()
         })
+    }
+
+    /// Whether a sort has a reference among its keys. The pipeline and the
+    /// indexes hold where the row referred to is, and a sort goes by its id.
+    fn sorts_by_a_reference(operations: &[Operation], schema: &Schema) -> bool {
+        let refers = |field: &crate::parser::SortField| {
+            let Expression::FieldAccess(FieldAccess { path }) = &field.expression else {
+                return false;
+            };
+            let mut declared = path.first().and_then(|name| schema.fields.get(name));
+            while let Some(FieldType::Optional(inner)) = declared {
+                declared = Some(inner);
+            }
+            matches!(declared, Some(FieldType::Reference(_)))
+        };
+        operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::Sort(sort) if sort.fields.iter().any(refers)))
     }
 
     /// Whether a filter compares a reference with a value. The planner's
@@ -12404,6 +12427,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let (left, right) = (the_one(left, right_is_an_id), the_one(right, left_is_an_id));
             return Ok(crate::value_semantics::matches(&left, operator, &right));
         }
+        // Two references are the same when they lead to one row, and are
+        // ordered by the ids of the rows they lead to.
+        if matches!(
+            (left, right),
+            (
+                Value::Reference(_) | Value::GlobalReference(_),
+                Value::Reference(_) | Value::GlobalReference(_)
+            )
+        ) && matches!(
+            operator,
+            ComparisonOperator::LessThan
+                | ComparisonOperator::LessEqual
+                | ComparisonOperator::GreaterThan
+                | ComparisonOperator::GreaterEqual
+        ) {
+            let (left, right) = (self.reference_as_id(left)?, self.reference_as_id(right)?);
+            return Ok(crate::value_semantics::matches(&left, operator, &right));
+        }
         // A list of references, as a path through a collection gives, is
         // likewise the ids of the documents referred to.
         if let (Value::List(items), Value::String(_)) = (left, right) {
@@ -12499,7 +12540,65 @@ impl<S: DocumentStore> QueryExecutor<S> {
     where
         F: Fn(std::cmp::Ordering) -> bool,
     {
+        if let (
+            Value::Reference(_) | Value::GlobalReference(_),
+            Value::Reference(_) | Value::GlobalReference(_),
+        ) = (left, right)
+        {
+            let (left, right) = (self.reference_as_id(left)?, self.reference_as_id(right)?);
+            return Ok(crate::value_semantics::compare(&left, &right).is_some_and(compare_fn));
+        }
         Ok(crate::value_semantics::compare(left, right).is_some_and(compare_fn))
+    }
+
+    /// Whether `min` and `max` pass a value over: a null, or a reference to
+    /// a row that is gone, whose id is null.
+    fn has_no_order(&self, value: &Value) -> OQLResult<bool> {
+        Ok(match value {
+            Value::Null => true,
+            Value::Reference(_) | Value::GlobalReference(_) => self.reference_as_id(value)?.is_null(),
+            _ => false,
+        })
+    }
+
+    /// Take a value into an aggregate that is being accumulated. The least
+    /// and greatest of references go by the ids they lead to, which the
+    /// accumulator cannot find by itself.
+    #[inline(always)]
+    fn accumulate(&self, accumulator: &mut Accumulator, value: Option<ProjectedValueRef<'_>>) -> OQLResult<()> {
+        let reference = match value {
+            Some(ProjectedValueRef::Reference(reference)) => Value::Reference(reference),
+            Some(ProjectedValueRef::Value(value @ (Value::Reference(_) | Value::GlobalReference(_)))) => value.clone(),
+            other => return accumulator.push(other),
+        };
+        self.accumulate_reference(accumulator, reference)
+    }
+
+    #[inline(never)]
+    fn accumulate_reference(&self, accumulator: &mut Accumulator, reference: Value) -> OQLResult<()> {
+        let wanted = match accumulator.kind {
+            AggregateKind::Min => std::cmp::Ordering::Less,
+            AggregateKind::Max => std::cmp::Ordering::Greater,
+            _ => return accumulator.push(Some(ProjectedValueRef::Value(&reference))),
+        };
+        if accumulator.extreme.as_ref() == Some(&reference) {
+            return Ok(());
+        }
+        let id = self.reference_as_id(&reference)?;
+        if id.is_null() {
+            return Ok(());
+        }
+        let replaces = match (&accumulator.extreme, &accumulator.extreme_id) {
+            (None, _) => true,
+            (Some(_), Some(current)) => crate::value_semantics::compare(&id, current) == Some(wanted),
+            // What is held is not a reference: the two have no order.
+            (Some(_), None) => false,
+        };
+        if replaces {
+            accumulator.extreme = Some(reference);
+            accumulator.extreme_id = Some(id);
+        }
+        Ok(())
     }
 
     /// Apply SELECT projection to documents
@@ -13387,6 +13486,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             },
             "min" | "max" => {
+                if self.has_no_order(&value)? {
+                    return Ok(());
+                }
                 let replaces = match &state.extreme {
                     None => true,
                     Some(current) => self.compare_ordered_values(&value, current, |order| {
@@ -15762,7 +15864,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
-                    if value.is_null() {
+                    if self.has_no_order(&value)? {
                         continue;
                     }
 
@@ -15786,7 +15888,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 for doc in documents.iter().map(std::borrow::Borrow::borrow) {
                     let value = self.one_value_to_aggregate(function_name, doc, input)?;
 
-                    if value.is_null() {
+                    if self.has_no_order(&value)? {
                         continue;
                     }
 
@@ -16022,9 +16124,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 match &aggregate.input {
                     RowInput::Rows => accumulator.count += 1,
                     evaluated => match self.fold_input(evaluated, document, &[], &mut memos, &mut remembered)? {
-                        Held::Owned(value) => accumulator.push(Some(ProjectedValueRef::Value(&value)))?,
+                        Held::Owned(value) => self.accumulate(accumulator, Some(ProjectedValueRef::Value(&value)))?,
                         Held::Remembered(at) => {
-                            accumulator.push(Some(ProjectedValueRef::Value(&remembered[at])))?
+                            self.accumulate(accumulator, Some(ProjectedValueRef::Value(&remembered[at])))?
                         }
                     },
                 }
@@ -18210,11 +18312,32 @@ impl<S: DocumentStore> QueryExecutor<S> {
         sort_block
             .fields
             .iter()
-            .map(|field| {
-                self.evaluate_expression(document, &field.expression)
-                    .unwrap_or(Value::Null)
-            })
+            .map(|field| self.sort_key(document, &field.expression))
             .collect()
+    }
+
+    fn sort_key(&self, document: &Document, expression: &Expression) -> Value {
+        self.as_sort_key(self.evaluate_expression(document, expression).unwrap_or(Value::Null))
+    }
+
+    /// `value` as a sort compares it. A reference is the row it leads to,
+    /// and sorts by that row's id, as `.customer.id` does; where the row is
+    /// stored says nothing of its order.
+    fn as_sort_key(&self, value: Value) -> Value {
+        let refers = |value: &Value| matches!(value, Value::Reference(_) | Value::GlobalReference(_));
+        match &value {
+            Value::List(items) if items.iter().any(refers) => {}
+            value if refers(value) => {}
+            _ => return value,
+        }
+        self.reference_as_id(&value).unwrap_or(Value::Null)
+    }
+
+    /// Whether any of these columns holds references, whose order is that
+    /// of ids a column does not have.
+    fn holds_references(batch: &crate::storage::ColumnBatch) -> bool {
+        (0..batch.fields())
+            .any(|at| matches!(batch.column(at).data(), crate::storage::ColumnData::References(_)))
     }
 
     /// The sort's fields, when every key is a field of the row or its id.
@@ -18255,11 +18378,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
                 ColumnData::Floats(values) => sort_order(&Value::Float(values[mine]), &Value::Float(values[theirs])),
                 ColumnData::Booleans(values) => values[mine].cmp(&values[theirs]),
-                ColumnData::References(values) => {
-                    sort_order(&Value::Reference(values[mine]), &Value::Reference(values[theirs]))
-                }
-                // Given only to a search, never to a sort.
-                ColumnData::Vectors { .. } => Ordering::Equal,
+                // Never given to a sort: see `holds_references`, and
+                // vectors are only searched.
+                ColumnData::References(_) | ColumnData::Vectors { .. } => Ordering::Equal,
             },
             (mine_has, _) => {
                 // Any value of the column's kind stands for the one that
@@ -18324,7 +18445,10 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             }
         };
-        if batch.stamp() != stamp || wanted >= batch.rows() || batch.fields() != names.len() {
+        if batch.stamp() != stamp || wanted >= batch.rows()
+            || batch.fields() != names.len()
+            || Self::holds_references(batch)
+        {
             return Ok(None);
         }
         let columns: Vec<(crate::storage::Column<'_>, bool)> = leading
@@ -18391,7 +18515,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 None => return Ok(None),
             },
         };
-        if batches.iter().any(|batch| batch.stamp() != stamp) || batches.len() > 1 {
+        if batches.iter().any(|batch| batch.stamp() != stamp || Self::holds_references(batch)) || batches.len() > 1 {
             return Ok(None);
         }
         // Each key: the row's id, or one of the columns.
@@ -18436,7 +18560,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     /// The first `wanted` rows of a collection sorted first by something of
-    /// a row each refers to, `.person.id`, found by going through the rows
+    /// a row each refers to, `.person.id` or `.person`, found by going through the rows
     /// referred to in that order and reading only the rows that refer to
     /// each, until enough are in hand. It is what an index on the reference
     /// is for: most of the collection is never read.
@@ -18460,8 +18584,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let Expression::FieldAccess(FieldAccess { path }) = &first.expression else {
             return Ok(None);
         };
-        let [through, field] = path.as_slice() else {
-            return Ok(None);
+        // A reference by itself sorts by the id of the row it leads to.
+        let by_id = "id".to_string();
+        let (through, field) = match path.as_slice() {
+            [through] => (through, &by_id),
+            [through, field] => (through, field),
+            _ => return Ok(None),
         };
         if wanted.saturating_mul(8) > total {
             return Ok(None);
@@ -18492,7 +18620,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Some(rows) => {
                 for row in &rows {
                     referred.push(row.id.clone());
-                    keys.push(self.get_field_value(row, &access)?);
+                    keys.push(self.as_sort_key(self.get_field_value(row, &access)?));
                 }
             }
             None => {
@@ -18500,7 +18628,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let shown = self.store.scan_documents_in_chunks(&target, Some(&only), &mut |rows| {
                     for row in rows {
                         referred.push(row.id.clone());
-                        keys.push(self.get_field_value(row, &access)?);
+                        keys.push(self.as_sort_key(self.get_field_value(row, &access)?));
                     }
                     Ok(true)
                 })?;
@@ -18537,6 +18665,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
             }
         }
+        // The sort keeps the order it is given among equal rows, and the
+        // order it must keep is a scan's.
+        found.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         let rows: Vec<&Arc<Document>> = found.iter().collect();
         let kept = self
             .sorted_positions_of_stored(&rows, sort, Some(wanted))
@@ -18557,11 +18688,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
         keep: Option<usize>,
     ) -> Vec<usize> {
         use std::borrow::Cow;
-        let read = |row: &Document, field: &crate::parser::SortField| {
-            self.evaluate_expression(row, &field.expression)
-                .unwrap_or(Value::Null)
-        };
-        // A key read through a reference, when every row has one: each
+        let read = |row: &Document, field: &crate::parser::SortField| self.sort_key(row, &field.expression);
+        // A key that is a reference or is read through one, `.person` or
+        // `.person.id`, when every row has one: each
         // row's reference, and where the row it refers to stands among all
         // those referred to. Rows are then compared by that place, a whole
         // number, and the value is read once for each row referred to.
@@ -18572,7 +18701,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let Expression::FieldAccess(access) = &field.expression else {
                     return None;
                 };
-                if access.path.len() != 2 {
+                if !matches!(access.path.len(), 1 | 2) || DocumentSystemField::from_name(&access.path[0]).is_some() {
                     return None;
                 }
                 let mut referred: HashMap<&ObjRef, u32> = HashMap::new();
@@ -18717,6 +18846,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
         left: &Document,
         right: &Document,
     ) -> std::cmp::Ordering {
+        // A value that is compared as it is held.
+        let holds_plainly = |row: &Document, name: &str| {
+            let plain = |value: &Value| {
+                !matches!(value, Value::Reference(_) | Value::GlobalReference(_) | Value::List(_))
+            };
+            row.fields.get(name).is_some_and(plain)
+        };
         for field in &sort_block.fields {
             let name = match &field.expression {
                 Expression::FieldAccess(access) if access.path.len() == 1 => Some(&access.path[0]),
@@ -18726,18 +18862,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 Some(name) if name == "id" => left.id.cmp(&right.id),
                 Some(name)
                     if DocumentSystemField::from_name(name).is_none()
-                        && left.fields.contains_key(name)
-                        && right.fields.contains_key(name) =>
+                        && holds_plainly(left, name)
+                        && holds_plainly(right, name) =>
                 {
                     self.compare_values_for_sort(&left.fields[name], &right.fields[name])
                 }
                 _ => self.compare_values_for_sort(
-                    &self
-                        .evaluate_expression(left, &field.expression)
-                        .unwrap_or(Value::Null),
-                    &self
-                        .evaluate_expression(right, &field.expression)
-                        .unwrap_or(Value::Null),
+                    &self.sort_key(left, &field.expression),
+                    &self.sort_key(right, &field.expression),
                 ),
             };
             let result = match field.direction {
@@ -19175,7 +19307,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             let mut keyed = Vec::with_capacity(rows.len());
             let access = FieldAccess { path: vec![field] };
             for row in rows {
-                let key = self.get_field_value(&row, &access)?;
+                let key = self.as_sort_key(self.get_field_value(&row, &access)?);
                 keyed.push((key, row));
             }
             // Where a row without a value sorts is the sort's to decide.
@@ -20728,6 +20860,8 @@ struct Accumulator {
     float_sum: f64,
     has_float: bool,
     extreme: Option<Value>,
+    /// The id `extreme` leads to, when it is a reference.
+    extreme_id: Option<Value>,
     /// The values of a `Spread`, which needs their mean before it can use them.
     numbers: Vec<f64>,
     /// A `Spread` met something the library's definition has to judge: the
@@ -20744,6 +20878,7 @@ impl Accumulator {
             float_sum: 0.0,
             has_float: false,
             extreme: None,
+            extreme_id: None,
             numbers: Vec::new(),
             declined: false,
         }

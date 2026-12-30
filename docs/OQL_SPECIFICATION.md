@@ -705,6 +705,8 @@ operation on; what precedes it still uses indexes and column reads.
 | Nulls first in ascending order, last in descending | Works |
 | The order of a collection with no `sort` is the order of a scan: by id | Works |
 | A filter does not reorder rows. `people.where { .level < 3 }` gives its rows by id whether an index serves the filter or not, and gives the same rows in the same order as the filter written after another | Works. An index gives rows in its own order; they are put back by id. |
+| A reference sorts by the id of the row it leads to, as `.customer.id` does, and one that leads nowhere sorts as null: `.sort { .customer }`, `.group_by { .customer }.select { customer, n: count() }.sort { .n desc, .customer }` | Works |
+| `min`, `max`, `<`, `<=`, `>` and `>=` of references go by the same ids: `follows.max(.followed)` is the reference whose id is greatest, and `.followed > .follower` compares the two ids | Works |
 | Stable sort: rows a sort finds equal stay in the order of a scan, whichever way they were read | Works, for a sort in the pipeline, a sort served by an index, and a top-k taken from an index |
 | `limit`, `offset` and `first` after a filter take the first rows by that order | Works. An index that stopped at its first entries would give other rows, so it is not what answers. `where {..}.limit(n)` and `where {..}.first()` read the collection in order of id and stop at the last row they take, when the store can test the filters itself; otherwise every row that passes is read. With a `sort` before the limit, an index that supplies the order still reads only about as many rows as are asked for. |
 | `limit` and `offset` | Works, parameterisable (6.2) |
