@@ -169,9 +169,9 @@ What Owl should fix, from this:
    rows as they were, `desc` or not, and gave no error. Fixed: it sorts by
    the id of the row referred to. So do `min` and `max`, which gave the
    first reference met, and `<` and `>`, which matched nothing.
-2. **A path between two people is not searched as one.** `walk` reaches
-   everyone within six hops and makes a row of each before the filter looks
-   for one. PostgreSQL's fast way starts from both ends; asked from one end
+2. **A path between two people is not searched as one.** Fixed after step 4.
+   `walk` reached everyone within six hops and made a row of each before the
+   filter looked for one. PostgreSQL's fast way starts from both ends; asked from one end
    it takes 28.7 ms and 22.1 ms, and Owl is behind that too.
 3. **`in` with a query inside is slow for many rows**: r8 so written takes
    184.7 ms, and 5.4 ms with `exists`. Not yet traced.
@@ -276,7 +276,27 @@ How far to trust them:
   its work over more cores. Differences under a fifth mean little.
 - Neo4j is the Community edition, and Dgraph is made for clusters.
 
-What Owl should fix, first the largest: r9, by searching from both ends; r8
+### r9 since then
+
+A walk of which one row is wanted, `.walk(.path).where { .id == "b" }`, is
+now searched from both ends. Five rounds, the same evening:
+
+| r9 shortest path | Owl before | Owl | PostgreSQL | Neo4j |
+|---|---:|---:|---:|---:|
+| Few follows | 64.681 | **0.230** | 0.610 | 0.316 |
+| Many follows | 119.323 | 0.302 | 14.496 | **0.257** |
+
+That is level with Neo4j: the rounds of the two overlap for few follows, and
+are close for many. The row, its depth and its `_path` are those the whole walk
+gives. It is not used for `routes`, in a transaction that has written, when
+the starting row is named after the walk, or for a relationship called by its
+collection's name, which may be through any field.
+
+**A lead.** Owl's r6 for people of many follows takes 32 ms when only it is
+asked and 25 ms once r7 or r8 has been. The same is so without this change.
+What those two leave behind is not yet traced, and would help every long walk.
+
+What Owl should fix next: r8
 and r7, which read whole rows for one field; r3 and r2, which grow with how
 many follow or are followed; then the cost of each follow in a long walk.
 
