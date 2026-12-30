@@ -17,6 +17,7 @@ mod index_delta;
 mod key;
 mod object_ref;
 mod object_store;
+mod ordered;
 mod parts;
 mod reads;
 mod record;

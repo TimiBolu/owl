@@ -38,8 +38,8 @@ pub(crate) enum Part {
     Hold,
     /// For each commit in a group, in turn: the keys it writes and the check
     /// against other transactions; planning its changes; validating them;
-    /// encoding the log frame; writing it; applying it to memory; recording
-    /// it for later conflict checks.
+    /// encoding the log frame; writing it; applying it to memory, once the
+    /// whole group is ordered; recording it for later conflict checks.
     Keys,
     Plan,
     Validate,
@@ -75,14 +75,17 @@ pub(crate) enum Part {
     /// Times the state was taken to read, and the time spent waiting for it.
     StateReads,
     StateReadWait,
+    /// Ordering a group: from the state being taken to read to its being
+    /// let go, with every commit of the group planned and logged.
+    Order,
 }
 
-const NAMES: [&str; 31] = [
+const NAMES: [&str; 32] = [
     "commits", "followers", "groups", "flushes", "commit", "begin", "close",
     "lock_wait", "state_wait", "hold", "keys", "plan", "validate", "encode", "append", "apply",
     "record", "sync_wait", "flush", "notify", "wake", "after", "forget", "unlock", "apply_before",
     "apply_indexes", "apply_references", "apply_row", "apply_budget", "state_reads",
-    "state_read_wait",
+    "state_read_wait", "order",
 ];
 
 static TOTALS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];

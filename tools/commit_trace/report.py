@@ -11,8 +11,10 @@ its own, from its first line to its last. Standard library only.
 
 import argparse
 
-# Parts timed once for each commit, inside the hold of the state.
-IN_HOLD = ["forget", "keys", "plan", "validate", "encode", "append", "apply", "record", "unlock"]
+# Parts of ordering a commit, while readers carry on, and of applying it,
+# inside the hold of the state.
+IN_ORDER = ["keys", "plan", "validate", "encode", "append", "record"]
+IN_HOLD = ["forget", "apply", "unlock"]
 IN_APPLY = ["apply_before", "apply_indexes", "apply_references", "apply_row", "apply_budget"]
 
 
@@ -45,6 +47,9 @@ def report(burst):
     print(f"  state held for writing {100 * d['hold'] / 1e9 / seconds:.0f}% of the time")
     print("  µs for each commit")
     print(f"    {'whole commit, as its thread saw it':<40}{us('commit', commits):9.1f}")
+    print(f"    {'ordered, with readers going on':<40}{us('order', commits):9.1f}")
+    for name in IN_ORDER:
+        print(f"      {name:<38}{us(name, commits):9.1f}")
     print(f"    {'state held':<40}{us('hold', commits):9.1f}")
     for name in IN_HOLD:
         print(f"      {name:<38}{us(name, commits):9.1f}")

@@ -42,6 +42,7 @@ use std::thread::{self, JoinHandle};
 use web_time::Instant;
 
 use super::commit_trace::{self, Part};
+use super::ordered::{Changes, ConflictLog, Ordered, UniqueKey, UniqueKeys, WrittenKeys};
 use super::reads::{self, ReadFloor, Unsynced};
 
 const WAL_MAGIC: [u8; 4] = *b"OWLW";
@@ -656,6 +657,13 @@ pub enum WriteOperation {
     DeleteVectorIndex { schema: String, name: String },
 }
 
+impl WriteOperation {
+    /// Whether it changes a schema or an index, and not a document.
+    fn changes_catalog(&self) -> bool {
+        !matches!(self, Self::PutDocument(_) | Self::DeleteDocument { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Mutation {
     PutCompiledSchema(CompiledSchema),
@@ -686,6 +694,16 @@ enum Mutation {
 struct WalBatch {
     lsn: u64,
     mutations: Vec<Mutation>,
+}
+
+impl WalBatch {
+    /// Whether it changes anything but documents: a schema, an index, or
+    /// the fields a collection's records are encoded with.
+    fn changes_catalog(&self) -> bool {
+        self.mutations.iter().any(|mutation| {
+            !matches!(mutation, Mutation::PutDocument { .. } | Mutation::DeleteDocument { .. })
+        })
+    }
 }
 
 #[derive(Default)]
@@ -1227,137 +1245,6 @@ fn enforce_decoded_budget(state: &mut State) -> OQLResult<()> {
         state.object_directory.remove(&candidate);
     }
     Ok(())
-}
-
-/// The documents one committed batch wrote.
-#[derive(Debug, Default)]
-struct WrittenKeys {
-    /// A change to a schema or an index, which bears on every document.
-    everything: bool,
-    documents: HashSet<(String, DocumentId)>,
-}
-
-impl WrittenKeys {
-    fn of(operations: &[WriteOperation]) -> Self {
-        let mut keys = Self::default();
-        for operation in operations {
-            match operation {
-                WriteOperation::PutDocument(document) => {
-                    keys.documents
-                        .insert((document.schema.to_string(), document.id.clone()));
-                }
-                WriteOperation::DeleteDocument { schema, id } => {
-                    keys.documents.insert((schema.clone(), id.clone()));
-                }
-                _ => keys.everything = true,
-            }
-        }
-        keys
-    }
-
-    /// The first thing both batches wrote, described for an error message.
-    fn overlap(&self, other: &Self) -> Option<String> {
-        if self.everything || other.everything {
-            return Some("a schema or an index".to_string());
-        }
-        let (small, large) = if self.documents.len() <= other.documents.len() {
-            (&self.documents, &other.documents)
-        } else {
-            (&other.documents, &self.documents)
-        };
-        small
-            .iter()
-            .find(|key| large.contains(*key))
-            .map(|(schema, id)| format!("'{schema}' document '{id}'"))
-    }
-}
-
-/// Commits that an open transaction may conflict with.
-///
-/// A transaction conflicts when a batch committed after it began wrote a
-/// document it also writes. Batches are remembered only while a transaction
-/// that began before them is still open, so with no transaction open this
-/// holds nothing.
-#[derive(Debug, Default)]
-struct ConflictLog {
-    /// Open transactions and the commit each one began after.
-    open: BTreeMap<u64, u64>,
-    /// The last commit noted here. A transaction begins after it: every
-    /// later commit is noted while the transaction is open, and this one
-    /// was applied before the transaction could read anything.
-    last: u64,
-    /// Committed batches newer than the oldest open transaction.
-    recent: VecDeque<(u64, WrittenKeys)>,
-    /// Batches at or below this commit were forgotten to bound memory, so
-    /// a transaction that began before it cannot be checked and is refused.
-    forgotten_through: u64,
-}
-
-impl ConflictLog {
-    /// Batches remembered for the sake of one long-open transaction.
-    const MOST_BATCHES: usize = 65_536;
-
-    fn refuse(reason: String) -> OQLError {
-        OQLError::TransactionConflict { message: reason }
-    }
-
-    /// Whether transaction `id` may commit `written`.
-    fn check(&self, id: u64, written: &WrittenKeys) -> OQLResult<()> {
-        let began_after = *self.open.get(&id).ok_or_else(|| OQLError::TransactionError {
-            message: format!("transaction {id} is not open"),
-        })?;
-        if began_after < self.forgotten_through {
-            return Err(Self::refuse(
-                "the transaction was open for too long to be checked against later commits"
-                    .to_string(),
-            ));
-        }
-        for (lsn, batch) in self.recent.iter().rev() {
-            if *lsn <= began_after {
-                break;
-            }
-            if let Some(what) = batch.overlap(written) {
-                return Err(Self::refuse(format!(
-                    "{what} was changed by another commit after this transaction began"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Note a committed batch for the transactions still open.
-    fn committed(&mut self, lsn: u64, written: WrittenKeys) {
-        self.last = lsn;
-        if !self.open.is_empty() {
-            self.recent.push_back((lsn, written));
-            if self.recent.len() > Self::MOST_BATCHES {
-                if let Some((forgotten, _)) = self.recent.pop_front() {
-                    self.forgotten_through = forgotten;
-                }
-            }
-        }
-        self.forget_unneeded();
-    }
-
-    fn begin(&mut self, id: u64) {
-        self.open.insert(id, self.last);
-    }
-
-    fn close(&mut self, id: u64) {
-        self.open.remove(&id);
-        self.forget_unneeded();
-    }
-
-    fn forget_unneeded(&mut self) {
-        match self.open.values().min().copied() {
-            None => self.recent.clear(),
-            Some(oldest) => {
-                while self.recent.front().is_some_and(|(lsn, _)| *lsn <= oldest) {
-                    self.recent.pop_front();
-                }
-            }
-        }
-    }
 }
 
 thread_local! {
@@ -2822,6 +2709,12 @@ struct PendingCommit {
     done: CommitDone,
 }
 
+impl PendingCommit {
+    fn changes_catalog(&self) -> bool {
+        self.operations.iter().any(WriteOperation::changes_catalog)
+    }
+}
+
 /// Where a waiting commit finds its result, and when it was put there if
 /// commits are being timed.
 type CommitDone = Arc<(Mutex<Option<(OQLResult<u64>, Option<Instant>)>>, Condvar)>;
@@ -2894,6 +2787,11 @@ pub struct StoreCore {
     /// does not wait for the commits being applied. Taken after the state
     /// where both are held.
     conflicts: Mutex<ConflictLog>,
+    /// The next object id of each collection a commit has taken one from.
+    /// Commits take theirs under the state's read lock, before the state
+    /// says so, and a promised reference under its write lock, so whichever
+    /// comes later sees the other's.
+    ordered_object_ids: Mutex<HashMap<u16, u32>>,
     next_transaction_id: AtomicU64,
     checkpoint_sequence: AtomicU64,
     /// The file system to publish through after each checkpoint, when the
@@ -3167,7 +3065,15 @@ impl RustStore {
             let Some(collection_id) = state.collection_ids.get(schema).copied() else {
                 return Ok(None);
             };
+            let ordered = self
+                .ordered_object_ids
+                .lock()
+                .map_err(|_| OQLError::generic("object identifier lock poisoned"))?
+                .get(&collection_id)
+                .copied()
+                .unwrap_or(1);
             let next = state.next_object_ids.entry(collection_id).or_insert(1);
+            *next = (*next).max(ordered);
             let object_id = *next;
             *next = next.checked_add(1).ok_or_else(|| {
                 OQLError::storage_error("object identifier space exhausted", None)
@@ -3536,6 +3442,7 @@ impl RustStore {
             wal_filled_len: AtomicU64::new(valid_wal_len),
             commit_queue: Mutex::new(CommitQueue::default()),
             conflicts: Mutex::new(ConflictLog::default()),
+            ordered_object_ids: Mutex::default(),
             next_transaction_id: AtomicU64::new(1),
             checkpoint_sequence: AtomicU64::new(checkpoint_sequence),
             publisher: Mutex::new(None),
@@ -3743,7 +3650,7 @@ impl RustStore {
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
         let mut parts = Self::breakdown_of(&state);
         drop(state);
-        let kept = self.conflicts.lock().map_or(0, |conflicts| conflicts.recent.len());
+        let kept = self.conflicts.lock().map_or(0, |conflicts| conflicts.len());
         parts.push(("recent commits kept for open transactions".to_string(), kept, 0));
         if let Ok(built) = self.built_columns.lock() {
             let bytes: usize = built.collections.values().map(|kept| kept.bytes).sum();
@@ -3965,117 +3872,182 @@ impl RustStore {
         timer.lap(Part::Notify);
     }
 
+    /// Order a group of commits, then apply it. Each is checked, planned,
+    /// numbered and logged while readers carry on, against the state and
+    /// what the commits ahead of it will do to it; the state is then locked
+    /// once to apply them all. The commit lock, held throughout, keeps
+    /// anything else from committing in between.
     fn write_and_apply_group(
         &self,
         items: Vec<PendingCommit>,
         commit: std::sync::LockResult<std::sync::MutexGuard<'_, ()>>,
     ) -> (Vec<(CommitDone, OQLResult<u64>)>, Option<u64>) {
-        let mut waited = commit_trace::start();
+        let refuse = |items: &mut dyn Iterator<Item = PendingCommit>, message: &str| {
+            items.map(|item| (item.done, Err(OQLError::generic(message)))).collect::<Vec<_>>()
+        };
         let mut outcomes = Vec::with_capacity(items.len());
         let mut max_lsn = None;
-
-        if self.poisoned.load(Ordering::Acquire) {
-            let err = OQLError::storage_error(
-                "storage writer is poisoned after a failed WAL append; reopen to recover",
-                None,
-            );
-            for item in items {
-                outcomes.push((item.done, Err(err.clone())));
-            }
-            return (outcomes, None);
-        }
+        let mut items = items.into_iter().peekable();
 
         let Ok(_commit) = commit else {
-            let err = OQLError::generic("storage commit lock poisoned");
-            for item in items {
-                outcomes.push((item.done, Err(err.clone())));
-            }
-            return (outcomes, None);
+            return (refuse(&mut items, "storage commit lock poisoned"), None);
         };
         let Ok(wal) = self.wal.read() else {
-            let err = OQLError::generic("WAL lock poisoned");
-            for item in items {
-                outcomes.push((item.done, Err(err.clone())));
-            }
-            return (outcomes, None);
+            return (refuse(&mut items, "WAL lock poisoned"), None);
         };
         let synced = self.durable_lsn();
-        let Ok(mut state) = self.state.write() else {
-            let err = OQLError::generic("storage state lock poisoned");
-            for item in items {
-                outcomes.push((item.done, Err(err.clone())));
-            }
-            return (outcomes, None);
-        };
 
-        waited.lap(Part::StateWait);
-        let held_since = commit_trace::now();
-        let mut held = commit_trace::start();
-        state.unsynced.forget_through(synced);
-        held.lap(Part::Forget);
-        for item in items {
-            let PendingCommit {
-                operations,
-                transaction,
-                reserved,
-                done,
-            } = item;
-            let res = (|| -> OQLResult<u64> {
-                let mut step = commit_trace::start();
-                let written = WrittenKeys::of(&operations);
-                if let Some(id) = transaction {
-                    self.conflicts
-                        .lock()
-                        .map_err(|_| OQLError::generic("conflict log lock poisoned"))?
-                        .check(id, &written)?;
+        while items.peek().is_some() {
+            let Ok(state) = self.state.read() else {
+                outcomes.extend(refuse(&mut items, "storage state lock poisoned"));
+                break;
+            };
+            let ordering_since = commit_trace::now();
+            let mut ordered = Ordered::default();
+            let mut batches: Vec<(WalBatch, Vec<Document>)> = Vec::new();
+            let first = outcomes.len();
+            // A change to a schema or an index is planned against the state
+            // alone, and one to a collection's fields changes what later
+            // commits are encoded with. So the first has everything ahead
+            // of it applied, and either is applied before what follows.
+            while let Some(item) = items.next_if(|item| batches.is_empty() || !item.changes_catalog()) {
+                let done = item.done.clone();
+                let lsn = batches.last().map_or(state.committed_lsn, |(batch, _)| batch.lsn);
+                let followed = items.peek().is_some();
+                let mut last = false;
+                outcomes.push((
+                    done,
+                    self.order_commit(&state, &wal, &mut ordered, item, lsn, followed).map(|batch| {
+                        let lsn = batch.0.lsn;
+                        last = batch.0.changes_catalog();
+                        batches.push(batch);
+                        lsn
+                    }),
+                ));
+                if last {
+                    break;
                 }
-                let lsn = state.committed_lsn.checked_add(1).ok_or_else(|| {
-                    OQLError::storage_error("commit sequence number space exhausted", None)
-                })?;
-                step.lap(Part::Keys);
-                let mutations = Self::plan_mutations(&state, operations, &reserved)?;
-                step.lap(Part::Plan);
-                let batch = WalBatch { lsn, mutations };
-                let decoded = Self::validate_batch(&state, &batch)?;
-                step.lap(Part::Validate);
-                let payload = bincode::serialize(&batch).map_err(|e| {
-                    OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
-                })?;
-                if payload.len() > MAX_WAL_FRAME {
-                    return Err(OQLError::storage_error(
-                        "storage batch exceeds WAL frame limit",
-                        None,
-                    ));
+            }
+            drop(state);
+            commit_trace::since(Part::Order, ordering_since);
+            let Some(through) = batches.last().map(|(batch, _)| batch.lsn) else {
+                continue;
+            };
+
+            let mut waited = commit_trace::start();
+            let Ok(mut state) = self.state.write() else {
+                // They are logged and cannot be applied, so nothing more
+                // may be until the log is read again.
+                self.poisoned.store(true, Ordering::Release);
+                for (_, outcome) in &mut outcomes[first..] {
+                    if outcome.is_ok() {
+                        *outcome = Err(OQLError::generic("storage state lock poisoned"));
+                    }
                 }
-                step.lap(Part::Encode);
-                self.append_frame_at(&wal, lsn, &payload)?;
-                step.lap(Part::Append);
+                outcomes.extend(refuse(&mut items, "storage state lock poisoned"));
+                break;
+            };
+            waited.lap(Part::StateWait);
+            let held_since = commit_trace::now();
+            let mut held = commit_trace::start();
+            state.unsynced.forget_through(synced);
+            held.lap(Part::Forget);
+            for (batch, decoded) in batches {
                 Self::apply_batch(&mut state, batch, decoded)
                     .expect("a validated logged batch must remain applicable");
-                step.lap(Part::Apply);
-                // Only commits change what is noted, and they come one at
-                // a time, so nothing was noted since the check above.
-                if let Ok(mut conflicts) = self.conflicts.lock() {
-                    if let Some(id) = transaction {
-                        conflicts.open.remove(&id);
-                    }
-                    conflicts.committed(lsn, written);
-                }
-                step.lap(Part::Record);
-                Ok(lsn)
-            })();
-            if let Ok(lsn) = res {
-                max_lsn = Some(lsn);
             }
-            outcomes.push((done, res));
+            held.lap(Part::Apply);
+            // While the state is held, so that a transaction that begins
+            // after this reads what was applied.
+            if let Ok(mut conflicts) = self.conflicts.lock() {
+                conflicts.applied(through);
+            }
+            max_lsn = Some(through);
+            self.memory_short.store(state.tight(), Ordering::Release);
+            let mut letting_go = commit_trace::start();
+            drop(state);
+            letting_go.lap(Part::Unlock);
+            commit_trace::since(Part::Hold, held_since);
         }
-        self.memory_short.store(state.tight(), Ordering::Release);
-        let mut letting_go = commit_trace::start();
-        drop(state);
-        letting_go.lap(Part::Unlock);
-        commit_trace::since(Part::Hold, held_since);
 
         (outcomes, max_lsn)
+    }
+
+    /// Give one commit its place after commit `after`: check it, plan it,
+    /// number it and log it. It is not applied. `followed` says whether
+    /// another may be ordered before it is, and must see what it changes.
+    fn order_commit(
+        &self,
+        state: &State,
+        wal: &Option<Box<dyn FileHandle>>,
+        ordered: &mut Ordered,
+        item: PendingCommit,
+        after: u64,
+        followed: bool,
+    ) -> OQLResult<(WalBatch, Vec<Document>)> {
+        // Asked for each: an append that failed in this group left the end
+        // of the log unknown.
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(OQLError::storage_error(
+                "storage writer is poisoned after a failed WAL append; reopen to recover",
+                None,
+            ));
+        }
+        let PendingCommit {
+            operations,
+            transaction,
+            reserved,
+            done: _,
+        } = item;
+        let mut step = commit_trace::start();
+        let written = WrittenKeys::of(&operations);
+        if let Some(id) = transaction {
+            self.conflicts
+                .lock()
+                .map_err(|_| OQLError::generic("conflict log lock poisoned"))?
+                .check(id, &written, &operations)?;
+        }
+        let lsn = after.checked_add(1).ok_or_else(|| {
+            OQLError::storage_error("commit sequence number space exhausted", None)
+        })?;
+        step.lap(Part::Keys);
+        let (mutations, changes) = Self::plan_mutations(state, ordered, operations, &reserved, followed)?;
+        step.lap(Part::Plan);
+        let batch = WalBatch { lsn, mutations };
+        let decoded = Self::validate_batch(state, &batch)?;
+        step.lap(Part::Validate);
+        let payload = bincode::serialize(&batch).map_err(|e| {
+            OQLError::serialization_error(&format!("cannot encode storage batch: {e}"), None)
+        })?;
+        if payload.len() > MAX_WAL_FRAME {
+            return Err(OQLError::storage_error(
+                "storage batch exceeds WAL frame limit",
+                None,
+            ));
+        }
+        step.lap(Part::Encode);
+        if !changes.next_object_ids.is_empty() {
+            let mut taken = self
+                .ordered_object_ids
+                .lock()
+                .map_err(|_| OQLError::generic("object identifier lock poisoned"))?;
+            for (collection, next) in &changes.next_object_ids {
+                let held = taken.entry(*collection).or_insert(1);
+                *held = (*held).max(*next);
+            }
+        }
+        self.append_frame_at(wal, lsn, &payload)?;
+        step.lap(Part::Append);
+        // Commits are ordered one at a time, so nothing was noted since the
+        // check above.
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.ordered(lsn, written, transaction);
+        }
+        if followed {
+            ordered.add(changes);
+        }
+        step.lap(Part::Record);
+        Ok((batch, decoded))
     }
 
     /// Whether a memory budget is set and the log has grown to several
@@ -6612,19 +6584,19 @@ impl RustStore {
         Ok(())
     }
 
+    /// What `operations` change, over `state` and what the commits in
+    /// `ordered` will have done to it. One that changes a schema or an
+    /// index goes by `state` alone and must come with nothing ordered. What
+    /// a commit planned after this must know is noted when it is `followed`.
     fn plan_mutations(
         state: &State,
+        ordered: &Ordered,
         operations: Vec<WriteOperation>,
         reserved: &ReservedRefs,
-    ) -> OQLResult<Vec<Mutation>> {
-        let has_ddl = operations.iter().any(|op| {
-            !matches!(
-                op,
-                WriteOperation::PutDocument(_) | WriteOperation::DeleteDocument { .. }
-            )
-        });
-        if !has_ddl {
-            return Self::plan_data_mutations(state, operations, reserved);
+        followed: bool,
+    ) -> OQLResult<(Vec<Mutation>, Changes)> {
+        if !operations.iter().any(WriteOperation::changes_catalog) {
+            return Self::plan_data_mutations(state, ordered, operations, reserved, followed);
         }
 
         let mut collection_ids = state.collection_ids.clone();
@@ -6783,7 +6755,9 @@ impl RustStore {
                 }
             }
         }
-        Ok(mutations)
+        // Applied before anything after it is planned, so of what it changes
+        // only the ids it took are asked for sooner: by promised references.
+        Ok((mutations, Changes { next_object_ids, ..Changes::default() }))
     }
 
     /// Fast path for commits containing only document puts/deletes (no DDL).
@@ -6792,17 +6766,22 @@ impl RustStore {
     /// new `CompiledSchema` when the current version already matches.
     fn plan_data_mutations(
         state: &State,
+        ordered: &Ordered,
         operations: Vec<WriteOperation>,
         reserved: &ReservedRefs,
-    ) -> OQLResult<Vec<Mutation>> {
+        followed: bool,
+    ) -> OQLResult<(Vec<Mutation>, Changes)> {
+        let stored_ref = |schema: &str, id: &DocumentId| match ordered.row(schema, id) {
+            Some(row) => Ok(row),
+            None => lookup_object_ref(state, schema, id),
+        };
+        let mut changes = Changes::default();
         let multi = operations.len() > 1;
         let mut new_collection_ids = HashMap::<String, u16>::new();
         let mut next_collection_id = state.next_collection_id.max(1);
-        let mut next_object_ids = HashMap::<u16, u32>::new();
         let mut known_documents = HashMap::<(String, DocumentId), Option<ObjRef>>::new();
         let mut new_compiled_schemas = HashMap::<(u16, u32), CompiledSchema>::new();
         let mut new_schema_versions = HashMap::<String, u32>::new();
-        let mut planned_documents: HashMap<ObjRef, Option<Document>> = HashMap::new();
         let mut mutations = Vec::with_capacity(operations.len());
 
         for operation in operations {
@@ -6839,10 +6818,10 @@ impl RustStore {
                     let existing = if let Some(ref key) = key {
                         match known_documents.get(key) {
                             Some(&known) => known,
-                            None => lookup_object_ref(state, &document.schema, &document.id)?,
+                            None => stored_ref(&document.schema, &document.id)?,
                         }
                     } else {
-                        lookup_object_ref(state, &document.schema, &document.id)?
+                        stored_ref(&document.schema, &document.id)?
                     };
 
                     let object_ref = if let Some(existing) = existing {
@@ -6850,40 +6829,46 @@ impl RustStore {
                     } else if let Some(promised) = key.as_ref().and_then(|k| reserved.get(k)) {
                         *promised
                     } else {
-                        let next = next_object_ids
-                            .entry(collection_id)
-                            .or_insert_with(|| state.next_object_ids.get(&collection_id).copied().unwrap_or(1));
+                        let next = changes.next_object_ids.entry(collection_id).or_insert_with(|| {
+                            let stored = state.next_object_ids.get(&collection_id).copied().unwrap_or(1);
+                            stored.max(ordered.next_object_id(collection_id).unwrap_or(1))
+                        });
                         let object_id = *next;
                         *next = next.checked_add(1).ok_or_else(|| {
                             OQLError::storage_error("object identifier space exhausted", None)
                         })?;
                         ObjRef::from_parts(collection_id, object_id, 1)
                     };
+                    if followed && existing.is_none() {
+                        changes.rows.push((
+                            document.schema.to_string(),
+                            document.id.clone(),
+                            Some(object_ref),
+                        ));
+                    }
                     if multi {
                         if let Some(key) = key {
                             known_documents.insert(key, Some(object_ref));
                         }
                     }
 
-                    let mut has_unique = false;
+                    let mut unique_keys = Vec::new();
                     if let Some(indexes) = state.scalar_indexes.get(document.schema.as_str()) {
-                        for index in indexes {
+                        for (place, index) in indexes.iter().enumerate() {
                             validate_index_definition(index)?;
-                            let _ = document_index_key(&document, index)?;
+                            let key = document_index_key(&document, index)?;
                             if index.unique {
-                                has_unique = true;
-                                validate_unique_candidate(
-                                    state,
-                                    &planned_documents,
-                                    index,
-                                    object_ref,
-                                    &document,
-                                )?;
+                                let key = (collection_id, place, key);
+                                let written = [&changes.unique, &ordered.unique];
+                                if unique_key_is_taken(state, written, index, object_ref, &key)? {
+                                    return Err(unique_violation(index, &document));
+                                }
+                                unique_keys.push(key);
                             }
                         }
                     }
-                    if multi && has_unique {
-                        planned_documents.insert(object_ref, Some(document.clone()));
+                    if (multi || followed) && !unique_keys.is_empty() {
+                        changes.unique.set(object_ref, unique_keys);
                     }
 
                     let previous = new_schema_versions
@@ -6945,26 +6930,27 @@ impl RustStore {
                     mutations.push(Mutation::PutDocument { record, object_ref });
                 }
                 WriteOperation::DeleteDocument { schema, id } => {
-                    let object_ref = if multi {
-                        let key = (schema.clone(), id.clone());
-                        let found = match known_documents.get(&key) {
-                            Some(&known) => known,
-                            None => lookup_object_ref(state, &schema, &id)?,
-                        }
-                        .ok_or_else(|| OQLError::generic("document not found for deletion"))?;
-                        known_documents.insert(key, None);
-                        if state
+                    let known = if multi {
+                        known_documents.insert((schema.clone(), id.clone()), None)
+                    } else {
+                        None
+                    };
+                    let object_ref = match known {
+                        Some(known) => known,
+                        None => stored_ref(&schema, &id)?,
+                    }
+                    .ok_or_else(|| OQLError::generic("document not found for deletion"))?;
+                    if (multi || followed)
+                        && state
                             .scalar_indexes
                             .get(&schema)
-                            .is_some_and(|idxs| idxs.iter().any(|i| i.unique))
-                        {
-                            planned_documents.insert(found, None);
-                        }
-                        found
-                    } else {
-                        lookup_object_ref(state, &schema, &id)?
-                            .ok_or_else(|| OQLError::generic("document not found for deletion"))?
-                    };
+                            .is_some_and(|indexes| indexes.iter().any(|index| index.unique))
+                    {
+                        changes.unique.set(object_ref, Vec::new());
+                    }
+                    if followed {
+                        changes.rows.push((schema.clone(), id.clone(), None));
+                    }
                     mutations.push(Mutation::DeleteDocument {
                         schema,
                         id,
@@ -6974,7 +6960,7 @@ impl RustStore {
                 _ => unreachable!("non-data operation routed to plan_data_mutations"),
             }
         }
-        Ok(mutations)
+        Ok((mutations, changes))
     }
 
     /// Write one frame at the end of the WAL using positional `write_at` so
@@ -7821,13 +7807,15 @@ impl RustStore {
     /// back the document of each record it writes, in order.
     fn validate_batch(state: &State, batch: &WalBatch) -> OQLResult<Vec<Document>> {
         let mut decoded = Vec::new();
-        let mut compiled_schemas = state.compiled_schemas.clone();
-        let mut collection_ids = state.collection_ids.clone();
+        // What the batch itself adds to the catalog, looked at first.
+        let mut compiled_schemas = HashMap::new();
+        let mut collection_ids = HashMap::new();
         for mutation in &batch.mutations {
             match mutation {
                 Mutation::PutCompiledSchema(compiled) => {
                     if collection_ids
                         .get(compiled.name.as_str())
+                        .or_else(|| state.collection_ids.get(compiled.name.as_str()))
                         .is_some_and(|id| *id != compiled.collection_id)
                     {
                         return Err(OQLError::storage_error(
@@ -7838,6 +7826,7 @@ impl RustStore {
                     let key = (compiled.collection_id, compiled.version);
                     if compiled_schemas
                         .get(&key)
+                        .or_else(|| state.compiled_schemas.get(&key))
                         .is_some_and(|existing| existing != compiled)
                     {
                         return Err(OQLError::storage_error(
@@ -7858,6 +7847,11 @@ impl RustStore {
                     }
                     let compiled = compiled_schemas
                         .get(&(object_ref.collection_id(), header.schema_version))
+                        .or_else(|| {
+                            state
+                                .compiled_schemas
+                                .get(&(object_ref.collection_id(), header.schema_version))
+                        })
                         .ok_or_else(|| {
                             OQLError::storage_error(
                                 "record references an unknown compiled schema",
@@ -11794,6 +11788,41 @@ fn unique_violation(index: &ScalarIndexDefinition, candidate: &Document) -> OQLE
             index.schema, candidate.id
         ),
     }
+}
+
+/// Whether a row other than `row` has `key` in a unique index, by what
+/// has been written, latest first, and then by what is stored.
+fn unique_key_is_taken(
+    state: &State,
+    written: [&UniqueKeys; 2],
+    index: &ScalarIndexDefinition,
+    row: ObjRef,
+    key: &UniqueKey,
+) -> OQLResult<bool> {
+    for (at, later) in written.iter().enumerate() {
+        if let Some(holder) = later.holder(key) {
+            if holder != row && !written[..at].iter().any(|keys| keys.rewrites(holder)) {
+                return Ok(true);
+            }
+        }
+    }
+    // What is stored of a row written since no longer holds.
+    let still_held = |held: ObjRef| held != row && !written.iter().any(|keys| keys.rewrites(held));
+    if let Some(data) = state.scalar_index_data.get(&(index.schema.clone(), index.name.clone())) {
+        let held = data
+            .search_key(&key.2)
+            .map_err(|error| OQLError::storage_error(&error, None))?;
+        return Ok(held.into_iter().any(still_held));
+    }
+    for (held, document) in logical_documents(state)? {
+        if still_held(held)
+            && document.schema == index.schema
+            && document_index_key(&document, index)? == key.2
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn validate_unique_candidate(
@@ -16608,32 +16637,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_transaction_conflicts_only_with_commits_made_after_it_began() {
-        let wrote = |id: &str| WrittenKeys {
-            everything: false,
-            documents: [("orders".to_string(), id.to_string())].into_iter().collect(),
-        };
-        let mut log = ConflictLog::default();
-        // With no transaction open a commit is not kept, only counted.
-        log.committed(7, wrote("a"));
-        assert!(log.recent.is_empty());
-
-        log.begin(1);
-        assert!(log.check(1, &wrote("a")).is_ok(), "commit 7 was made before it began");
-        log.committed(8, wrote("a"));
-        log.begin(2);
-        assert!(log.check(1, &wrote("a")).unwrap_err().is_transaction_conflict());
-        assert!(log.check(1, &wrote("b")).is_ok());
-        assert!(log.check(2, &wrote("a")).is_ok(), "commit 8 was made before it began");
-
-        // What is kept goes when the transactions it was kept for close.
-        log.close(1);
-        assert!(log.recent.is_empty());
-        log.close(2);
-        assert!(log.check(2, &wrote("a")).is_err(), "a closed transaction is not open");
-    }
-
-    #[test]
     fn only_the_fields_that_changed_give_reverse_keys() {
         let row = |fields: Vec<(&str, Value)>| {
             let mut document = Document::new("orders".into(), Default::default());
@@ -20129,6 +20132,197 @@ mod tests {
         }
         assert_eq!(store.committed_lsn(), 1);
         assert!(store.scan_documents("users").unwrap().is_empty());
+    }
+
+    /// Commit `batches` as one group, as if they had all been waiting.
+    fn commit_together(store: &RustStore, batches: Vec<Vec<WriteOperation>>) -> Vec<Result<u64, String>> {
+        let items = batches
+            .into_iter()
+            .map(|operations| PendingCommit {
+                operations,
+                transaction: None,
+                reserved: ReservedRefs::new(),
+                done: Arc::new((Mutex::new(None), Condvar::new())),
+            })
+            .collect();
+        let (outcomes, last) = store.write_and_apply_group(items, store.commit_lock.lock());
+        if let Some(lsn) = last {
+            store.sync_through(lsn).unwrap();
+        }
+        outcomes.into_iter().map(|(_, outcome)| outcome.map_err(|error| error.to_string())).collect()
+    }
+
+    /// Every row with its reference, and what each index finds.
+    fn everything_in(store: &RustStore) -> Vec<String> {
+        let state = store.state.read().unwrap();
+        let mut found = vec![format!("{}", state.committed_lsn)];
+        for (object_ref, document) in logical_documents(&state).unwrap() {
+            assert_eq!(lookup_object_ref(&state, &document.schema, &document.id).unwrap(), Some(object_ref));
+            for index in state.scalar_indexes.get(document.schema.as_str()).into_iter().flatten() {
+                let key = document_index_key(&document, index).unwrap();
+                let held = state.scalar_index_data[&(index.schema.clone(), index.name.clone())]
+                    .search_key(&key)
+                    .unwrap();
+                assert!(held.contains(&object_ref));
+                assert!(!index.unique || held.len() == 1, "{} holds {held:?}", index.name);
+                found.push(format!("{} {key:?} {held:?}", index.name));
+            }
+            found.push(format!("{object_ref:?} {document:?}"));
+        }
+        found.sort();
+        found
+    }
+
+    /// A commit sees what the commits ahead of it in its group will have
+    /// done, so a group must leave what its commits would one at a time.
+    #[test]
+    fn a_group_of_commits_does_what_they_would_one_at_a_time() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let index = |name: &str, field: &str, unique: bool| {
+            WriteOperation::PutScalarIndex(ScalarIndexDefinition {
+                name: name.into(),
+                schema: "users".into(),
+                fields: vec![field.into()],
+                unique,
+            })
+        };
+        let (mut refused, mut accepted) = (HashSet::new(), 0);
+        for round in 0..60 {
+            let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(700 + round));
+            let open = |name: &str| RustStore::new_with_fs(name, 64 * 1024 * 1024, files.clone()).unwrap();
+            let (mut grouped, mut alone) = (open("grouped.owl"), open("alone.owl"));
+            for store in [&grouped, &alone] {
+                store.write_batch(vec![index("email", "email", true)]).unwrap();
+            }
+            for step in 0..25 {
+                let batches: Vec<Vec<WriteOperation>> = (0..1 + below(12))
+                    .map(|_| {
+                        if below(25) == 0 {
+                            return vec![match below(3) {
+                                0 => index("name", "name", false),
+                                1 => index("phone", "phone", true),
+                                _ => WriteOperation::DeleteScalarIndex { schema: "users".into(), name: "phone".into() },
+                            }];
+                        }
+                        (0..1 + below(3))
+                            .map(|_| {
+                                // Few ids and few values, so that commits
+                                // of one group meet.
+                                let id = format!("u{}", below(12));
+                                let schema = if below(10) == 0 { "others" } else { "users" };
+                                if below(4) == 0 {
+                                    return WriteOperation::DeleteDocument { schema: schema.into(), id };
+                                }
+                                let mut fields = crate::document::Fields::from_iter([
+                                    ("email".to_string(), Value::Integer(below(14) as i64)),
+                                    ("phone".to_string(), Value::Integer(below(40) as i64)),
+                                    ("name".to_string(), Value::Integer(below(3) as i64)),
+                                    (
+                                        "friend".to_string(),
+                                        Value::Reference(ObjRef::from_parts(1, 1 + below(12) as u32, 1)),
+                                    ),
+                                ]);
+                                if below(30) == 0 {
+                                    fields.insert(format!("extra{}", below(5)), Value::Integer(1));
+                                }
+                                WriteOperation::PutDocument(Document::with_id(id, schema.into(), fields))
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let one_by_one: Vec<Result<u64, String>> = batches
+                    .iter()
+                    .map(|batch| alone.write_batch(batch.clone()).map_err(|error| error.to_string()))
+                    .collect();
+                assert_eq!(commit_together(&grouped, batches), one_by_one, "round {round}, step {step}");
+                for outcome in &one_by_one {
+                    match outcome {
+                        Ok(_) => accepted += 1,
+                        Err(error) => {
+                            refused.insert(if error.contains("unique") { "unique" } else { "missing" });
+                        }
+                    }
+                }
+                assert_eq!(everything_in(&grouped), everything_in(&alone), "round {round}, step {step}");
+                if below(12) == 0 {
+                    grouped.checkpoint().unwrap();
+                    alone.checkpoint().unwrap();
+                }
+                if below(12) == 0 {
+                    grouped.audit_reverse_references().unwrap();
+                    drop((grouped, alone));
+                    (grouped, alone) = (open("grouped.owl"), open("alone.owl"));
+                    assert_eq!(everything_in(&grouped), everything_in(&alone), "reopened, round {round}");
+                }
+            }
+        }
+        assert!(accepted > 1_000 && refused.len() == 2, "{accepted} accepted, refused for {refused:?}");
+    }
+
+    /// One commit of a group that cannot be logged is refused alone.
+    #[test]
+    fn a_commit_too_large_for_the_store_does_not_stop_its_group() {
+        let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(41));
+        let open = || RustStore::new_with_fs("group.owl", 64 * 1024, files.clone()).unwrap();
+        let store = open();
+        let put = |id: &str, length: usize| {
+            vec![WriteOperation::PutDocument(Document::with_id(
+                id.into(),
+                "notes".into(),
+                crate::document::Fields::from_iter([("text".into(), Value::String("x".repeat(length).into()))]),
+            ))]
+        };
+        let outcomes = commit_together(&store, vec![put("a", 10), put("b", 80_000), put("c", 10), put("b", 10)]);
+        assert_eq!(outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, true]);
+        let held = everything_in(&store);
+        assert_eq!(held.len(), 4);
+        drop(store);
+        assert_eq!(everything_in(&open()), held);
+    }
+
+    /// References are promised to a transaction's new documents while other
+    /// commits, ordered but not yet applied, take references of their own.
+    #[test]
+    fn no_two_documents_are_given_one_reference() {
+        let store = RustStore::new_with_fs("refs.owl", 64 * 1024 * 1024, Arc::new(SimulatedFileSystem::new(42))).unwrap();
+        let put = |id: String| {
+            Document::with_id(id, "notes".into(), crate::document::Fields::from_iter([("n".into(), Value::Integer(1))]))
+        };
+        store.put_document(&put("first".into())).unwrap();
+        const EACH: usize = 400;
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (store, put) = (&store, &put);
+                scope.spawn(move || {
+                    for n in 0..EACH {
+                        let id = format!("{thread}-{n}");
+                        if thread % 2 == 0 {
+                            store.put_document(&put(id)).unwrap();
+                            continue;
+                        }
+                        let transaction = store.begin_transaction().unwrap();
+                        let promised = {
+                            let _bound = store.bind_transaction(transaction).unwrap();
+                            store.put_document(&put(id.clone())).unwrap();
+                            store.reserve_pending_ref("notes", &id).unwrap().unwrap()
+                        };
+                        store.commit_transaction(transaction).unwrap();
+                        let state = store.state.read().unwrap();
+                        assert_eq!(lookup_object_ref(&state, "notes", &id).unwrap(), Some(promised));
+                        assert_eq!(logical_document(&state, promised).unwrap().unwrap().id, id);
+                    }
+                });
+            }
+        });
+        let rows = store.scan_documents("notes").unwrap();
+        assert_eq!(rows.len(), 8 * EACH + 1);
+        assert_eq!(rows.iter().map(|row| &row.id).collect::<HashSet<_>>().len(), rows.len());
     }
 
     #[test]

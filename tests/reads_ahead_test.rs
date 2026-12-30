@@ -145,8 +145,9 @@ fn the_state_is_read_only_where_it_is_accounted_for() {
     let source = include_str!("../src/storage_engine/store.rs");
     let source = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
     let packed: String = source.split_whitespace().collect();
-    // In `read_state`, in `reading` and in `track_reads`.
-    assert_eq!(packed.matches("state.read()").count(), 3);
+    // In `read_state`, in `reading` and in `track_reads`; and where a group
+    // of commits is ordered, which answers no read.
+    assert_eq!(packed.matches("state.read()").count(), 4);
     assert_eq!(packed.matches("state.try_read()").count(), 0);
 }
 
