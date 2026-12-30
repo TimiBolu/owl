@@ -1,0 +1,1 @@
+follows.where { .followed == $p1 }.count()

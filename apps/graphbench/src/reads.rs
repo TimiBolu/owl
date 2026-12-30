@@ -1,0 +1,128 @@
+//! The nine reads, as `queries/` writes them for each system. Where there is
+//! more than one sensible way to write one, every way is timed and the
+//! fastest stands for the system.
+
+use crate::graph::{Graph, Random};
+
+/// A way of writing a read: the name of its file, and what the file holds.
+pub type Form = (&'static str, &'static str);
+
+macro_rules! forms {
+    ($($file:literal),+) => { &[$(($file, include_str!(concat!("../queries/", $file)))),+] };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum About {
+    /// Whom a person follows, onwards.
+    Following,
+    /// Who follows a person.
+    Followers,
+    /// Two people.
+    Pair,
+}
+
+pub struct Read {
+    pub name: &'static str,
+    pub question: &'static str,
+    pub about: About,
+    /// The fields of an answer, in the order the SQL gives them. None where
+    /// the answer is one number.
+    pub fields: &'static [&'static str],
+    pub oql: &'static [Form],
+    pub postgres: &'static [Form],
+}
+
+pub static READS: [Read; 9] = [
+    Read {
+        name: "r1",
+        question: "one person by id",
+        about: About::Following,
+        fields: &["id", "name", "joined"],
+        oql: forms!("r1.oql"),
+        postgres: forms!("r1.pg.sql"),
+    },
+    Read {
+        name: "r2",
+        question: "the ten newest they follow",
+        about: About::Following,
+        fields: &["id", "name", "at"],
+        oql: forms!("r2.oql", "r2_from_follows.oql"),
+        postgres: forms!("r2.pg.sql"),
+    },
+    Read {
+        name: "r3",
+        question: "how many follow them",
+        about: About::Followers,
+        fields: &[],
+        oql: forms!("r3.oql", "r3_from_follows.oql"),
+        postgres: forms!("r3.pg.sql"),
+    },
+    Read {
+        name: "r4",
+        question: "people within two hops",
+        about: About::Following,
+        fields: &[],
+        oql: forms!("r4.oql"),
+        postgres: forms!("r4.pg.sql", "r4_by_level.pg.sql"),
+    },
+    Read {
+        name: "r5",
+        question: "people within three hops",
+        about: About::Following,
+        fields: &[],
+        oql: forms!("r5.oql"),
+        postgres: forms!("r5.pg.sql", "r5_by_level.pg.sql"),
+    },
+    Read {
+        name: "r6",
+        question: "people within four hops",
+        about: About::Following,
+        fields: &[],
+        oql: forms!("r6.oql"),
+        postgres: forms!("r6.pg.sql", "r6_by_level.pg.sql"),
+    },
+    Read {
+        name: "r7",
+        question: "whom those they follow follow most",
+        about: About::Following,
+        fields: &["followed", "by"],
+        oql: forms!("r7.oql", "r7_named_last.oql"),
+        postgres: forms!("r7.pg.sql"),
+    },
+    Read {
+        name: "r8",
+        question: "follows among those they follow",
+        about: About::Following,
+        fields: &[],
+        oql: forms!("r8.oql", "r8_by_exists.oql"),
+        postgres: forms!("r8.pg.sql"),
+    },
+    Read {
+        name: "r9",
+        question: "the shortest path to another",
+        about: About::Pair,
+        fields: &["steps"],
+        oql: forms!("r9.oql"),
+        postgres: forms!("r9.pg.sql", "r9_from_both_ends.pg.sql"),
+    },
+];
+
+impl Read {
+    /// The people one asking is about: one of few follows or one of many.
+    pub fn people(&self, graph: &Graph, many: bool, random: &mut Random) -> Vec<u32> {
+        let from = match (many, self.about) {
+            (false, _) => &graph.few,
+            (true, About::Followers) => &graph.followed_by_many,
+            (true, _) => &graph.following_many,
+        };
+        let first = random.of(from);
+        let mut people = vec![first];
+        while self.about == About::Pair && people.len() < 2 {
+            let second = random.of(from);
+            if second != first {
+                people.push(second);
+            }
+        }
+        people
+    }
+}

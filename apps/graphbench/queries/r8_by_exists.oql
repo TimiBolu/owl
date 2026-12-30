@@ -1,0 +1,5 @@
+people
+  .where { .id == $p1 }
+  .following.followed.following
+  .where { .followed.followers.where { .follower == $p1 }.exists() }
+  .count()

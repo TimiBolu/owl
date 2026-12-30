@@ -1,0 +1,7 @@
+people
+  .where { .id == $p1 }
+  .following.followed.following
+  .group_by { .followed }
+  .select { followed: .followed.id, by: count() }
+  .sort { .by desc, .followed }
+  .limit(10)

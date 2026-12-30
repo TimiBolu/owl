@@ -6,9 +6,9 @@
 //! at least once for every commit, and commits no faster than the disk can.
 
 use crate::dgraph::{Dgraph, Mutation, Request};
+use crate::started::Started;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 use storefront::{load::machine, wire};
 
@@ -18,31 +18,6 @@ const JAVA_WARM_UP: Duration = Duration::from_secs(25);
 
 /// Adds one person, by a new id, and returns once that is acknowledged.
 type Add = Box<dyn FnMut(&str) -> Result<()>>;
-
-/// A server started by its script, stopped when this is dropped.
-struct Started(&'static str);
-
-impl Started {
-    fn script(name: &str, arguments: &[&str]) -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("servers").join(format!("{name}.sh"));
-        let status = Command::new(&path).args(arguments).stdout(std::process::Stdio::null()).status()?;
-        ensure!(status.success(), "{} {arguments:?} failed", path.display());
-        Ok(())
-    }
-
-    fn new(name: &'static str, setting: &[&str]) -> Result<Self> {
-        Self::script(name, &[&["start"], setting].concat())?;
-        Ok(Self(name))
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        if let Err(error) = Self::script(self.0, &["stop"]) {
-            eprintln!("{error}");
-        }
-    }
-}
 
 fn owl(folder: &Path) -> Result<(Add, Box<dyn std::any::Any>)> {
     let server = wire::serve(&folder.join("people.owl"))?;

@@ -1,0 +1,5 @@
+people
+  .where { .id == $p1 }
+  .walk(.following.followed, 6)
+  .where { .id == $p2 }
+  .select { steps: ._depth }

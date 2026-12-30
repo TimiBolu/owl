@@ -1,0 +1,1 @@
+people.where { .id == $p1 }.select { id, name, joined }

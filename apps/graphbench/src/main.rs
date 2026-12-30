@@ -1,8 +1,13 @@
 //! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first step.
+//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first two steps.
 
+mod compare;
 mod dgraph;
 mod durability;
+mod graph;
+mod reads;
+mod started;
+mod systems;
 
 use clap::{Parser, Subcommand};
 
@@ -24,10 +29,38 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
     },
+    /// Load Owl and PostgreSQL with the graph, require the nine reads to be
+    /// answered alike, and time them for one client.
+    Reads {
+        #[arg(long, default_value_t = 50_000)]
+        people: u32,
+        #[arg(long, default_value_t = 500_000)]
+        follows: usize,
+        /// People asked about in checking each read, of each size.
+        #[arg(long, default_value_t = 5)]
+        checks: usize,
+        /// Times the systems take turns at each read. None only checks.
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// Milliseconds for each form of each read in a round.
+        #[arg(long, default_value_t = 400)]
+        time: u64,
+        /// Only these reads, as in `r8,r9`.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
     match Arguments::parse().command {
         Command::Durability { seconds, only } => durability::run(seconds, &only),
+        Command::Reads { people, follows, checks, rounds, time, only } => compare::run(&compare::Settings {
+            people,
+            follows,
+            checks,
+            rounds,
+            time: std::time::Duration::from_millis(time),
+            only,
+        }),
     }
 }

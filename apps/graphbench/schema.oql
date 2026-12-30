@@ -1,0 +1,16 @@
+// People who follow people.
+
+schema people {
+  id: String,
+  name: String,
+  joined: Integer
+}
+
+// The id is the pair, as in "p000001>p000002", so nobody follows another twice.
+schema follows {
+  id: String,
+  follower: Ref(people) as following,
+  followed: Ref(people) as followers,
+  at: Integer,
+  index(.follower, .at)
+}

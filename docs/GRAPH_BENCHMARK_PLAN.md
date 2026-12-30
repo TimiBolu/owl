@@ -3,7 +3,7 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: step 1 is done, in `apps/graphbench`. The rest is a plan.
+Status: steps 1 and 2 are done, in `apps/graphbench`. The rest is a plan.
 
 ## What it has to answer
 
@@ -46,9 +46,9 @@ the person in Owl or MongoDB, it is tried once and the faster is used.
 | r1 | One person by id |
 | r2 | The ten newest they follow |
 | r3 | How many follow them (the reverse) |
-| r4–r6 | How many distinct people are two, three and four hops away |
+| r4–r6 | How many distinct people are within two, three and four hops |
 | r7 | People followed by those they follow, by how many, the first ten |
-| r8 | Follows between two people's circles (triangles) |
+| r8 | Follows among the people they follow (triangles) |
 | r9 | The shortest path between two people |
 
 **Writes**: follow, unfollow, change a person; one to a commit, and 100 to a
@@ -81,7 +81,7 @@ Written down first, so that the result can prove it wrong.
   be found, so the check above decides. It flushes once for every commit.
 - **Two columns**: every commit on disk, and each system's relaxed setting.
 - **Native programs on one file system**, not containers, and one server
-  running at a time, with the same memory allowed to each.
+  asked at a time, with the same memory allowed to each.
 - **Each speaks its own binary protocol**: Bolt for Neo4j, gRPC for Dgraph.
 - **Neo4j is the Community edition**, whose runtime Neo4j says is slower
   than Enterprise's. That is stated beside the figures.
@@ -137,7 +137,52 @@ disk. The disk's own count of flushes is beside each.
 Repeat it with
 `cargo build --release -p owl-server -p graphbench && target/release/graphbench durability`.
 
-## Downloaded for it, with a yes
+## Step 2: Owl and PostgreSQL
+
+One client, 2026-12-30. Milliseconds, the median of three rounds' medians,
+over a hundred people each. Every way of writing a read in `queries/` is
+timed, and the faster one stands for each system. Answers matched for 40
+askings of each read before timing.
+
+| | Few follows: Owl | PostgreSQL | Owl is | Many follows: Owl | PostgreSQL | Owl is |
+|---|---:|---:|---|---:|---:|---|
+| r1 one person | 0.014 | 0.018 | 1.3x faster | 0.017 | 0.022 | 1.3x faster |
+| r2 ten newest | 0.026 | 0.032 | 1.2x faster | 0.147 | 0.043 | 3.4x slower |
+| r3 follower count | 0.021 | 0.030 | 1.4x faster | 0.199 | 0.067 | 3.0x slower |
+| r4 two hops | 0.030 | 0.061 | 2.0x faster | 0.706 | 1.888 | 2.7x faster |
+| r5 three hops | 0.099 | 0.342 | 3.5x faster | 5.237 | 13.418 | 2.6x faster |
+| r6 four hops | 0.692 | 2.076 | 3.0x faster | 24.100 | 59.136 | 2.5x faster |
+| r7 whom theirs follow | 0.102 | 0.059 | 1.7x slower | 5.140 | 1.646 | 3.1x slower |
+| r8 triangles | 0.107 | 0.046 | 2.3x slower | 5.406 | 1.006 | 5.4x slower |
+| r9 shortest path | 65.784 | 0.601 | 109x slower | 123.676 | 15.234 | 8.1x slower |
+
+Against what was expected: the hops are won, but the lead stays at two to
+three and a half times and does not grow with each hop. Losing r7 and r8 to
+a database that joins was not foreseen, nor was r2 and r3 for people of many
+follows. r9 was.
+
+What Owl should fix, from this:
+
+1. **Sorting by a reference did nothing.** `.sort { .followed }` left the
+   rows as they were, `desc` or not, and gave no error. Fixed: it sorts by
+   the id of the row referred to. So do `min` and `max`, which gave the
+   first reference met, and `<` and `>`, which matched nothing.
+2. **A path between two people is not searched as one.** `walk` reaches
+   everyone within six hops and makes a row of each before the filter looks
+   for one. PostgreSQL's fast way starts from both ends; asked from one end
+   it takes 28.7 ms and 22.1 ms, and Owl is behind that too.
+3. **`in` with a query inside is slow for many rows**: r8 so written takes
+   184.7 ms, and 5.4 ms with `exists`. Not yet traced.
+4. **Counting followers copies every follow.** A profile of r3 is mostly
+   cloning rows whose number is all that is wanted.
+5. **r2 grows with how many a person follows**, though the index on follower
+   and time holds the ten newest together. Not yet traced.
+6. **r7** groups whole rows where one field is read. Not yet traced.
+
+Repeat it with
+`cargo build --release -p owl-server -p graphbench && target/release/graphbench reads`.
+
+## Downloaded for step 1, with a yes
 
 | Download | Size | For |
 |---|---:|---|

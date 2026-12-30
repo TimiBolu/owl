@@ -1,0 +1,5 @@
+follows
+  .where { .follower == $p1 }
+  .sort { .at desc }
+  .limit(10)
+  .select { id: .followed.id, name: .followed.name, at }
