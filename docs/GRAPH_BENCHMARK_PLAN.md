@@ -1,0 +1,152 @@
+# Graph benchmark plan
+
+How Owl does on following relationships, beside Neo4j and Dgraph, which are
+built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
+
+Status: step 1 is done, in `apps/graphbench`. The rest is a plan.
+
+## What it has to answer
+
+1. Does Owl follow relationships faster than databases that join, and does
+   the lead grow with each hop?
+2. How close is Owl to Neo4j and Dgraph on their own ground?
+3. What does adding a relationship cost in each, when it is on disk before
+   the client is told?
+4. Do graph reads slow down while others write? Owl's readers wait while
+   commits are applied, so this decides how much that is worth fixing.
+
+`apps/gauntlet/neo4j` already compares 18 queries with Neo4j 5, but over
+HTTP, one client at a time, with no writes. It stays as a check on answers.
+
+## The data
+
+People who follow people, as in LinkBench and Facebook's TAO: 50,000 people
+and 500,000 follows, each with a time. Most people have a few followers and
+a few have thousands, since the few are where graph queries become slow.
+That is 550,000 rows, under the million that needs asking for.
+
+| System | A follow is |
+|---|---|
+| Owl | a row with two references, `from` and `to` |
+| Neo4j | a relationship with a property |
+| Dgraph | an edge with `@reverse` and a facet for the time |
+| PostgreSQL, SQLite | a row in a join table, with an index each way |
+| MongoDB | a document, with an index each way |
+
+Each gets the model, indexes and prepared queries its own users would write.
+Where a system has a second sensible model, such as a list of references on
+the person in Owl or MongoDB, it is tried once and the faster is used.
+
+## What is timed
+
+**Reads**, each for a person of few follows and one of many:
+
+| | Question |
+|---|---|
+| r1 | One person by id |
+| r2 | The ten newest they follow |
+| r3 | How many follow them (the reverse) |
+| r4–r6 | How many distinct people are two, three and four hops away |
+| r7 | People followed by those they follow, by how many, the first ten |
+| r8 | Follows between two people's circles (triangles) |
+| r9 | The shortest path between two people |
+
+**Writes**: follow, unfollow, change a person; one to a commit, and 100 to a
+commit.
+
+**Mixes**: reads only, 0.2% writes (TAO's), 31% writes (LinkBench's), and
+writes only, at 1, 8 and 64 clients.
+
+## What to expect
+
+Written down first, so that the result can prove it wrong.
+
+- **Ahead of PostgreSQL, MongoDB and SQLite** from two hops on, by more with
+  each hop. About level on r1 and r2.
+- **Ahead of Neo4j and Dgraph** on r1 to r3 and on writes.
+- **Unsure** on r4 to r8. Owl's follow is a row between two references, so
+  a hop is two steps; a Neo4j relationship is one.
+- **Behind Neo4j on r9.** It searches from both ends and stops when they
+  meet. Owl's `walk` has no such search, and would visit everyone in reach.
+
+## Fairness
+
+- **Durability is measured, not assumed.** One client writing alone cannot
+  pass about 3,900 commits a second on this disk if each is flushed. Any
+  system that does is not flushing.
+- **Dgraph does not flush by default.** Its `survive` option is `process`,
+  which its own help says may lose data if the machine stops. It is run with
+  `filesystem` beside the others, and with its default as a second figure.
+- **Neo4j's manual does not say when a commit is flushed**, as far as could
+  be found, so the check above decides. It flushes once for every commit.
+- **Two columns**: every commit on disk, and each system's relaxed setting.
+- **Native programs on one file system**, not containers, and one server
+  running at a time, with the same memory allowed to each.
+- **Each speaks its own binary protocol**: Bolt for Neo4j, gRPC for Dgraph.
+- **Neo4j is the Community edition**, whose runtime Neo4j says is slower
+  than Enterprise's. That is stated beside the figures.
+- **Dgraph is made for clusters** and runs two processes here. Also stated.
+- **Warm-up is long enough for Java** to compile: until two readings agree.
+- **Answers are compared before anything is timed.** A query whose answers
+  differ is not timed.
+- **Rounds alternate** and the clock speed is recorded, since this laptop
+  slows by up to a third as it heats.
+
+## Steps
+
+Each ends with something to look at.
+
+1. **Install and check durability.** Neo4j, Dgraph and Java, unpacked under
+   `target/bench`. Commits a second from one client for all six systems.
+2. **The data and Owl against PostgreSQL.** A new `apps/graphbench` with the
+   generator, both clients, and matching answers. This already answers
+   question 1, and shows Owl's own slow spots first.
+3. **Neo4j and Dgraph**: models, clients, matching answers.
+4. **Reads**, all systems, r1 to r9.
+5. **Writes and mixes**, durable and relaxed.
+6. **MongoDB and SQLite**, reads and writes.
+7. **The report**, with every configuration file, and what Owl should fix.
+
+The LDBC social network benchmark comes after, if at all: its queries would
+have to be written anew for Owl and Dgraph, which is more work than the rest
+together, and steps 2 to 5 answer the questions above without it.
+
+## Step 1: who flushes
+
+One client adding one person to a commit, 2026-12-30, on the laptop's own
+disk. The disk's own count of flushes is beside each.
+
+| System | Commits/s | Median | Flushes a commit | Relaxed, commits/s |
+|---|---:|---:|---:|---:|
+| Owl | 3,257 | 0.30 ms | 1 | has no such setting |
+| PostgreSQL 18 | 3,156 | 0.31 ms | 1 | 36,817 |
+| MongoDB 9.0.9 | 2,868 | 0.33 ms | 1 | 17,949 |
+| SQLite, no network | 2,563 | 0.27 ms | 1 | 60,164 |
+| Neo4j 2026.11 | 1,891 | 0.51 ms | 1 | none found |
+| Dgraph 25.5.2 | 186 | 5.20 ms | 19 | 932 |
+
+- Every system's durable setting does flush before it answers, so the durable
+  figures of the later steps can be set side by side.
+- Every relaxed setting does not flush: the disk counted none.
+- Dgraph's 19 are its own. A trace shows it syncing its Raft log, that log's
+  index, its value log and its memory table, each several times a commit. It
+  looks the id up in the same request, as is usual there to keep it unique.
+- Neo4j had 25 seconds to warm up; with three it made 448 commits a second.
+- One run of five seconds each, so differences of a few percent mean nothing.
+
+Repeat it with
+`cargo build --release -p owl-server -p graphbench && target/release/graphbench durability`.
+
+## Downloaded for it, with a yes
+
+| Download | Size | For |
+|---|---:|---|
+| Neo4j Community 2026.11.0 | 245 MiB | step 1 |
+| Java 21 runtime (Temurin) | 49 MiB | step 1, to run Neo4j |
+| Dgraph 25.5.2 | 37 MiB | step 1 |
+| `neo4rs`, a Rust client for Neo4j | small | step 1 |
+| `tonic` and `prost`, to call Dgraph | small | step 1 |
+
+`neo4rs` is made by the community, not by Neo4j, which has no Rust client.
+The ready-made Rust client for Dgraph was last released in 2023, so its
+published interface is called directly.

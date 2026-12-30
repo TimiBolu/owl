@@ -362,7 +362,7 @@ fn family(root: u32) -> Vec<u32> {
 
 /// The machine's processor time so far in µs, and its disks' bytes written and
 /// flushes.
-fn machine() -> (f64, f64, f64) {
+pub fn machine() -> (f64, f64, f64) {
     let ticks: f64 = std::fs::read_to_string("/proc/stat")
         .ok()
         .and_then(|text| {

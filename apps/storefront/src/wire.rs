@@ -22,10 +22,10 @@ pub struct Case<'a> {
 }
 
 /// The server, stopped when this is dropped.
-pub(crate) struct Server {
+pub struct Server {
     pub(crate) process: Child,
-    pub(crate) http: String,
-    pub(crate) binary: std::net::SocketAddr,
+    pub http: String,
+    pub binary: std::net::SocketAddr,
 }
 
 impl Drop for Server {
@@ -40,7 +40,7 @@ fn free_address() -> Result<std::net::SocketAddr> {
 }
 
 /// Start the `owl-server` built beside this program on the database at `data`.
-pub(crate) fn serve(data: &Path) -> Result<Server> {
+pub fn serve(data: &Path) -> Result<Server> {
     let program = std::env::current_exe()?.with_file_name("owl-server");
     if !program.exists() {
         bail!("build the server first: cargo build --release -p owl-server");
@@ -65,7 +65,7 @@ pub(crate) fn serve(data: &Path) -> Result<Server> {
 }
 
 /// A connection speaking Owl's binary protocol.
-pub(crate) struct Binary(pub(crate) TcpStream);
+pub struct Binary(pub TcpStream);
 
 impl Binary {
     fn ask(&mut self, op: u8, body: &[u8]) -> Result<(u8, Vec<u8>)> {
@@ -85,14 +85,14 @@ impl Binary {
         Ok((header[4], answer))
     }
 
-    pub(crate) fn prepare(&mut self, oql: &str) -> Result<u32> {
+    pub fn prepare(&mut self, oql: &str) -> Result<u32> {
         let (_, answer) = self.ask(0x02, oql.as_bytes())?;
         Ok(u32::from_le_bytes(answer[..4].try_into()?))
     }
 
     /// Run a statement with parameters that are strings, and leave the
     /// answer as it arrived.
-    pub(crate) fn send(&mut self, op: u8, statement: u32, params: &[&str]) -> Result<Vec<u8>> {
+    pub fn send(&mut self, op: u8, statement: u32, params: &[&str]) -> Result<Vec<u8>> {
         let mut body = statement.to_le_bytes().to_vec();
         body.extend_from_slice(&(params.len() as u16).to_le_bytes());
         for param in params {

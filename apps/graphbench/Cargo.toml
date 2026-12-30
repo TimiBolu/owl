@@ -1,0 +1,21 @@
+[package]
+name = "graphbench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+owl-client = { path = "../../drivers/rust" }
+# The clients, server starter and machine counters the load test uses.
+storefront = { path = "../storefront" }
+mongodb = "3"
+postgres = "0.19"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+# Neo4j has no Rust driver of its own; this one is from Neo4j Labs.
+neo4rs = "0.9.0-rc.12"
+# Dgraph is called by its published gRPC interface: see `dgraph.rs`.
+tonic = { version = "0.13", default-features = false, features = ["codegen", "prost", "transport"] }
+prost = "0.13"
