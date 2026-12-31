@@ -174,12 +174,12 @@ What Owl should fix, from this:
    filter looked for one. PostgreSQL's fast way starts from both ends; asked from one end
    it takes 28.7 ms and 22.1 ms, and Owl is behind that too.
 3. **`in` with a query inside is slow for many rows**: r8 so written takes
-   184.7 ms, and 5.4 ms with `exists`. Not yet traced.
+   184.7 ms, and 5.4 ms with `exists`. Fixed after step 4.
 4. **Counting followers copies every follow.** A profile of r3 is mostly
-   cloning rows whose number is all that is wanted.
+   cloning rows whose number is all that is wanted. Fixed after step 4.
 5. **r2 grows with how many a person follows**, though the index on follower
    and time holds the ten newest together. Not yet traced.
-6. **r7** groups whole rows where one field is read. Not yet traced.
+6. **r7** groups whole rows where one field is read. Fixed after step 4.
 
 Repeat it with
 `cargo build --release -p owl-server -p graphbench && target/release/graphbench reads`.
@@ -292,13 +292,55 @@ gives. It is not used for `routes`, in a transaction that has written, when
 the starting row is named after the walk, or for a relationship called by its
 collection's name, which may be through any field.
 
-**A lead.** Owl's r6 for people of many follows takes 32 ms when only it is
-asked and 25 ms once r7 or r8 has been. The same is so without this change.
-What those two leave behind is not yet traced, and would help every long walk.
+### r7, r8 and r3 since then
 
-What Owl should fix next: r8
-and r7, which read whole rows for one field; r3 and r2, which grow with how
-many follow or are followed; then the cost of each follow in a long walk.
+- **Steps are taken by reference.** `.following.followed.following` read
+  every row on the way. Now only the rows it ends at are read.
+- **Rows alike are asked once.** When only the person a follow leads to
+  bears on a count or a group, follows of the same person are counted
+  together, and none is read. Of groups sorted by their count and cut short,
+  those too small to be kept are not made.
+- **`in` a query looks the row up in a set** made once. It compared each row
+  with every row of the query, copying them all each time.
+- **`.followers.count()` counts references** and reads no follow.
+
+Three rounds of each, with the faster form of each query:
+
+| ms | Owl, few | PostgreSQL | Neo4j | Owl, many | PostgreSQL | Neo4j |
+|---|---:|---:|---:|---:|---:|---:|
+| r1 one person | **0.018** | 0.022 | 0.092 | **0.016** | 0.022 | 0.118 |
+| r2 ten newest | **0.028** | 0.035 | 0.114 | 0.144 | **0.042** | 0.136 |
+| r3 how many follow | **0.018** | 0.025 | 0.093 | **0.024** | 0.063 | 0.094 |
+| r4 two hops | **0.030** | 0.059 | 0.118 | **0.743** | 1.744 | 1.066 |
+| r5 three hops | **0.097** | 0.303 | 0.219 | 5.331 | 12.658 | **5.158** |
+| r6 four hops | **0.712** | 1.847 | 1.010 | 24.941 | 56.990 | **19.956** |
+| r7 whom theirs follow | 0.092 | **0.057** | 0.158 | **0.681** | 1.522 | 2.272 |
+| r8 triangles | 0.042 | 0.042 | 0.117 | **0.870** | 0.983 | 1.318 |
+| r9 shortest path | **0.179** | 0.618 | 0.261 | **0.211** | 14.275 | 0.259 |
+
+r8 written with `in` took about 187 ms for people of many follows, and is now
+the faster form. Written with `exists` it takes about 4.6 ms. Dgraph was not
+asked again.
+
+r2 for people of many follows is some 7% slower than before this change
+(0.121 to 0.131 ms, turn about). It takes the same route as it did, and the
+likely cause is how the compiler laid the code out.
+
+**Why r6 took 32 ms asked alone and 25 ms after r7 or r8.** Each follow in a
+walk checks that the person it leads to is still there, which is slower until
+that person's row is held in memory. The other reads had brought them in.
+Remembering the answers within a step took r6 alone to 26.6 ms but seemed to
+slow it for people of few follows, so it was taken out. The walk already keeps
+the people it has reached, and could check only the new ones.
+
+**A fault found, not fixed.** `nodes.where { .id in links.where { .from == $p1
+}.to }` finds nothing when `$p1` is bound, and the right rows when the id is
+written in. The bound form gives whole rows, and text is not looked for among
+the ids of whole rows. `contains` and `==` do the same.
+
+What Owl should fix next: that fault; r2, which grows with how many a person
+follows though the index holds the ten newest together; then the cost of each
+follow in a long walk.
 
 Repeat it with `target/release/graphbench reads --checks 20`, in a quarter of
 an hour, or `--only r2,r3` for some.

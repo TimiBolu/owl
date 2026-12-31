@@ -167,6 +167,11 @@ impl Unsynced {
         }
     }
 
+    /// Whether every row written, and every reference changed, is on disk.
+    pub(crate) fn no_rows(&self) -> bool {
+        self.refs.is_empty() && self.targets.is_empty()
+    }
+
     pub(crate) fn of_row(&self, row: ObjRef) -> u64 {
         self.refs.get(&row).copied().unwrap_or(0)
     }

@@ -14363,6 +14363,118 @@ impl RustStore {
         })
     }
 
+    fn find_walk_referrers(
+        &self,
+        targets: &[ObjRef],
+        source: &str,
+        field: Option<&str>,
+    ) -> OQLResult<Option<Vec<Vec<ObjRef>>>> {
+        if self.has_pending_writes()? {
+            return Ok(None);
+        }
+        let state = self.read_state()
+            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        let Some(collection) = state.collection_ids.get(source).copied() else {
+            return Ok(Some(vec![Vec::new(); targets.len()]));
+        };
+        // The targets of one walk are rows of one collection.
+        if let (Some(field), Some(first)) = (field, targets.first()) {
+            if targets.iter().all(|target| target.collection_id() == first.collection_id()) {
+                let mapped = state
+                    .reverse_reference_index
+                    .with_referrers(
+                        first.collection_id(),
+                        field.as_bytes(),
+                        targets.len(),
+                        lookups_worth_a_map(&state, source),
+                        &state.index_page_limit,
+                        |map| {
+                            targets
+                                .iter()
+                                .map(|target| {
+                                    map.get(target).map_or_else(Vec::new, |postings| {
+                                        postings
+                                            .iter()
+                                            .copied()
+                                            .filter(|row| row.collection_id() == collection)
+                                            .collect()
+                                    })
+                                })
+                                .collect::<Vec<Vec<ObjRef>>>()
+                        },
+                    )
+                    .map_err(|error| OQLError::storage_error(&error, None))?;
+                if mapped.is_some() {
+                    return Ok(mapped);
+                }
+            }
+        }
+        let mut referrers = Vec::with_capacity(targets.len());
+        for target in targets {
+            let prefix = target.packed().to_be_bytes().to_vec();
+            let end = target
+                .packed()
+                .checked_add(1)
+                .map(|next| Bound::Excluded(next.to_be_bytes().to_vec()))
+                .unwrap_or(Bound::Unbounded);
+            let mut rows = Vec::new();
+            // A posting names a live, current row that holds the reference:
+            // a write changes a row and its postings together.
+            state
+                .reverse_reference_index
+                .visit_range(Bound::Included(prefix), end, &mut |key, row| {
+                    if row.collection_id() == collection
+                        && field.is_none_or(|expected| {
+                            key.get(8..).unwrap_or_default() == expected.as_bytes()
+                        })
+                    {
+                        rows.push(row);
+                    }
+                })
+                .map_err(|error| OQLError::storage_error(&error, None))?;
+            // Through any field, a row that refers twice is given once.
+            if field.is_none() && rows.len() > 1 {
+                let mut seen = HashSet::with_capacity(rows.len());
+                rows.retain(|row| seen.insert(*row));
+            }
+            referrers.push(rows);
+        }
+        Ok(Some(referrers))
+    }
+
+    fn find_walk_references(
+        &self,
+        rows: &[ObjRef],
+        field: &str,
+        named: &mut Vec<ObjRef>,
+    ) -> OQLResult<Option<Vec<Option<ObjRef>>>> {
+        if self.has_pending_writes()? {
+            return Ok(None);
+        }
+        let mut decoded = Vec::new();
+        let mut targets = Vec::with_capacity(rows.len());
+        {
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            for row in rows {
+                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
+                    return Ok(None);
+                };
+                targets.push(match document.fields.get(field) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Reference(target)) if target.is_null() => None,
+                    Some(Value::Reference(target)) => {
+                        named.push(*target);
+                        object_is_live(&state, *target)?.then_some(*target)
+                    }
+                    Some(_) => return Ok(None),
+                });
+            }
+        }
+        self.keep_decoded(decoded)?;
+        Ok(Some(targets))
+    }
+
     fn find_referencing_documents(
         &self,
         target_schema: &str,
@@ -15971,77 +16083,15 @@ impl DocumentStore for RustStore {
         source: &str,
         field: Option<&str>,
     ) -> OQLResult<Option<Vec<Vec<ObjRef>>>> {
-        if self.has_pending_writes()? {
-            return Ok(None);
-        }
-        let state = self.read_state()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-        let Some(collection) = state.collection_ids.get(source).copied() else {
-            return Ok(Some(vec![Vec::new(); targets.len()]));
-        };
-        // The targets of one walk are rows of one collection.
-        if let (Some(field), Some(first)) = (field, targets.first()) {
-            if targets.iter().all(|target| target.collection_id() == first.collection_id()) {
-                let mapped = state
-                    .reverse_reference_index
-                    .with_referrers(
-                        first.collection_id(),
-                        field.as_bytes(),
-                        targets.len(),
-                        lookups_worth_a_map(&state, source),
-                        &state.index_page_limit,
-                        |map| {
-                            targets
-                                .iter()
-                                .map(|target| {
-                                    map.get(target).map_or_else(Vec::new, |postings| {
-                                        postings
-                                            .iter()
-                                            .copied()
-                                            .filter(|row| row.collection_id() == collection)
-                                            .collect()
-                                    })
-                                })
-                                .collect::<Vec<Vec<ObjRef>>>()
-                        },
-                    )
-                    .map_err(|error| OQLError::storage_error(&error, None))?;
-                if mapped.is_some() {
-                    return Ok(mapped);
-                }
+        let find = || self.find_walk_referrers(targets, source, field);
+        self.reading_found(find, |state, found| {
+            if state.unsynced.no_rows() {
+                return Ok(0);
             }
-        }
-        let mut referrers = Vec::with_capacity(targets.len());
-        for target in targets {
-            let prefix = target.packed().to_be_bytes().to_vec();
-            let end = target
-                .packed()
-                .checked_add(1)
-                .map(|next| Bound::Excluded(next.to_be_bytes().to_vec()))
-                .unwrap_or(Bound::Unbounded);
-            let mut rows = Vec::new();
-            // A posting names a live, current row that holds the reference:
-            // a write changes a row and its postings together.
-            state
-                .reverse_reference_index
-                .visit_range(Bound::Included(prefix), end, &mut |key, row| {
-                    if row.collection_id() == collection
-                        && field.is_none_or(|expected| {
-                            key.get(8..).unwrap_or_default() == expected.as_bytes()
-                        })
-                    {
-                        rows.push(row);
-                    }
-                })
-                .map_err(|error| OQLError::storage_error(&error, None))?;
-            // Through any field, a row that refers twice is given once.
-            if field.is_none() && rows.len() > 1 {
-                let mut seen = HashSet::with_capacity(rows.len());
-                rows.retain(|row| seen.insert(*row));
-            }
-            referrers.push(rows);
-        }
-        Ok(Some(referrers))
+            let turned = targets.iter().map(|target| state.unsynced.of_target(*target));
+            let rows = found.iter().flatten().flatten().map(|row| state.unsynced.of_row(*row));
+            Ok(turned.chain(rows).max().unwrap_or(0))
+        })
     }
 
     fn walk_references(
@@ -16049,30 +16099,18 @@ impl DocumentStore for RustStore {
         rows: &[ObjRef],
         field: &str,
     ) -> OQLResult<Option<Vec<Option<ObjRef>>>> {
-        if self.has_pending_writes()? {
-            return Ok(None);
-        }
-        let mut decoded = Vec::new();
-        let mut targets = Vec::with_capacity(rows.len());
-        {
-            let state = self.read_state()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            for row in rows {
-                let Some(document) = shared_document(&state, *row, &mut decoded)? else {
-                    return Ok(None);
-                };
-                targets.push(match document.fields.get(field) {
-                    None | Some(Value::Null) => None,
-                    Some(Value::Reference(target)) if target.is_null() => None,
-                    Some(Value::Reference(target)) => {
-                        object_is_live(&state, *target)?.then_some(*target)
-                    }
-                    Some(_) => return Ok(None),
-                });
-            }
-        }
-        self.keep_decoded(decoded)?;
-        Ok(Some(targets))
+        // A row that is gone is not in the answer, and bears on it.
+        let mut named = Vec::with_capacity(rows.len());
+        let found = reads::uncounted(|| self.find_walk_references(rows, field, &mut named))?;
+        self.reading_found(
+            || Ok(found),
+            |state, _| {
+                if state.unsynced.no_rows() {
+                    return Ok(0);
+                }
+                Ok(rows.iter().chain(&named).map(|row| state.unsynced.of_row(*row)).max().unwrap_or(0))
+            },
+        )
     }
 
     fn visit_referrers(

@@ -933,9 +933,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 within_budget(rows_in)?;
                 let step_started = Instant::now();
                 if origin.is_none() && recording.is_none() {
-                    if let Some((answer, used)) =
-                        self.walk_ahead(&documents, &after[position..], &query.collection)?
-                    {
+                    let ahead = match self.walk_ahead(&documents, &after[position..], &query.collection)? {
+                        None => self.steps_ahead(&documents, &after[position..], &query.collection)?,
+                        walked => walked,
+                    };
+                    if let Some((answer, used)) = ahead {
                         documents = answer;
                         taken = used;
                         continue;
@@ -1102,7 +1104,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }
                     // Not while the steps are being recorded: each is shown.
                     Operation::GroupBy(group) if recording.is_none() => {
-                        match self.fold_group_in_hand(&documents, group, &after[position + 1..])? {
+                        match self.fold_group_in_hand(&documents, group, &after[position + 1..], None)? {
                             Some((rows, used)) => {
                                 taken = used;
                                 rows
@@ -1285,9 +1287,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             {
                 continue;
             }
-            if let Some((answer, used)) =
-                self.walk_ahead(&documents, &query.operations[position..], &query.collection)?
-            {
+            let ahead = match self.walk_ahead(&documents, &query.operations[position..], &query.collection)? {
+                None => self.steps_ahead(&documents, &query.operations[position..], &query.collection)?,
+                walked => walked,
+            };
+            if let Some((answer, used)) = ahead {
                 documents = answer;
                 taken = used;
                 continue;
@@ -1306,7 +1310,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     Self::rows_kept_after_sort(&query.operations, position),
                 )?,
                 Operation::GroupBy(group) => {
-                    match self.fold_group_in_hand(&temp_docs, group, &query.operations[position + 1..])? {
+                    match self.fold_group_in_hand(&temp_docs, group, &query.operations[position + 1..], None)? {
                         Some((rows, used)) => {
                             taken = used;
                             rows
@@ -1338,12 +1342,24 @@ impl<S: DocumentStore> QueryExecutor<S> {
         named.then(|| (step, Self::anchored_paths(after, &query.collection)))
     }
 
-    /// Whether anything in a query's operations is read as `name.field`.
+    /// Whether anything in a query's operations is read as `name.field`. A
+    /// field of a query's rows, `follows.where { .. }.followed`, is not: only
+    /// what is inside the query may be.
     fn reads_by_name(node: &serde_json::Value) -> bool {
         match node {
-            serde_json::Value::Object(fields) => {
-                fields.contains_key("ChainedAccess") || fields.values().any(Self::reads_by_name)
-            }
+            serde_json::Value::Object(fields) => match fields.get("ChainedAccess") {
+                Some(access) => {
+                    let mut under = access.get("base");
+                    while let Some(deeper) = under.and_then(|base| base.get("ChainedAccess")) {
+                        under = deeper.get("base");
+                    }
+                    match under.and_then(|base| base.get("QueryExpression")) {
+                        Some(query) => Self::reads_by_name(query),
+                        None => true,
+                    }
+                }
+                None => fields.values().any(Self::reads_by_name),
+            },
             serde_json::Value::Array(items) => items.iter().any(Self::reads_by_name),
             _ => false,
         }
@@ -4568,6 +4584,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let value = match output {
                     FoldOutput::Key(position) => group.key[*position].clone(),
                     FoldOutput::Aggregate(position) => values[*position].clone(),
+                    // Only rows in hand are grouped with these.
+                    FoldOutput::Through(..) => return Err(OQLError::generic("a key read through in a scan")),
                 };
                 row.insert(name.clone(), value);
             }
@@ -8356,6 +8374,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                                 _ => {}
                             }
                         }
+                    }
+                }
+                if let (Expression::FieldAccess(access), ComparisonOperator::In) = (left, operator) {
+                    if let Some(answer) = self.is_member(document, access, right)? {
+                        MANY_VALUED.with(|flag| flag.set(false));
+                        return Ok(answer);
                     }
                 }
                 MANY_VALUED.with(|flag| flag.set(false));
@@ -16013,6 +16037,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         documents: &[Document],
         group: &GroupByBlock,
         rest: &[Operation],
+        times: Option<&[usize]>,
     ) -> OQLResult<Option<(Vec<Document>, usize)>> {
         if !COLUMN_AGGREGATION.with(|enabled| enabled.get()) {
             return Ok(None);
@@ -16058,10 +16083,28 @@ impl<S: DocumentStore> QueryExecutor<S> {
             plan.having = Some(condition);
         }
         for entry in &select.fields {
+            // `.followed.id`, where `.followed` is a key: read from the key.
+            if let (Expression::FieldAccess(access), Some(alias)) = (&entry.expression, &entry.alias) {
+                if let ([key, _, ..], Some(position)) =
+                    (access.path.as_slice(), access.path.first().and_then(|key| plan.key_named(key)))
+                {
+                    let through = FoldOutput::Through(position, key.clone(), access.clone());
+                    plan.outputs.push((alias.clone(), through));
+                    continue;
+                }
+            }
             let Some(output) = Self::fold_output(&mut plan, &schema, entry, true) else {
                 return Ok(None);
             };
             plan.outputs.push(output);
+        }
+        // Rows that stand for several can be counted and nothing else.
+        if times.is_some()
+            && !plan.aggregates.iter().all(|aggregate| {
+                matches!(aggregate.input, RowInput::Rows) && aggregate.filters.is_empty()
+            })
+        {
+            return Ok(None);
         }
 
         let mut groups: Vec<ColumnGroup> = Vec::new();
@@ -16072,7 +16115,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         fn atom_of(value: &Value) -> Option<KeyAtom<'_>> {
             KeyAtom::of(Some(ProjectedValueRef::Value(value)))
         }
-        for document in documents {
+        for (at, document) in documents.iter().enumerate() {
             values.clear();
             for key in &plan.keys {
                 match self.fold_input(key, document, &[], &mut memos, &mut remembered)? {
@@ -16122,7 +16165,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     }
                 }
                 match &aggregate.input {
-                    RowInput::Rows => accumulator.count += 1,
+                    RowInput::Rows => accumulator.count += times.map_or(1, |times| times[at]) as i64,
                     evaluated => match self.fold_input(evaluated, document, &[], &mut memos, &mut remembered)? {
                         Held::Owned(value) => self.accumulate(accumulator, Some(ProjectedValueRef::Value(&value)))?,
                         Held::Remembered(at) => {
@@ -16159,6 +16202,12 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let value = match output {
                     FoldOutput::Key(position) => group.key[*position].clone(),
                     FoldOutput::Aggregate(position) => values[*position].clone(),
+                    FoldOutput::Through(position, key, path) => {
+                        let mut held = crate::document::Fields::default();
+                        held.insert(key.clone(), group.key[*position].clone());
+                        let held = Document::with_id(format!("group_{index}"), "group".to_string(), held);
+                        self.get_field_value(&held, path)?
+                    }
                 };
                 row.insert(name.clone(), value);
             }
@@ -16681,20 +16730,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         }
         // Every starting row has to be a stored row of that collection.
-        let mut starts = Vec::with_capacity(documents.len());
-        for document in documents {
-            let own_id = matches!(
-                document.fields.get("id"),
-                Some(Value::String(id)) if &**id == document.id.as_str()
-            );
-            if document.schema != first.schema || !own_id {
-                return Ok(None);
-            }
-            let Some(row) = self.store.object_ref_of(&document.schema, &document.id)? else {
-                return Ok(None);
-            };
-            starts.push(row);
-        }
+        let Some(starts) = self.stored_rows_of(documents)? else {
+            return Ok(None);
+        };
 
         // One row is wanted of all it would reach.
         if let Some(to) = to {
@@ -16915,6 +16953,398 @@ impl<S: DocumentStore> QueryExecutor<S> {
             result.push(document);
         }
         Ok(Some(result))
+    }
+
+    /// `.a.b.c`, which leads from the rows in hand to others, with what
+    /// follows in view: the rows, or the answer, and how many of the
+    /// operations that follow it answers. The steps are taken by reference, and only the rows they end
+    /// at are read.
+    ///
+    /// Often all that is asked of those rows is about the one row each
+    /// refers to: how many lead to each person, or to one that passes a
+    /// filter. Rows that refer to the same one are then alike, so one of
+    /// them is read and asked, and stands for as many as there are.
+    fn steps_ahead(
+        &self,
+        documents: &[Document],
+        operations: &[Operation],
+        collection: &str,
+    ) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        let [Operation::Step(path), after @ ..] = operations else {
+            return Ok(None);
+        };
+        // One step is read as it is, unless its rows are only counted.
+        let only_counted = matches!(after, [Operation::Count, ..]);
+        if (path.path.len() < 2 && !only_counted) || !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        let Some(first) = documents.first() else {
+            return Ok(None);
+        };
+        let Some((hops, end)) = self.walk_hops(&first.schema, &path.path)? else {
+            return Ok(None);
+        };
+        // Through any field, a row that refers twice is a matter of its own.
+        if hops.iter().any(|hop| matches!(hop, Hop::Referrers { field: None, .. })) {
+            return Ok(None);
+        }
+        let Some(starts) = self.stored_rows_of(documents)? else {
+            return Ok(None);
+        };
+        if let Some(Hop::Reference(field)) = hops.first() {
+            let Some(targets) = self.store.walk_references(&starts, field)? else {
+                return Ok(None);
+            };
+            if !documents.iter().zip(&targets).all(|(document, target)| holds_reference(document, field, *target)) {
+                return Ok(None);
+            }
+        }
+        // Each start is followed to its end before the next, so the rows
+        // are in the order that reading them gives.
+        let Some(found) = self.step_from(&starts, &hops)? else {
+            return Ok(None);
+        };
+        let rows: Vec<ObjRef> = found.into_iter().map(|(row, _)| row).collect();
+        within_budget(rows.len())?;
+        let counted = match only_counted {
+            true => Some((Self::count_result(rows.len()), 1)),
+            false => self.counted_by_reference(&rows, &end, after)?,
+        };
+        let answer = match counted {
+            Some((answer, used)) => {
+                STEPS_COUNTED_RUN.with(|run| run.set(run.get() + 1));
+                Some((answer, used))
+            }
+            None => {
+                let wanted = self.fields_read_by_operations(collection, after);
+                self.store.walk_rows(&rows, wanted.as_deref())?.map(|rows| (rows, 0))
+            }
+        };
+        if answer.is_some() {
+            STEPS_BY_REFERENCE_RUN.with(|run| run.set(run.get() + 1));
+        }
+        Ok(answer)
+    }
+
+    /// What `operations` make of `rows` of `schema`, when it is a count, or
+    /// groups that are counted, and only one reference of each row bears on
+    /// it. With it, how many operations that is.
+    fn counted_by_reference(
+        &self,
+        rows: &[ObjRef],
+        schema: &str,
+        operations: &[Operation],
+    ) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        let filters = operations.iter().take_while(|operation| matches!(operation, Operation::Where(_))).count();
+        let conditions: Vec<&Condition> = operations[..filters]
+            .iter()
+            .filter_map(|operation| match operation {
+                Operation::Where(block) => Some(&block.condition),
+                _ => None,
+            })
+            .collect();
+        // The one field all of it starts from.
+        let mut field = None;
+        let grouped = match &operations[filters..] {
+            [Operation::Count, ..] if filters > 0 => None,
+            [Operation::GroupBy(group), ..] => {
+                if !group.fields.iter().all(|key| starts_from(&key.path, &mut field))
+                    || !group.computed.iter().all(|key| reads_through_one(&key.expression, schema, &mut field))
+                {
+                    return Ok(None);
+                }
+                Some(group)
+            }
+            _ => return Ok(None),
+        };
+        if !conditions.iter().all(|condition| asks_through_one(condition, schema, &mut field)) {
+            return Ok(None);
+        }
+        let Some(field) = field else {
+            return Ok(None);
+        };
+        let Some(declared) = self.schema_of(schema)? else {
+            return Ok(None);
+        };
+        let mut held = declared.fields.get(field);
+        while let Some(FieldType::Optional(inner)) = held {
+            held = Some(inner);
+        }
+        if !matches!(held, Some(FieldType::Reference(_))) {
+            return Ok(None);
+        }
+        let Some(targets) = self.store.walk_references(rows, field)? else {
+            return Ok(None);
+        };
+        // One row for each it leads to, and how many there are like it.
+        let mut place: crate::storage_engine::ByObjRef<usize> = Default::default();
+        let (mut alike, mut times) = (Vec::new(), Vec::new());
+        for target in targets {
+            // Rows that refer to none, or to one that is gone, may differ.
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            let at = *place.entry(target).or_insert_with(|| {
+                alike.push(target);
+                times.push(0usize);
+                alike.len() - 1
+            });
+            times[at] += 1;
+        }
+        // Of groups put in order by their count and cut short, those that
+        // are too small to be kept are not made. A filter comes first.
+        let least = match grouped.and_then(|group| largest_kept(group, &operations[filters + 1..])) {
+            Some(kept) if conditions.is_empty() => least_of_largest(&times, kept),
+            _ => 0,
+        };
+        // Nothing but the reference is asked of a row, so it is not read.
+        let name = crate::document::SchemaName::from(schema);
+        let now = crate::document::timestamp_now();
+        let row_of = |at: usize, target: ObjRef| {
+            let mut fields = crate::document::Fields::with_capacity_and_hasher(1, Default::default());
+            fields.insert(field.to_string(), Value::Reference(target));
+            Document {
+                id: at.to_string(),
+                schema: name.clone(),
+                fields,
+                created_at: now,
+                updated_at: now,
+                version: 1,
+            }
+        };
+        // The filters at the front that ask whether the reference is among
+        // a query's rows need no row to be asked of.
+        let mut among = Vec::new();
+        for condition in &conditions {
+            let (Condition::Comparison { left, operator: ComparisonOperator::In, right }, Some(first)) =
+                (condition, alike.first())
+            else {
+                break;
+            };
+            if !matches!(left, Expression::FieldAccess(access) if access.path.len() == 1) {
+                break;
+            }
+            match self.members_for(&row_of(0, *first), right)? {
+                Some(members) if members.collection == Some(first.collection_id()) => among.push(members),
+                _ => break,
+            }
+        }
+        let (mut kept, mut kept_times) = (Vec::new(), Vec::new());
+        'rows: for (at, (target, times)) in alike.into_iter().zip(times).enumerate() {
+            if times < least || !among.iter().all(|members| members.rows.contains_key(&target)) {
+                continue;
+            }
+            if grouped.is_none() && among.len() == conditions.len() {
+                kept_times.push(times);
+                continue;
+            }
+            let row = row_of(at, target);
+            for condition in &conditions[among.len()..] {
+                if !self.evaluate_condition(&row, condition)? {
+                    continue 'rows;
+                }
+            }
+            kept.push(row);
+            kept_times.push(times);
+        }
+        match grouped {
+            None => Ok(Some((Self::count_result(kept_times.iter().sum()), filters + 1))),
+            Some(group) => Ok(self
+                .fold_group_in_hand(&kept, group, &operations[filters + 1..], Some(&kept_times))?
+                .map(|(groups, used)| (groups, filters + 1 + used))),
+        }
+    }
+
+    /// Where the store holds each of `documents`. `None` unless they are
+    /// all stored rows of one collection.
+    fn stored_rows_of(&self, documents: &[Document]) -> OQLResult<Option<Vec<ObjRef>>> {
+        let mut rows = Vec::with_capacity(documents.len());
+        for document in documents {
+            let own_id = matches!(
+                document.fields.get("id"),
+                Some(Value::String(id)) if &**id == document.id.as_str()
+            );
+            if document.schema != documents[0].schema || !own_id {
+                return Ok(None);
+            }
+            let Some(row) = self.store.object_ref_of(&document.schema, &document.id)? else {
+                return Ok(None);
+            };
+            rows.push(row);
+        }
+        Ok(Some(rows))
+    }
+
+    /// Whether what `left` holds is among the rows of the query `right`, as
+    /// `.followed in follows.where { .. }.followed` asks, when the query is
+    /// the same for every row: its rows are then arranged once by what they
+    /// are looked up by. `None` leaves it to [`Self::compare_values`].
+    fn is_member(&self, document: &Document, left: &FieldAccess, right: &Expression) -> OQLResult<Option<bool>> {
+        let [name] = left.path.as_slice() else {
+            return Ok(None);
+        };
+        let Some(held @ (Value::Reference(_) | Value::String(_))) = document.fields.get(name) else {
+            return Ok(None);
+        };
+        if DocumentSystemField::from_name(name).is_some() {
+            return Ok(None);
+        }
+        let Some(members) = self.members_for(document, right)? else {
+            return Ok(None);
+        };
+        Ok(match held {
+            // Rows of one collection are the same row or have another id.
+            Value::Reference(row) if members.collection == Some(row.collection_id()) => {
+                Some(members.rows.contains_key(row))
+            }
+            Value::Reference(_) => match self.reference_as_id(held)? {
+                Value::String(id) => Some(members.ids.contains(&*id)),
+                _ => None,
+            },
+            // Text is looked for among text, not among whole rows.
+            Value::String(text) if !members.whole_rows => Some(members.ids.contains(&**text)),
+            _ => None,
+        })
+    }
+
+    /// The rows of the query `right` to look a field of `document` up among,
+    /// arranged once for the statement.
+    fn members_for(&self, document: &Document, right: &Expression) -> OQLResult<Option<Arc<Members>>> {
+        // The query itself, or a field of its rows.
+        let mut under = right;
+        while let Expression::ChainedAccess { base, .. } = under {
+            under = base;
+        }
+        let Expression::QueryExpression { query } = under else {
+            return Ok(None);
+        };
+        if !StatementGuard::active()
+            || CallFrame::any_active()
+            || !WALK_BY_REFERENCE.with(std::cell::Cell::get)
+        {
+            return Ok(None);
+        }
+        // Found by where the query is, confirmed by what it is: an address
+        // can be reused within a statement.
+        let place = (std::ptr::from_ref(right) as usize, document.schema.to_string());
+        let known = STATEMENT.with(|scope| {
+            let scope = scope.borrow();
+            let known = scope.members.get(&place).filter(|(asked, _)| asked == right);
+            known.map(|(_, members)| members.clone())
+        });
+        if let Some(members) = known {
+            return Ok(members);
+        }
+        let members = self.members_of(document, query, right)?.map(Arc::new);
+        STATEMENT.with(|scope| {
+            scope.borrow_mut().members.insert(place, (right.clone(), members.clone()));
+        });
+        Ok(members)
+    }
+
+    /// The rows that those of a filtered collection refer to through
+    /// `field`. A query gives them in full; as members they need only be
+    /// known. `None` for another query or field, or where one refers to none.
+    fn members_referred_to(
+        &self,
+        collection: &str,
+        operations: &[Operation],
+        field: &str,
+    ) -> OQLResult<Option<Members>> {
+        if !operations.iter().all(|operation| matches!(operation, Operation::Where(_))) {
+            return Ok(None);
+        }
+        let Some(schema) = self.schema_of(collection)? else {
+            return Ok(None);
+        };
+        let mut declared = schema.fields.get(field);
+        while let Some(FieldType::Optional(inner)) = declared {
+            declared = Some(inner);
+        }
+        if !matches!(declared, Some(FieldType::Reference(_))) {
+            return Ok(None);
+        }
+        let mut referring = OQLQuery {
+            collection: collection.to_string(),
+            operations: operations.to_vec(), ..Default::default()
+        };
+        referring.operations.push(Operation::Select(SelectBlock {
+            fields: vec![crate::parser::SelectField {
+                alias: None,
+                expression: Expression::FieldAccess(FieldAccess { path: vec![field.to_string()] }),
+            }],
+        }));
+        let mut rows = Vec::new();
+        for document in self.execute_query(&referring)? {
+            match document.fields.get(field) {
+                Some(Value::Reference(row)) => rows.push(*row),
+                _ => return Ok(None),
+            }
+        }
+        let Some(first) = rows.first().copied() else {
+            return Ok(None);
+        };
+        // `None` where one of them is gone.
+        let Some(read) = self.store.walk_rows_shared(&rows)? else {
+            return Ok(None);
+        };
+        Ok(Some(Members {
+            collection: Some(first.collection_id()),
+            ids: read.iter().map(|row| row.id.clone()).collect(),
+            rows: rows.into_iter().map(|row| (row, ())).collect(),
+            whole_rows: true,
+        }))
+    }
+
+    /// The rows of `query`, or what `right` reads of them, to look others up
+    /// among. `None` when the query may differ from row to row, or gives
+    /// what has no id.
+    fn members_of(&self, document: &Document, query: &OQLQuery, right: &Expression) -> OQLResult<Option<Members>> {
+        if query.operations.iter().any(|operation| Self::operation_names(operation, &document.schema))
+            || self.materialize_query_with_scope(query, document)? != *query
+        {
+            return Ok(None);
+        }
+        // `.where { .. }.followed`, which is read either as a field of the
+        // query's rows or as its last step.
+        let field = match (right, query.operations.split_last()) {
+            (Expression::ChainedAccess { base, field }, _)
+                if matches!(base.as_ref(), Expression::QueryExpression { .. }) =>
+            {
+                Some((query.operations.as_slice(), field))
+            }
+            (Expression::QueryExpression { .. }, Some((Operation::Step(path), before))) => match path.path.as_slice() {
+                [field] => Some((before, field)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((operations, field)) = field {
+            if let Some(members) = self.members_referred_to(&query.collection, operations, field)? {
+                MEMBER_SETS_RUN.with(|run| run.set(run.get() + 1));
+                return Ok(Some(members));
+            }
+        }
+        let Value::List(items) = self.evaluate_expression(document, right)? else {
+            return Ok(None);
+        };
+        let mut members = Members::default();
+        for item in &items {
+            let id = match item {
+                Value::Reference(_) => self.reference_as_id(item)?,
+                Value::Object(_) => {
+                    members.whole_rows = true;
+                    Self::row_as_id(item.clone(), true)
+                }
+                other => other.clone(),
+            };
+            let Value::String(id) = id else {
+                return Ok(None);
+            };
+            members.ids.insert(id.to_string());
+        }
+        MEMBER_SETS_RUN.with(|run| run.set(run.get() + 1));
+        Ok(Some(members))
     }
 
     /// The steps of [`Self::walk_hops`] taken the other way, from where they
@@ -20684,6 +21114,31 @@ thread_local! {
     static WALKS_CARRIED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How many times this thread has taken steps by reference; for tests.
+#[doc(hidden)]
+pub fn steps_by_reference_run() -> u64 {
+    STEPS_BY_REFERENCE_RUN.with(std::cell::Cell::get)
+}
+
+/// How many of those counted the rows that are alike; for tests.
+#[doc(hidden)]
+pub fn steps_counted_run() -> u64 {
+    STEPS_COUNTED_RUN.with(std::cell::Cell::get)
+}
+
+/// How many queries this thread has arranged to look rows up among; for
+/// tests.
+#[doc(hidden)]
+pub fn member_sets_run() -> u64 {
+    MEMBER_SETS_RUN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static STEPS_BY_REFERENCE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STEPS_COUNTED_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MEMBER_SETS_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// How many walks to one row this thread has searched from both ends; for
 /// tests.
 #[doc(hidden)]
@@ -20997,6 +21452,9 @@ enum FoldOutput {
     Key(usize),
     /// The aggregate at this position.
     Aggregate(usize),
+    /// What a path leads to from the group key at this position, which it
+    /// calls by this name.
+    Through(usize, String, FieldAccess),
 }
 
 /// Where a group key or an aggregate gets its value for one row.
@@ -21478,6 +21936,10 @@ impl StatementScope {
 
 #[derive(Default)]
 struct StatementScope {
+    /// The rows of queries that others are looked up among, by where the
+    /// query is and the collection it is asked from.
+    #[allow(clippy::type_complexity)]
+    members: HashMap<(usize, String), (Expression, Option<Arc<Members>>)>,
     walk_membership: HashMap<(ObjRef, String, String), bool>,
     walk_counts: (i64, i64),
     /// Nested statements in progress on this thread; the scope is live
@@ -21897,6 +22359,103 @@ enum Carried {
     Entries,
     Field(String),
     Reduced(AggregateKind, String),
+}
+
+/// The rows of a query, to look others up among.
+#[derive(Default)]
+struct Members {
+    /// The collection of `rows`, when all are references to rows of one.
+    collection: Option<u16>,
+    rows: crate::storage_engine::ByObjRef<()>,
+    ids: HashSet<String>,
+    /// Whether any is a row in full, which is its id to a reference only.
+    whole_rows: bool,
+}
+
+/// How many groups are kept of those `group` makes of rows by the row they
+/// refer to, when `rest` keeps so many of the largest and that is all:
+/// `.select { .., by: count() }.sort { .by desc, .. }.limit(10)`.
+fn largest_kept(group: &GroupByBlock, rest: &[Operation]) -> Option<usize> {
+    let [Operation::Select(select), Operation::Sort(sort), Operation::Limit(kept)] = rest else {
+        return None;
+    };
+    // Each row referred to has a group of its own.
+    let own = |path: &[String]| match path {
+        [_] => true,
+        [_, last] => last == "id",
+        _ => false,
+    };
+    let one_each = match (group.fields.as_slice(), group.computed.as_slice()) {
+        ([key], []) => own(&key.path),
+        ([], [key]) => matches!(&key.expression, Expression::FieldAccess(access) if own(&access.path)),
+        _ => false,
+    };
+    let by = sort.fields.first()?;
+    let (Expression::FieldAccess(access), crate::parser::SortDirection::Desc) = (&by.expression, &by.direction) else {
+        return None;
+    };
+    let mut named = select.fields.iter().filter(|field| {
+        field.alias.as_ref().is_some_and(|alias| access.path.len() == 1 && *alias == access.path[0])
+    });
+    let counts = matches!(
+        (named.next()?, named.next()),
+        (crate::parser::SelectField { expression: Expression::FunctionCall { name, args }, .. }, None)
+            if name == "count" && args.is_empty()
+    );
+    (one_each && counts).then_some(*kept as usize)
+}
+
+/// The least of the `kept` largest of `counts`.
+fn least_of_largest(counts: &[usize], kept: usize) -> usize {
+    if kept == 0 || kept >= counts.len() {
+        return 0;
+    }
+    let mut counts = counts.to_vec();
+    *counts.select_nth_unstable_by(kept - 1, |left, right| right.cmp(left)).1
+}
+
+/// Whether a path starts from the one field, which the first to ask names.
+fn starts_from<'a>(path: &'a [String], field: &mut Option<&'a str>) -> bool {
+    path.first().is_some_and(|name| {
+        name != "*" && DocumentSystemField::from_name(name).is_none() && *field.get_or_insert(name) == name
+    })
+}
+
+/// Whether all that a condition reads of a row of `schema` is through one
+/// field.
+fn asks_through_one<'a>(condition: &'a Condition, schema: &str, field: &mut Option<&'a str>) -> bool {
+    match condition {
+        Condition::Comparison { left, right, .. } => {
+            reads_through_one(left, schema, field) && reads_through_one(right, schema, field)
+        }
+        Condition::And(left, right) | Condition::Or(left, right) => {
+            asks_through_one(left, schema, field) && asks_through_one(right, schema, field)
+        }
+        Condition::Not(inner) => asks_through_one(inner, schema, field),
+    }
+}
+
+/// [`asks_through_one`] for an expression. One that is not looked through
+/// counts as reading more.
+fn reads_through_one<'a>(expression: &'a Expression, schema: &str, field: &mut Option<&'a str>) -> bool {
+    // An operation on other rows reads this one by its collection's name.
+    let apart = |operations: &[Operation]| {
+        !operations
+            .iter()
+            .any(|operation| QueryExecutor::<crate::storage::RustStore>::operation_names(operation, schema))
+    };
+    match expression {
+        Expression::Literal(_) => true,
+        Expression::FieldAccess(access) => starts_from(&access.path, field),
+        Expression::QueryExpression { query } => apart(&query.operations),
+        Expression::ChainedAccess { base, .. } => reads_through_one(base, schema, field),
+        Expression::CollectionExpression { source, operations } => {
+            matches!(source.as_ref(), Expression::FieldAccess(_))
+                && reads_through_one(source, schema, field)
+                && apart(operations)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a row, as it is in hand, refers through `field` to `target`.
