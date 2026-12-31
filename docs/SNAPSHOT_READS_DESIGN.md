@@ -1,7 +1,9 @@
 # Reads that do not wait for the writer
 
 Status: proposed on 2026-12-28. Stage 1 was run the same day and did not pass
-its gate, so nothing here is to be built for now. See "Stage 1: result".
+its gate. Looked at again on 2026-12-31, when commits had become much cheaper:
+still not to be built for now, with new stages for when it is. See "Looked at
+again", which replaces "Stages" and "Recommendation" below.
 
 This follows `READS_AHEAD_OF_SYNC_DESIGN.md`. That one stopped a read waiting
 for another row's **sync**. This one is about a read waiting for the **lock**
@@ -239,3 +241,111 @@ the binary protocol, one in ten a write, medians of three: 13,800 to 14,000 at
 
 Stage 1 is done. Do stage 2. Come back to the rest only if the slowest
 requests of a lightly loaded server come to matter more than they do now.
+
+## Looked at again: 2026-12-31
+
+### What has changed
+
+- A group of commits is checked, planned and logged while readers carry on. The
+  state is locked for writing only to apply it.
+- Large commits leave index work to helper threads.
+- Schemas, the list of indexes and stored functions are read without the state.
+
+### What the lock costs now
+
+Commit trace at `1fd875a`, graph benchmark on 13,000 people, 4-core (8-thread)
+laptop, one run. µs a commit unless it says otherwise.
+
+| | 8 clients, 31% writes | 64 clients, 31% writes | 64 clients, writes only |
+|---|---:|---:|---:|
+| Commits in a group | 1.1 | 14.2 | 16.7 |
+| State held for writing | 14.0 | 28.6 | 14.3 |
+| of that, applying | 12.2 | 11.7 | 10.3 |
+| of that, waking readers | 0.9 | 16.4 | 3.6 |
+| Clients waiting to read the state | 22 | 487 | 150 |
+| as a share of all their time | 3% | 18% | 11% |
+| **Most to be had if none waited** | **+4%** | **+21%** | **+13%** |
+
+The last row is the share turned into a rate, for clients that ask again as
+soon as they are answered. It leaves out what versions cost the writer and that
+the processor is shared, so it is a ceiling, not a forecast.
+
+The model in `benches/row_copy_bench.rs`, made on 30 December, agrees for mixed
+loads: 16–23% at 64 clients with 10% writes, 1–4% at 8, nothing for reads alone.
+
+### What versions cost the writer
+
+Measured on 30 December in `benches/row_copy_bench.rs` and `index_key_bench.rs`:
+
+- About 4–5 µs a write for the rows and two indexes. New rows, deletes and
+  `unsynced` were not measured.
+- Finding a row goes from 11–21 ns to 55–140.
+
+So for writes alone, versions save the 3.6 µs of waking and cost 4–5. They do not
+raise the most commits a second, which is set by ordering and applying a group
+on one thread: 17.7 µs a commit, or some 56,000 a second.
+
+### Cheaper ways, tried
+
+- **Taking the lock fewer times.** Tried three times. The takes halve and the
+  waiting stays the same at 64 clients: the first take waits out the group. The
+  third did raise 8 clients with 31% writes by about 31%.
+- **Waking readers differently.** A trial lock where woken readers wake the rest,
+  where they are woken after the commit lock is let go, or both. Two turns each,
+  requests a second, 64 clients with 31% writes:
+
+  | As now | Woken after the commit lock | Both |
+  |---:|---:|---:|
+  | 74,840 and 77,684 | 58,146 and 63,199 | 62,077 and 77,665 |
+
+  Readers waking the rest, alone, gave 55,369 in one run, where the same lock
+  waking as now gave 73,522. Reads took longer in each. Other loads were level.
+  Not kept.
+
+### What a first slice must hold
+
+Of the 41 parts of `State`, finding a row by its id reads 7 and reading the row
+8 more, one of them shared: 14 in all. Following a reference back adds the index
+of references. So there is no small first step: it takes the rows whole.
+
+It need not be everything at once, though. A statement already takes the lock
+several times and may meet a commit in between, so rows may be published while
+indexes are still behind the lock, if what is read under **one** take today still
+comes from one version, and a row's entry in `unsynced` is published with it.
+
+### Stages, if it is built
+
+Each stops if its gate fails. These replace the ones above.
+
+1. **Move the caches out of `State`:** decoded rows, counts, ids found on file,
+   built vector indexes. Gate: nothing slower by more than 3%.
+2. **Rows in maps that copy where they change, still behind the lock.** The
+   256 shards of `object_records` are the pattern. Gate: applying a commit costs
+   at most 3 µs more, inserts and deletes included, and reads are within 3%.
+3. **Publish the rows** after each group. Reads by id and along a reference stop
+   locking. Gate: 64 clients with 31% writes gain 10%, and 64 who only write lose
+   no more than 3%. This is the stage that decides; stop here if it fails.
+4. **Publish the indexes,** the index of references first.
+5. **One version for a whole statement,** and checkpoints, eviction and replicas
+   that publish. Files are then reclaimed only after the last version that names
+   them.
+
+The tests are the ones under "Testing".
+
+### Recommendation
+
+**Do not build it now.** At 8 clients the most it can give is 4%, for writes
+alone about nothing, and only many clients with a mixed load gain, by a fifth at
+the very most. It reaches most of a 21,000-line file and is where a wrong answer
+would hide best.
+
+**Make applying a commit cheaper instead.** It is 10–12 µs a commit at every
+number of clients, it is most of what one thread must do alone, and every µs saved
+raises the ceiling on writes and shortens every reader's wait as well.
+
+Come back to this when either is true:
+
+- Owl is measured on a machine with many more cores. More readers then wait on the
+  same one writer, which this laptop cannot show.
+- A statement is to see one version of the database from start to end. That is
+  worth having for its own sake, and only versions give it.
