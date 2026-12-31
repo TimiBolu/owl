@@ -340,9 +340,29 @@ ends in a step gave copies of rows where a path gives references. `contains`,
 `==` and a query given a name first did the same. Bound, named and written-out
 queries are now held to one answer by `tests/bound_values_test.rs`.
 
-What Owl should fix next: r2, which grows with how many a person
-follows though the index holds the ten newest together; then the cost of each
-follow in a long walk.
+What Owl should fix next: the cost of each follow in a long walk, then r7 for
+people of few follows.
+
+### r2 since then
+
+r2 read and copied every follow of the person, then sorted them to keep ten.
+`index(.follower, .at)` holds the ten side by side, so now only they are read,
+with any that tie with the last. It serves a step from one row
+(`.following.sort { .at desc }.limit(10)`) and the same asked of the follows
+(`follows.where { .follower == $p1 }.sort { .at desc }.limit(10)`), with an
+`offset` or `first()`. It is not used in a transaction that has written, for a
+sort inside a `select`, or with another filter beside it.
+
+| r2, ms | Owl before | Owl now | PostgreSQL |
+|---|---:|---:|---:|
+| Few follows | 0.027 | **0.025** | 0.034 |
+| Many follows | 0.141 | **0.030** | 0.044 |
+
+The faster form is now the one asked of the follows, which took 0.490 ms for
+many. The step from the person takes 0.038 ms for many and 0.032 for few,
+which was 0.027: looking in the index costs more than reading a handful.
+The other eight reads take what they did. Neo4j and Dgraph were not asked
+again.
 
 Repeat it with `target/release/graphbench reads --checks 20`, in a quarter of
 an hour, or `--only r2,r3` for some.

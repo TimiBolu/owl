@@ -585,11 +585,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
             self.check_collection_is_known(&query.collection)?;
         }
         profile_call!("execute_query", {
-            if let Some(documents) = self.referring_rows(query)? {
-                return Ok(documents);
-            }
             if let Some(documents) = self.tie_broken_top_k(query)? {
                 self.validate_declared_paths(query)?;
+                return Ok(documents);
+            }
+            if let Some(documents) = self.referring_rows(query)? {
                 return Ok(documents);
             }
             if let Some((plan, by_id)) = self.try_plan_ordered_read(query)? {
@@ -5941,6 +5941,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
             return Ok(None);
         };
         let filters = &query.operations[..sort_at];
+        if let Some(mut documents) =
+            self.top_of_one_reference(&query.collection, filters, sort, offset.unwrap_or(0), *limit)?
+        {
+            for operation in &query.operations[limit_at + 1..] {
+                documents = self.apply_operation(documents, operation, &query.collection)?;
+            }
+            return Ok(Some(documents));
+        }
         // A filtered read takes its first rows only; an offset is served
         // when there is no filter.
         if offset.is_some() && !filters.is_empty() {
@@ -6073,6 +6081,276 @@ impl<S: DocumentStore> QueryExecutor<S> {
         Ok(Some(documents))
     }
 
+    /// What the index keys of `field` begin with, for the types an index
+    /// orders as `sort` does.
+    fn kind_an_index_orders(schema: &Schema, field: &str) -> OQLResult<Option<u8>> {
+        // The types whose keys an index orders as `sort` does. A reference
+        // is not one: an index holds where its row is, not that row's id.
+        let declared = match crate::schema::DocumentSystemField::from_name(field) {
+            Some(system) => system.field_type(),
+            None => match schema.fields.get(field) {
+                Some(declared) => declared.clone(),
+                None => return Ok(None),
+            },
+        };
+        let declared = match &declared {
+            FieldType::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+        let sample = match declared {
+            FieldType::String => Value::String(String::new().into()),
+            FieldType::Integer => Value::Integer(0),
+            FieldType::Float => Value::Float(0.0),
+            FieldType::Boolean => Value::Boolean(false),
+            FieldType::DateTime => Value::DateTime(chrono::DateTime::UNIX_EPOCH),
+            _ => return Ok(None),
+        };
+        Ok(Some(crate::storage_engine::TypedKey::encode_one(&sample)?[1]))
+    }
+
+    /// [`Self::top_of_referrers`] for a query whose one filter asks for the
+    /// rows that refer to a row by its id: `.follower == "ada"`.
+    fn top_of_one_reference(
+        &self,
+        collection: &str,
+        filters: &[Operation],
+        sort: &SortBlock,
+        offset: u64,
+        limit: u64,
+    ) -> OQLResult<Option<Vec<Document>>> {
+        let [Operation::Where(WhereBlock {
+            condition:
+                Condition::Comparison {
+                    left: Expression::FieldAccess(FieldAccess { path }),
+                    operator: ComparisonOperator::Equal,
+                    right: Expression::Literal(Literal::String(id)),
+                },
+        })] = filters
+        else {
+            return Ok(None);
+        };
+        let ([through], Some(schema)) = (path.as_slice(), self.schema_of(collection)?) else {
+            return Ok(None);
+        };
+        let mut declared = schema.fields.get(through);
+        while let Some(FieldType::Optional(inner)) = declared {
+            declared = Some(inner);
+        }
+        let Some(FieldType::Reference(reference)) = declared else {
+            return Ok(None);
+        };
+        let Some(target) = self.store.object_ref_of(&reference.target_schema, id)? else {
+            return Ok(None);
+        };
+        // A scan gives rows by id, and equal rows keep that order.
+        let found = self.top_of_referrers(target, collection, through, sort, offset, limit)?;
+        let Some((mut rows, before)) = found else {
+            return Ok(None);
+        };
+        rows.sort_by(|(_, left), (_, right)| left.id.cmp(&right.id));
+        self.page_of_referrers(rows, sort, before, limit).map(Some)
+    }
+
+    /// Put in order the rows [`Self::top_of_referrers`] found, and take the
+    /// page of them that begins after `before`.
+    fn page_of_referrers(
+        &self,
+        rows: Vec<(ObjRef, Arc<Document>)>,
+        sort: &SortBlock,
+        before: usize,
+        limit: u64,
+    ) -> OQLResult<Vec<Document>> {
+        let rows = rows.into_iter().map(|(_, row)| row.as_ref().clone()).collect();
+        let mut rows = self.apply_sort_operation(rows, sort)?;
+        rows.drain(..before.min(rows.len()));
+        rows.truncate(limit as usize);
+        INDEX_TOPS_READ.with(|read| read.set(read.get() + 1));
+        Ok(rows)
+    }
+
+    /// The rows among which are those that `sort {..}.offset(offset)
+    /// .limit(limit)` gives of the rows of `source` that refer to `target`
+    /// through `through`, and how many of them come before the page.
+    ///
+    /// An index on the reference and then the first key of the sort holds
+    /// them side by side in that order, so of any number only the page is
+    /// read, with the rows that tie with its ends. They are in no order.
+    /// `None` when there is no such index, or it cannot be trusted.
+    fn top_of_referrers(
+        &self,
+        target: ObjRef,
+        source: &str,
+        through: &str,
+        sort: &SortBlock,
+        offset: u64,
+        limit: u64,
+    ) -> OQLResult<Option<(Vec<(ObjRef, Arc<Document>)>, usize)>> {
+        use crate::storage::{ScalarIndexBound, ScalarIndexDirection, ScalarIndexRange};
+        use crate::storage_engine::TypedKey;
+
+        /// The most entries looked at for one page.
+        const ENTRIES: u64 = 10_000;
+
+        let wanted = offset.saturating_add(limit);
+        if limit == 0 || wanted > ENTRIES || !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        let Some(Expression::FieldAccess(key)) = sort.fields.first().map(|first| &first.expression) else {
+            return Ok(None);
+        };
+        let ([field], Some(schema)) = (key.path.as_slice(), self.schema_of(source)?) else {
+            return Ok(None);
+        };
+        let Some(kind) = Self::kind_an_index_orders(&schema, field)? else {
+            return Ok(None);
+        };
+        let indexes = self.store.list_scalar_indexes(Some(source))?;
+        let Some(index) = indexes.iter().find(|index| {
+            matches!(index.fields.as_slice(), [first, second, ..] if first == through && second == field)
+        }) else {
+            return Ok(None);
+        };
+        // The index knows none of an open transaction's own writes.
+        if self.store.has_pending_writes()? {
+            return Ok(None);
+        }
+
+        let direction = match sort.fields[0].direction {
+            crate::parser::SortDirection::Asc => ScalarIndexDirection::Ascending,
+            crate::parser::SortDirection::Desc => ScalarIndexDirection::Descending,
+        };
+        let bound = |values: Vec<Value>, inclusive: bool, prefix_end: bool| {
+            Some(ScalarIndexBound { values, inclusive, prefix_end })
+        };
+        let referring = Value::Reference(target);
+        let end_of_target = bound(vec![referring.clone()], false, true);
+        // One entry past the page shows whether the rows tied with its last
+        // one are all in hand; when they are not, read further.
+        let mut take = wanted as usize + 1;
+        let (page, start, end) = loop {
+            let range = ScalarIndexRange {
+                lower: bound(vec![referring.clone()], true, false),
+                upper: end_of_target.clone(),
+                limit: Some(take),
+                direction,
+                ..ScalarIndexRange::default()
+            };
+            let Some(page) = self.store.scan_scalar_index(source, &index.name, &range)? else {
+                return Ok(None);
+            };
+            let held = page.encoded_keys.len();
+            let values = page
+                .encoded_keys
+                .iter()
+                .map(|key| TypedKey::second_component(key))
+                .collect::<OQLResult<Vec<_>>>()?;
+            // Keys order by type before value, and a row written before the
+            // schema was may hold another type.
+            let null = |value: &[u8]| value.len() == 1;
+            if !values.iter().all(|value| null(value) || value.first() == Some(&kind)) {
+                return Ok(None);
+            }
+            if offset as usize >= held {
+                break (page.object_refs, held, held);
+            }
+            let mut start = offset as usize;
+            while start > 0 && values[start - 1] == values[offset as usize] {
+                start -= 1;
+            }
+            let last = (wanted as usize).min(held) - 1;
+            let mut end = last + 1;
+            while end < held && values[end] == values[last] {
+                end += 1;
+            }
+            if end == held && held == take {
+                if take as u64 > ENTRIES {
+                    return Ok(None);
+                }
+                take *= 2;
+                continue;
+            }
+            // Types lie together, so when the entries not read end in the
+            // same type as those read, they are all of it.
+            if held == take {
+                if values.last().is_some_and(|value| null(value)) {
+                    return Ok(None);
+                }
+                let (lower, other) = match direction {
+                    ScalarIndexDirection::Descending => {
+                        (bound(vec![referring.clone(), Value::Null], true, true), ScalarIndexDirection::Ascending)
+                    }
+                    ScalarIndexDirection::Ascending => {
+                        (bound(vec![referring.clone()], true, false), ScalarIndexDirection::Descending)
+                    }
+                };
+                let far_end = ScalarIndexRange {
+                    lower,
+                    upper: end_of_target.clone(),
+                    limit: Some(1),
+                    direction: other,
+                    ..ScalarIndexRange::default()
+                };
+                let Some(far) = self.store.scan_scalar_index(source, &index.name, &far_end)? else {
+                    return Ok(None);
+                };
+                if let Some(key) = far.encoded_keys.first() {
+                    if TypedKey::second_component(key)?.first() != Some(&kind) {
+                        return Ok(None);
+                    }
+                }
+            }
+            break (page.object_refs, start, end);
+        };
+
+        let entries = &page[start..end];
+        let Some(rows) = self.store.walk_rows_shared(entries)? else {
+            return Ok(None);
+        };
+        // Turned to another row since the index was read.
+        if !rows.iter().all(|row| holds_reference(row, through, Some(target))) {
+            return Ok(None);
+        }
+        let rows = entries.iter().copied().zip(rows).collect();
+        Ok(Some((rows, (offset as usize).saturating_sub(start))))
+    }
+
+    /// The first rows a sort puts of those that refer to one row, when
+    /// `operations` are the step to them, a sort, and what cuts it short:
+    /// `.following.sort { .at desc }.limit(10)`. It answers the sort.
+    fn step_to_the_first(
+        &self,
+        documents: &[Document],
+        operations: &[Operation],
+    ) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        let ([document], [Operation::Step(path), Operation::Sort(sort), cut @ ..]) = (documents, operations) else {
+            return Ok(None);
+        };
+        let limit = match cut {
+            [Operation::Limit(limit), ..] => *limit,
+            [Operation::Offset(offset), Operation::Limit(limit), ..] => offset.saturating_add(*limit),
+            [Operation::First, ..] => 1,
+            _ => return Ok(None),
+        };
+        if path.path.len() != 1 {
+            return Ok(None);
+        }
+        let Some((hops, _)) = self.walk_hops(&document.schema, &path.path)? else {
+            return Ok(None);
+        };
+        let [Hop::Referrers { source, field: Some(field) }] = hops.as_slice() else {
+            return Ok(None);
+        };
+        let Some(target) = self.stored_rows_of(documents)?.and_then(|rows| rows.first().copied()) else {
+            return Ok(None);
+        };
+        let Some((mut rows, _)) = self.top_of_referrers(target, source, field, sort, 0, limit)? else {
+            return Ok(None);
+        };
+        // The order a step gives them in, which equal rows keep.
+        rows.sort_by_key(|(row, _)| *row);
+        Ok(Some((self.page_of_referrers(rows, sort, 0, limit)?, 1)))
+    }
+
     /// The rows `sort {..}.offset(offset).limit(limit)` gives of a whole
     /// collection, read from an index led by the first key of the sort.
     ///
@@ -6105,28 +6383,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
         if wanted > ENTRIES {
             return Ok(None);
         }
-        // The types whose keys an index orders as `sort` does. A reference
-        // is not one: an index holds where its row is, not that row's id.
-        let declared = match crate::schema::DocumentSystemField::from_name(field) {
-            Some(system) => system.field_type(),
-            None => match schema.fields.get(field.as_str()) {
-                Some(declared) => declared.clone(),
-                None => return Ok(None),
-            },
+        let Some(kind) = Self::kind_an_index_orders(schema, field)? else {
+            return Ok(None);
         };
-        let declared = match &declared {
-            FieldType::Optional(inner) => inner.as_ref(),
-            other => other,
-        };
-        let sample = match declared {
-            FieldType::String => Value::String(String::new().into()),
-            FieldType::Integer => Value::Integer(0),
-            FieldType::Float => Value::Float(0.0),
-            FieldType::Boolean => Value::Boolean(false),
-            FieldType::DateTime => Value::DateTime(chrono::DateTime::UNIX_EPOCH),
-            _ => return Ok(None),
-        };
-        let kind = TypedKey::encode_one(&sample)?[1];
 
         let indexes = self.store.list_scalar_indexes(Some(collection))?;
         let Some(index) = indexes
@@ -17066,6 +17325,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let [Operation::Step(path), after @ ..] = operations else {
             return Ok(None);
         };
+        if let Some(first) = self.step_to_the_first(documents, operations)? {
+            return Ok(Some(first));
+        }
         // One step is read as it is, unless its rows are only counted.
         let only_counted = matches!(after, [Operation::Count, ..]);
         if (path.path.len() < 2 && !only_counted) || !WALK_BY_REFERENCE.with(std::cell::Cell::get) {
@@ -21500,7 +21762,7 @@ pub fn index_order_plans_made() -> u64 {
 
 thread_local! {
     /// How many sorts this thread has cut by reading an index from its end,
-    /// with no filter.
+    /// of a whole collection or of the rows that refer to one.
     static INDEX_TOPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
