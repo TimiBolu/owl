@@ -2,10 +2,11 @@
 
 use owl_db::storage::RustStore;
 use owl_db::DocumentStore;
-use owl_server::{router, Options};
+use owl_server::{router, LeaseGate, ObjectOptions, Objects, Options, Role, WriterLease};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 
 const OK: u8 = 0x80;
@@ -22,6 +23,10 @@ struct Served {
 fn served(options: Options) -> Served {
     let directory = TempDir::new().unwrap();
     let store = Arc::new(RustStore::new(directory.path().join("db.owl"), 16 << 20).unwrap());
+    serve(directory, store, options)
+}
+
+fn serve(directory: TempDir, store: Arc<RustStore>, options: Options) -> Served {
     let schema = owl_db::parser::parse_oql_file(
         "schema accounts { id: String, name: String unique, balance: Integer }",
     )
@@ -220,4 +225,57 @@ fn a_batch_of_reads_answers_each() {
     let first = u32::from_le_bytes(answer[2..6].try_into().unwrap()) as usize;
     assert!(String::from_utf8_lossy(&answer[6..6 + first]).contains('2'));
     assert_eq!(&answer[6 + first + 4..], b"[]");
+}
+
+/// Past its lease another server may be the writer, so nothing is written
+/// here that it would never have, and nothing is answered.
+#[test]
+fn a_writer_whose_lease_has_run_out_writes_and_answers_nothing() {
+    let (directory, bucket) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let objects = ObjectOptions {
+        objects: Objects::Directory(bucket.path().to_path_buf()),
+        role: Role::Writer,
+        cache_bytes: 8 << 20,
+    };
+    let (store, filesystem) =
+        owl_server::open_writer(&directory.path().join("db.owl"), 64 << 20, &objects, false).unwrap();
+    let gate = LeaseGate::default();
+    let lease = Duration::from_secs(2);
+    let held = WriterLease::new(filesystem, "http://one:7878", lease, gate.clone());
+    let served = serve(directory, store, Options { lease: gate.clone(), ..Options::default() });
+    let mut client = Client::new(&served);
+    let (insert, read) = (client.insert(), client.prepare("accounts.select { .id }"));
+    held.renew().unwrap();
+    let a: (u32, &[Param]) = (insert, &[Text("a"), Whole(1)]);
+    assert_eq!(client.send(TRANSACTION, &[a]).0, OK);
+
+    std::thread::sleep(lease + Duration::from_millis(100));
+    assert!(gate.refusal().is_some());
+    let written = served.store.committed_lsn();
+    // A single statement is a batch of one without its count.
+    let one = |id, params: &[Param]| batch(&[(id, params)]).split_off(2);
+    let asked = [
+        ("read", 0x03, one(read, &[])),
+        ("batch of reads", 0x04, batch(&[(read, &[])])),
+        ("write", 0x05, one(insert, &[Text("b"), Whole(1)])),
+        ("batch of writes", BATCH_WRITE, batch(&[(insert, &[Text("c"), Whole(1)])])),
+        ("transaction", TRANSACTION, batch(&[(insert, &[Text("d"), Whole(1)])])),
+    ];
+    let wrong: Vec<String> = asked
+        .iter()
+        .filter_map(|(what, op, body)| {
+            let before = served.store.committed_lsn();
+            let (answer, message) = client.ask(*op, body);
+            let refused = answer == REFUSED && String::from_utf8_lossy(&message).contains("lease");
+            let wrote = served.store.committed_lsn() != before;
+            (!refused || wrote).then(|| format!("{what}: refused {refused}, wrote {wrote}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(served.store.committed_lsn(), written);
+
+    // Renewed, it goes on, on the same connection.
+    held.renew().unwrap();
+    assert_eq!(client.ask(0x05, &one(insert, &[Text("b"), Whole(1)])).0, 0x83);
+    assert_eq!(balances(&served, &["a", "b", "c", "d"]), are(&[("a", 1), ("b", 1)]));
 }

@@ -230,6 +230,17 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
             continue;
         }
 
+        // As over HTTP: a writer whose lease has run out does nothing for
+        // anyone, so that nothing is written here that the database's next
+        // writer never had. It is looked at again before a write is told
+        // of, since the lease may run out while a statement runs. Its commit
+        // is on disk by then; waiting for all there are would hold it back
+        // for those other clients made since.
+        if let Err(lapsed) = server.lease_held() {
+            write_err(&mut writer, &lapsed.message)?;
+            continue;
+        }
+
         match op {
             OP_PREPARE => {
                 let Ok(text) = std::str::from_utf8(body) else {
@@ -361,7 +372,7 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                     out_buf.clear();
                     write_rows(&executor, &rows, &mut out_buf)
                 });
-                match res {
+                match res.and_then(|()| server.lease_held()) {
                     Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }
@@ -390,11 +401,11 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                     Ok(())
                 };
                 let res = if op == OP_EXEC_TRANSACTION {
-                    server.as_one_commit(run).and_then(|()| server.settled())
+                    server.as_one_commit(run)
                 } else {
                     run()
                 };
-                match res {
+                match res.and_then(|()| server.lease_held()) {
                     Ok(()) => write_frame(&mut writer, RESP_OK, &[])?,
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }
