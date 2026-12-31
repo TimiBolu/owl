@@ -228,7 +228,7 @@ A change the rules above cannot express is done in two steps with an ordinary
 | Index from the end | `.tags[-1]`, `.tags[-2]` | Works |
 | Out-of-range index is `null` | | Works |
 | The current value itself | `.` as in `.tags.where { . == "beta" }`, `upper(.)`, `sort { . desc }` | Works. On an object row, `.` is the whole row. |
-| A path through a collection | `.orders.total`, `.items.qty`, `.team.users.id` | Works: the list of what each row reached gives, flattened when it passes through more than one collection, with absent values left out. A relationship reached by name alone (`.orders`) is the list of its rows. References in such a list match the id they point at. |
+| A path through a collection | `.orders.total`, `.items.qty`, `.team.users.id` | Works: the list of what each row reached gives, flattened when it passes through more than one collection, with absent values left out. A relationship reached by name alone (`.orders`) is the list of its rows. References in such a list match the id they point at. A path from the rows of a query is read the same way, whether the query is written out, has a value bound in it or was given a name: `users.where { .id in orders.where { .total > $least }.user }`. |
 | Bare name as a field | `select { id, name }`, `where { status == "x" }` | Works. Resolution order: function parameter, query parameter, script binding, block local, scope anchor, then field of the current row. |
 
 ### 5.2 Timestamps

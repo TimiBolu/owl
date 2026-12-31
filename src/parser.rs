@@ -3122,6 +3122,22 @@ impl Parser {
         }
     }
 
+    /// Whether what `base` reads from is a name in `locals`. A query written
+    /// out, with a value to be put in it somewhere, does not: putting it
+    /// there leaves the query as it is.
+    fn starts_from_a_name(
+        base: &Expression,
+        locals: &std::collections::HashMap<String, Expression>,
+    ) -> bool {
+        match base {
+            Expression::Identifier(name) => locals.contains_key(name),
+            Expression::QueryExpression { query } => locals.contains_key(&query.collection),
+            Expression::CollectionExpression { source, .. } => Self::starts_from_a_name(source, locals),
+            Expression::ChainedAccess { base, .. } => Self::starts_from_a_name(base, locals),
+            _ => false,
+        }
+    }
+
     fn substitute_scoped_locals_expression(
         expression: &Expression,
         locals: &std::collections::HashMap<String, Expression>,
@@ -3251,6 +3267,7 @@ impl Parser {
                 index: Box::new(Self::substitute_scoped_locals_expression(index, locals)),
             },
             Expression::ChainedAccess { base, field } => {
+                let named = Self::starts_from_a_name(base, locals);
                 match Self::substitute_scoped_locals_expression(base, locals) {
                     // `b.id` where `b` is a captured row: a path from the
                     // row in hand through the row it keeps as `b`.
@@ -3281,7 +3298,7 @@ impl Parser {
                     // collection were written out. A collection that ends
                     // in one value has no rows to step from.
                     Expression::CollectionExpression { source, mut operations }
-                        if !matches!(
+                        if named && !matches!(
                             operations.last(),
                             None | Some(
                                 Operation::Count
@@ -3306,7 +3323,7 @@ impl Parser {
                     // `base = pets.where { ... }.first()`: it reads as the query written
                     // out with a step on, which keeps the rows as rows of their collection.
                     Expression::QueryExpression { mut query }
-                        if !matches!(
+                        if named && !matches!(
                             query.operations.last(),
                             None | Some(
                                 Operation::Count

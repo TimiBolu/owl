@@ -111,8 +111,7 @@ impl Numbers {
 fn compare(executor: &QueryExecutor<RustStore>, when: &str, by: &mut [[bool; 3]]) {
     for ((text, _), by) in QUERIES.iter().zip(by) {
         for node in 0..12 {
-            // As a server is asked, with the id apart from the query, which
-            // is then read otherwise than with the id in it.
+            // As a server is asked, with the id apart from the query.
             let id = format!("n{node:02}");
             let given = HashMap::from([("p1".to_string(), Value::String(id.as_str().into()))]);
             let bound = bind_parameters(&parse_oql(&text.replace("\"A\"", "$p1")).unwrap(), &given).unwrap();
@@ -125,6 +124,7 @@ fn compare(executor: &QueryExecutor<RustStore>, when: &str, by: &mut [[bool; 3]]
             let before = ran();
             assert_eq!(run(executor, &text), reference, "{when}: {text}");
             assert!(reference.is_ok(), "{when}: {text}: {reference:?}");
+            assert_eq!(bound_reference, reference, "{when}, bound: {text}");
             assert_eq!(answer(executor, &bound), bound_reference, "{when}, bound: {text}");
             for (by, (after, before)) in by.iter_mut().zip(ran().iter().zip(before)) {
                 *by |= *after > before;

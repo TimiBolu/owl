@@ -333,12 +333,14 @@ Remembering the answers within a step took r6 alone to 26.6 ms but seemed to
 slow it for people of few follows, so it was taken out. The walk already keeps
 the people it has reached, and could check only the new ones.
 
-**A fault found, not fixed.** `nodes.where { .id in links.where { .from == $p1
-}.to }` finds nothing when `$p1` is bound, and the right rows when the id is
-written in. The bound form gives whole rows, and text is not looked for among
-the ids of whole rows. `contains` and `==` do the same.
+**A fault found here, since fixed.** `nodes.where { .id in links.where { .from
+== $p1 }.to }` found nothing when `$p1` was bound, and the right rows when the
+id was written in. Binding a value rewrote the query, and a nested query that
+ends in a step gave copies of rows where a path gives references. `contains`,
+`==` and a query given a name first did the same. Bound, named and written-out
+queries are now held to one answer by `tests/bound_values_test.rs`.
 
-What Owl should fix next: that fault; r2, which grows with how many a person
+What Owl should fix next: r2, which grows with how many a person
 follows though the index holds the ten newest together; then the cost of each
 follow in a long walk.
 

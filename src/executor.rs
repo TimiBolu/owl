@@ -7776,10 +7776,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         };
         VECTOR_INDEX_SEARCHES.with(|last| last.set(Some(searched)));
         let documents: Vec<Document> = rows.iter().map(|(row, score)| Self::found_row(row, *score)).collect();
-        let single = operations.iter().any(|operation| matches!(operation, Operation::First));
-        let documents =
-            self.collection_operation_rows(documents, &operations[1..], scope_document, collection_scope)?;
-        Self::shape_collection_rows(documents, single, operations).map(Some)
+        self.run_collection_operations(documents, false, &operations[1..], scope_document, collection_scope).map(Some)
     }
 
     /// `collection.nearest { .. }` over a whole collection: from the
@@ -8907,7 +8904,44 @@ impl<S: DocumentStore> QueryExecutor<S> {
             }
         }
         let base_value = self.evaluate_expression(document, base)?;
-        self.get_field_from_value(&base_value, field)
+        let value = self.get_field_from_value(&base_value, field)?;
+        // A row that has become a value no longer says what refers to it.
+        // Where `field` is no field of the rows, it is read from them as rows.
+        let lacks = |row: &Value| matches!(row, Value::Object(fields) if !fields.contains_key(field));
+        let nothing = match &value {
+            Value::Null => lacks(&base_value),
+            Value::List(found) => {
+                found.is_empty() && matches!(&base_value, Value::List(rows) if rows.iter().any(lacks))
+            }
+            _ => false,
+        };
+        if nothing {
+            if let Some(stepped) = Self::as_last_step(expression) {
+                return self.evaluate_expression(document, &stepped);
+            }
+        }
+        Ok(value)
+    }
+
+    /// `query.a.b`, a path from the rows of a query, as the query with that
+    /// path for its last step.
+    fn as_last_step(expression: &Expression) -> Option<Expression> {
+        let mut path = Vec::new();
+        let mut current = expression;
+        while let Expression::ChainedAccess { base, field } = current {
+            path.push(field.clone());
+            current = base;
+        }
+        path.reverse();
+        let mut stepped = current.clone();
+        let operations = match &mut stepped {
+            Expression::QueryExpression { query } => &mut query.operations,
+            Expression::CollectionExpression { operations, .. } => operations,
+            _ => return None,
+        };
+        operations.push(Operation::Step(FieldAccess { path }));
+        Self::last_step(operations)?;
+        Some(stepped)
     }
 
     /// `name.a.b` as its name and its path.
@@ -10454,6 +10488,11 @@ impl<S: DocumentStore> QueryExecutor<S> {
         scope_document: &Document,
         collection_scope: &str,
     ) -> OQLResult<Value> {
+        if let Some((path, before)) = Self::last_step(operations) {
+            let single = Self::leaves_one_row(before, single);
+            let rows = self.collection_operation_rows(documents, before, scope_document, collection_scope)?;
+            return self.values_stepped_to(&rows, path, single);
+        }
         // A walk reaches any number of rows, whatever it started from: a
         // row has one manager, and its managers all the way up are many.
         // So what came before a walk no longer says the answer is one row.
@@ -10472,6 +10511,45 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let documents =
             self.collection_operation_rows(documents, operations, scope_document, collection_scope)?;
         Self::shape_collection_rows(documents, single, operations)
+    }
+
+    /// The step a nested query ends in, and what comes before it, where that
+    /// leaves rows of a collection to take it from.
+    fn last_step(operations: &[Operation]) -> Option<(&FieldAccess, &[Operation])> {
+        let (Operation::Step(path), before) = operations.split_last()? else {
+            return None;
+        };
+        let shaped = before.iter().any(|operation| matches!(operation, Operation::Select(_) | Operation::GroupBy(_)));
+        (!shaped).then_some((path, before))
+    }
+
+    /// Whether `operations` leave one row at most, given one or many. What
+    /// is reached from one row in a walk may be many.
+    fn leaves_one_row(operations: &[Operation], one: bool) -> bool {
+        operations.iter().fold(one, |one, operation| match operation {
+            Operation::First => true,
+            Operation::Walk { .. } => false,
+            _ => one,
+        })
+    }
+
+    /// What `path` gives for each of `rows`, as a value: `.to` on links is
+    /// what each refers to, a reference and not a copy of the row, as it is
+    /// when a path in hand is read. From one row it is the one value.
+    fn values_stepped_to(&self, rows: &[Document], path: &FieldAccess, single: bool) -> OQLResult<Value> {
+        if single && rows.len() <= 1 {
+            return rows.first().map_or(Ok(Value::Null), |row| self.get_field_value(row, path));
+        }
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            match self.get_field_value(row, path)? {
+                Value::Null => {}
+                Value::List(more) => values.extend(more),
+                value => values.push(value),
+            }
+        }
+        MANY_VALUED.with(|flag| flag.set(true));
+        Ok(Value::List(values))
     }
 
     /// Apply operations to rows already in hand, as rows: what a nested
@@ -11020,6 +11098,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
         materialized_query: &crate::parser::OQLQuery,
     ) -> OQLResult<Value> {
         NESTED_QUERIES_RUN.with(|count| count.set(count.get() + 1));
+        if let Some((path, before)) = Self::last_step(&materialized_query.operations) {
+            let rows = self.execute_query(&OQLQuery {
+                collection: materialized_query.collection.clone(),
+                operations: before.to_vec(), ..Default::default()
+            })?;
+            return self.values_stepped_to(&rows, path, Self::leaves_one_row(before, false));
+        }
         let docs = self.execute_query(materialized_query)?;
         let aggregate_field = materialized_query
             .operations
@@ -15175,6 +15260,14 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         arg_values.push(if packed { value } else { value.vector_as_list() });
                     }
 
+                    // References in a list are the ids they lead to, which
+                    // only the store knows.
+                    if let ("contains", [list @ Value::List(_), sought]) = (name, arg_values.as_slice()) {
+                        return self
+                            .compare_values(list, &ComparisonOperator::Contains, sought)
+                            .map(Value::Boolean);
+                    }
+
                     // Call the built-in function
                     func(&arg_values)
                 } else if let Some(user_func) = self.functions.get_user_function(name) {
@@ -17292,7 +17385,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             collection: Some(first.collection_id()),
             ids: read.iter().map(|row| row.id.clone()).collect(),
             rows: rows.into_iter().map(|row| (row, ())).collect(),
-            whole_rows: true,
+            whole_rows: false,
         }))
     }
 
