@@ -1,6 +1,7 @@
 use super::delta::RecordPageDelta;
+use super::object_ref::ObjRefSet;
 use super::ObjRef;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const RECORD_SHARDS: usize = 256;
@@ -13,7 +14,7 @@ const RECORD_SHARDS: usize = 256;
 pub(crate) struct CowRecordDirectory {
     shards: Vec<Arc<BTreeMap<ObjRef, Arc<[u8]>>>>,
     len: usize,
-    dirty: BTreeSet<ObjRef>,
+    dirty: ObjRefSet,
 }
 
 #[derive(Clone)]
@@ -43,7 +44,7 @@ impl Default for CowRecordDirectory {
                 .map(|_| Arc::new(BTreeMap::new()))
                 .collect(),
             len: 0,
-            dirty: BTreeSet::new(),
+            dirty: ObjRefSet::default(),
         }
     }
 }
@@ -100,7 +101,9 @@ impl CowRecordDirectory {
 
     #[allow(dead_code)]
     pub(crate) fn take_delta(&mut self, base_lsn: u64, target_lsn: u64) -> RecordPageDelta {
-        let dirty = std::mem::take(&mut self.dirty);
+        // A file holds its records in order.
+        let mut dirty: Vec<ObjRef> = std::mem::take(&mut self.dirty).into_iter().collect();
+        dirty.sort_unstable();
         let mut puts = Vec::new();
         let mut deletes = Vec::new();
         for object_ref in dirty {
@@ -118,7 +121,8 @@ impl CowRecordDirectory {
     }
 
     pub(crate) fn mark_clean(&mut self) {
-        self.dirty.clear();
+        // A new one: a set that is cleared keeps its memory.
+        self.dirty = ObjRefSet::default();
     }
 
     pub(crate) fn evict_clean(&mut self) {

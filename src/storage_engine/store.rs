@@ -858,6 +858,17 @@ struct OpenAudit {
     touched: HashMap<ObjRef, bool>,
 }
 
+/// Whether the index of references may hold a row of a collection as a
+/// target.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Referred {
+    #[default]
+    NotLookedAt,
+    /// No row refers to one, nor has since that was looked at.
+    Never,
+    Perhaps,
+}
+
 /// The rows a read accounts for.
 enum Rows<'a> {
     /// None: schemas and indexes only.
@@ -936,6 +947,9 @@ struct State {
     /// every commit after, and never stored.
     built_vectors: RwLock<HashMap<(String, String), Arc<crate::storage_engine::VectorIndex>>>,
     reverse_reference_index: Arc<BTreeIndex>,
+    /// Whether any row was ever referred to, for each collection by its id.
+    /// Those past the end have not been looked at.
+    referred: Vec<Referred>,
     /// What commits not yet on disk wrote.
     unsynced: Unsynced,
     /// What open transactions need in order to tell, at commit, whether
@@ -1158,6 +1172,35 @@ impl State {
             self.catalog_id = CatalogId::default();
         }
         self.unsynced.wrote(lsn, row, schema, id);
+    }
+
+    fn note_referred(&mut self, collection: u16, referred: Referred) {
+        let at = collection as usize;
+        if self.referred.len() <= at {
+            self.referred.resize(at + 1, Referred::NotLookedAt);
+        }
+        self.referred[at] = referred;
+    }
+
+    /// Whether any row may refer to one of `collection`. The index is asked
+    /// once: from then on every reference that is added is noted, and one
+    /// still on its way to the index has been.
+    fn may_be_referred_to(&mut self, collection: u16) -> OQLResult<bool> {
+        let known = self.referred.get(collection as usize).copied().unwrap_or_default();
+        if known != Referred::NotLookedAt {
+            return Ok(known == Referred::Perhaps);
+        }
+        // A key starts with its target, and that with its collection.
+        let end = collection
+            .checked_add(1)
+            .map_or(Bound::Unbounded, |next| Bound::Excluded(next.to_be_bytes().to_vec()));
+        let start = Bound::Included(collection.to_be_bytes().to_vec());
+        let (first, _) = self
+            .reverse_reference_index
+            .range_entry_page(start, end, None, Some(1), false)
+            .map_err(|error| OQLError::storage_error(&error, None))?;
+        self.note_referred(collection, if first.is_empty() { Referred::Never } else { Referred::Perhaps });
+        Ok(!first.is_empty())
     }
 
     fn note_decoded(&mut self, object_ref: ObjRef) {
@@ -7879,7 +7922,9 @@ impl RustStore {
                 }
                 Mutation::PutDocument { record, object_ref } => {
                     let mut timer = commit_trace::start();
-                    let header = RecordCodec::header(&record)?;
+                    // Its checksum was looked at when the document was made
+                    // of it, or is when it is made below.
+                    let header = RecordCodec::trusted_header(&record)?;
                     if header.object_ref != object_ref {
                         return Err(OQLError::storage_error(
                             "record object identity conflicts with WAL mutation",
@@ -7936,16 +7981,14 @@ impl RustStore {
                     }
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
                     timer.lap(Part::ApplyReferences);
-                    let delta_schema = document.schema.to_string();
+                    let delta_schema = document.schema.clone();
                     let delta_id = document.id.clone();
                     state.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
-                    state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
+                    of_collection(&mut state.collection_stamps, &delta_schema, |stamp| *stamp = batch_lsn);
                     count_written(state, &delta_schema, previous.is_some(), true);
-                    state
-                        .collection_rows
-                        .entry(document.schema.to_string())
-                        .or_default()
-                        .insert(document.id.clone(), object_ref);
+                    of_collection(&mut state.collection_rows, &delta_schema, |rows| {
+                        rows.insert(document.id.clone(), object_ref);
+                    });
                     state
                         .object_directory
                         .insert(object_ref, Arc::new(document));
@@ -7957,14 +8000,12 @@ impl RustStore {
                     state.deleted_since_checkpoint.remove(&object_ref);
                     state.object_records.insert(object_ref, record);
                     if let Some((_, written)) = &mut state.written_since_snapshot {
-                        written.push((delta_schema.clone(), delta_id.clone(), object_ref));
+                        written.push((delta_schema.to_string(), delta_id.clone(), object_ref));
                     }
                     if state.has_rows_on_file() {
-                        state
-                            .typed_delta_rows
-                            .entry(delta_schema)
-                            .or_default()
-                            .insert(delta_id, Some(object_ref));
+                        of_collection(&mut state.typed_delta_rows, &delta_schema, |rows| {
+                            rows.insert(delta_id, Some(object_ref));
+                        });
                     }
                     timer.lap(Part::ApplyRow);
                 }
@@ -8000,7 +8041,7 @@ impl RustStore {
                     }
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
                     state.wrote(batch_lsn, object_ref, &schema, &id);
-                    state.collection_stamps.insert(schema.clone(), batch_lsn);
+                    of_collection(&mut state.collection_stamps, &schema, |stamp| *stamp = batch_lsn);
                     count_written(state, &schema, previous.is_some(), false);
                     if let Some(rows) = state.collection_rows.get_mut(&schema) {
                         rows.remove(&id);
@@ -8017,11 +8058,9 @@ impl RustStore {
                         written.push((schema.clone(), id.clone(), object_ref));
                     }
                     if state.has_rows_on_file() {
-                        state
-                            .typed_delta_rows
-                            .entry(schema)
-                            .or_default()
-                            .insert(id, None);
+                        of_collection(&mut state.typed_delta_rows, &schema, |rows| {
+                            rows.insert(id, None);
+                        });
                     }
                 }
                 Mutation::PutSchema(schema) => {
@@ -8405,6 +8444,8 @@ fn install_and_validate_index_root_file(
             }
             IndexDeltaMode::Patch | IndexDeltaMode::Reset => {
                 if identity.0 == REVERSE_INDEX_SCHEMA && identity.1 == REVERSE_INDEX_NAME {
+                    // These come from a file, not from rows being written.
+                    state.referred.clear();
                     if page.mode == IndexDeltaMode::Reset && page.first {
                         state
                             .reverse_reference_index
@@ -10527,6 +10568,15 @@ fn logical_live_count(state: &State) -> usize {
         .sum()
 }
 
+/// Change what is held for one collection. Its name is copied only where
+/// nothing is held for it yet.
+fn of_collection<T: Default>(held: &mut HashMap<String, T>, schema: &str, change: impl FnOnce(&mut T)) {
+    match held.get_mut(schema) {
+        Some(held) => change(held),
+        None => change(held.entry(schema.to_string()).or_default()),
+    }
+}
+
 /// A row that was there or not is written, or deleted when `stays` is
 /// false: move its collection's count by what that adds or takes away.
 /// Counting again instead reads every row written since the last
@@ -12479,6 +12529,7 @@ fn restore_scalar_indexes(
             ));
         }
     }
+    state.referred.clear();
     state.reverse_reference_index = if let Some(pages) = page_descriptors.remove(&reverse_identity)
     {
         Arc::new(BTreeIndex::with_base(Arc::new(FileIndexBase::new(
@@ -16815,20 +16866,21 @@ fn reverse_reference_key(target: ObjRef, field_path: &str) -> Vec<u8> {
     key
 }
 
-fn document_reverse_keys(document: &Document) -> HashSet<Vec<u8>> {
+fn document_reverse_keys(document: &Document) -> Vec<Vec<u8>> {
     changed_reverse_keys(document, None)
 }
 
 /// The reverse keys of the fields of `document` that differ from `other`'s,
 /// or of every field when there is no other. A key starts with its field's
-/// name, so a field that is the same in both has the same keys in both.
-fn changed_reverse_keys(document: &Document, other: Option<&Document>) -> HashSet<Vec<u8>> {
+/// name, so a field that is the same in both has the same keys in both. Each
+/// key is given once, in order.
+fn changed_reverse_keys(document: &Document, other: Option<&Document>) -> Vec<Vec<u8>> {
     // The same rows and field paths [`collect_reference_targets`] finds,
     // as keys, without a copy of the row's collection and id for each.
-    fn keys(value: &Value, path: &mut String, output: &mut HashSet<Vec<u8>>) {
+    fn keys(value: &Value, path: &mut String, output: &mut Vec<Vec<u8>>) {
         match value {
             Value::Reference(object_ref) => {
-                output.insert(reverse_reference_key(*object_ref, path));
+                output.push(reverse_reference_key(*object_ref, path));
             }
             Value::List(values) => {
                 for value in values {
@@ -16847,7 +16899,7 @@ fn changed_reverse_keys(document: &Document, other: Option<&Document>) -> HashSe
             _ => {}
         }
     }
-    let mut output = HashSet::new();
+    let mut output = Vec::new();
     let mut path = String::new();
     for (field, value) in &document.fields {
         if other.is_some_and(|other| other.fields.get(field) == Some(value)) {
@@ -16857,6 +16909,8 @@ fn changed_reverse_keys(document: &Document, other: Option<&Document>) -> HashSe
         path.push_str(field);
         keys(value, &mut path, &mut output);
     }
+    output.sort_unstable();
+    output.dedup();
     output
 }
 
@@ -16956,25 +17010,37 @@ fn update_reverse_reference_index(
         current.map(|document| changed_reverse_keys(document, previous)).unwrap_or_default(),
     );
     // A reverse key starts with the reference it is filed under.
-    for key in previous.symmetric_difference(&current) {
-        if let Some(packed) = key.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()) {
-            state.unsynced.retargeted(lsn, ObjRef::new(u64::from_be_bytes(packed)));
-        }
+    let target_of = |key: &[u8]| key.first_chunk().map(|bytes| ObjRef::new(u64::from_be_bytes(*bytes)));
+    let without = |keys: &[Vec<u8>], others: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        keys.iter().filter(|key| others.binary_search(key).is_err()).cloned().collect()
+    };
+    // Mostly there is but one side: a row is new, or is gone.
+    let (removed, added) = if previous.is_empty() || current.is_empty() {
+        (previous, current)
+    } else {
+        (without(&previous, &current), without(&current, &previous))
+    };
+    for target in removed.iter().chain(&added).filter_map(|key| target_of(key)) {
+        state.unsynced.retargeted(lsn, target);
     }
-    let removed = previous.iter().filter(|key| !current.contains(*key)).cloned();
-    let added = current.iter().filter(|key| !previous.contains(*key)).cloned();
+    for target in added.iter().filter_map(|key| target_of(key)) {
+        state.note_referred(target.collection_id(), Referred::Perhaps);
+    }
     index_work
-        .refile(&state.reverse_reference_index, source, removed, added)
+        .refile(&state.reverse_reference_index, source, removed.into_iter(), added.into_iter())
         .map_err(|error| OQLError::storage_error(&error, None))
 }
 
 /// A deleted row is referred to by nothing. A reverse key starts with the
 /// reference it is filed under.
 fn remove_reverse_reference_target(
-    state: &State,
+    state: &mut State,
     target: ObjRef,
     index_work: &mut IndexWork,
 ) -> OQLResult<()> {
+    if !state.may_be_referred_to(target.collection_id())? {
+        return Ok(());
+    }
     index_work
         .clear(&state.reverse_reference_index, target.packed().to_be_bytes())
         .map_err(|error| OQLError::storage_error(&error, None))
@@ -17057,6 +17123,55 @@ fn storage_io(action: &str, path: &Path, error: std::io::Error) -> OQLError {
 mod tests {
     use super::*;
 
+    /// A delete looks for rows that referred to the one deleted only where
+    /// there may be any, and that is known again after a reopen.
+    #[test]
+    fn a_delete_clears_references_wherever_there_may_be_some() {
+        let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(48));
+        let open = || RustStore::new_with_fs("referred.owl", 64 * 1024 * 1024, files.clone()).unwrap();
+        let row = |schema: &str, id: &str, to: Option<Value>| {
+            let fields = to.into_iter().map(|to| ("to".to_string(), to));
+            Document::with_id(id.into(), schema.into(), crate::document::Fields::from_iter(fields))
+        };
+        let refer = |store: &RustStore, id: &str| store.reference_to("people", &id.to_string()).unwrap();
+        let referrers = |store: &RustStore| store.core.state.read().unwrap().reverse_reference_index
+            .range_entry_page(Bound::Unbounded, Bound::Unbounded, None, None, false).unwrap().0.len();
+        let known = |store: &RustStore, schema: &str| {
+            let state = store.core.state.read().unwrap();
+            state.referred.get(state.collection_ids[schema] as usize).copied().unwrap_or_default()
+        };
+        let store = open();
+        for id in ["a", "b", "c", "d"] {
+            store.put_document(&row("people", id, None)).unwrap();
+        }
+        // Nothing refers to a person yet, and that is found out once.
+        store.delete_document("people", &"d".to_string()).unwrap();
+        assert!(known(&store, "people") == Referred::Never);
+        // It stops being so with the first reference.
+        for (id, to) in [("1", "a"), ("2", "b"), ("3", "c")] {
+            store.put_document(&row("follows", id, refer(&store, to))).unwrap();
+        }
+        assert!(known(&store, "people") == Referred::Perhaps);
+        assert_eq!(referrers(&store), 3);
+        store.delete_document("people", &"a".to_string()).unwrap();
+        assert_eq!(referrers(&store), 2);
+        store.delete_document("follows", &"2".to_string()).unwrap();
+        assert!(known(&store, "follows") == Referred::Never);
+        assert_eq!(referrers(&store), 1);
+        store.checkpoint().unwrap();
+        drop(store);
+
+        let store = open();
+        assert!(known(&store, "people") == Referred::NotLookedAt);
+        store.delete_document("people", &"b".to_string()).unwrap();
+        assert!(known(&store, "people") == Referred::Perhaps, "the checkpoint holds a reference to one");
+        // The checkpoint made the index of the rows, and follow 1 still names
+        // the person who is gone.
+        assert_eq!(referrers(&store), 2);
+        store.delete_document("people", &"c".to_string()).unwrap();
+        assert_eq!(referrers(&store), 1);
+    }
+
     #[test]
     fn only_the_fields_that_changed_give_reverse_keys() {
         let row = |fields: Vec<(&str, Value)>| {
@@ -17090,8 +17205,8 @@ mod tests {
             let (all_old, all_new) = (document_reverse_keys(old), document_reverse_keys(new));
             let (some_old, some_new) =
                 (changed_reverse_keys(old, Some(new)), changed_reverse_keys(new, Some(old)));
-            let gone = |a: &HashSet<Vec<u8>>, b: &HashSet<Vec<u8>>| {
-                a.difference(b).cloned().collect::<HashSet<_>>()
+            let gone = |a: &[Vec<u8>], b: &[Vec<u8>]| {
+                a.iter().filter(|key| !b.contains(key)).cloned().collect::<Vec<_>>()
             };
             assert_eq!(gone(&some_old, &some_new), gone(&all_old, &all_new));
             assert_eq!(gone(&some_new, &some_old), gone(&all_new, &all_old));

@@ -153,6 +153,9 @@ impl std::hash::Hasher for ObjRefHasher {
     }
 }
 
+/// A set of [`ObjRef`]s, in no order.
+pub(crate) type ObjRefSet = std::collections::HashSet<ObjRef, std::hash::BuildHasherDefault<ObjRefHasher>>;
+
 /// A map keyed by [`ObjRef`].
 pub type ByObjRef<Value> =
     std::collections::HashMap<ObjRef, Value, std::hash::BuildHasherDefault<ObjRefHasher>>;
