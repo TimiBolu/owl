@@ -116,7 +116,7 @@ Stage 2 should be built only if stage 1 earns it.
 - A lapsed lease refuses as before.
 - Writes are acknowledged only once durable.
 - Statements inside a client's transaction, and answers kept for idempotency
-  keys, keep the full wait.
+  keys, keep the full wait. (Until 2026-12-31: see "Writes over HTTP" below.)
 - A read-only copy never waits.
 
 ## Testing
@@ -244,3 +244,30 @@ about 270 with them. About 40 µs of the difference is waiting for the state loc
 while a write is applied, and about 25 is the index scan taking longer. The rest
 has not been attributed. These are elapsed times with 8 clients sharing four
 cores, not what a request costs: with one client it takes about 53 µs.
+
+## Writes over HTTP: 2026-12-31
+
+A write over HTTP waited until every commit there was had reached the disk, after
+its own already had. With other clients writing there nearly always was a newer
+one, so most writes sat through a second flush that had nothing to do with them.
+
+A write that changes something is given its number after everything it read, so
+its own commit being on disk says that all of that is too. One that changes
+nothing, or that reads more to make its answer, depends on what it read. So
+every answer is now held for what its tracked reads need and no more: writes,
+scripts, statements in a client's transaction and answers kept for a key. The
+number an answer carries is the last commit on disk, which is never before the
+write's own.
+
+Requests a second over HTTP on 13,000 rows, two runs of each server in turns with
+the same rest before each. A read here is a lookup by id:
+
+| | Before | After |
+|---|---:|---:|
+| Updates, 1 client | 3,097 | 3,046 |
+| Updates, 8 clients | 9,675 | 14,265 |
+| Updates, 64 clients | 46,793 | 65,245 |
+| Inserts, 8 clients | 9,746 | 14,471 |
+| Scripts of one update, 8 clients | 10,101 | 14,062 |
+| 31% updates, 8 clients | 31,188 | 42,620 |
+| 31% updates, 64 clients | 98,047 | 112,437 |

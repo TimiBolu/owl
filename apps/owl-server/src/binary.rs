@@ -233,9 +233,7 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
         // As over HTTP: a writer whose lease has run out does nothing for
         // anyone, so that nothing is written here that the database's next
         // writer never had. It is looked at again before a write is told
-        // of, since the lease may run out while a statement runs. Its commit
-        // is on disk by then; waiting for all there are would hold it back
-        // for those other clients made since.
+        // of, since the lease may run out while a statement runs.
         if let Err(lapsed) = server.lease_held() {
             write_err(&mut writer, &lapsed.message)?;
             continue;
@@ -366,13 +364,13 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                     }
                 };
                 let executor = server.executor();
-                let res = server.within(None, || {
+                let res = server.having_waited(|| {
                     let rows = owl_db::with_budget(budget, || executor.execute_query(&bound))
                         .map_err(|e| crate::Failure::of_statement(e, &executor))?;
                     out_buf.clear();
                     write_rows(&executor, &rows, &mut out_buf)
                 });
-                match res.and_then(|()| server.lease_held()) {
+                match res {
                     Ok(()) => write_frame(&mut writer, RESP_ROWS, &out_buf)?,
                     Err(e) => write_err(&mut writer, &e.message)?,
                 }

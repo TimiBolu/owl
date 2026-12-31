@@ -1139,20 +1139,34 @@ impl Server {
         Ok(self.store.get().put_document(&record)?)
     }
 
+    /// Make an answer, and hold it until what it was made from is safe.
+    ///
+    /// A write's own commit is on disk by the time the write is made. What
+    /// is left to wait for is what the statement read of others' commits,
+    /// and not every commit there is: those made since would hold back an
+    /// answer that has nothing to do with them.
+    fn having_waited<T>(&self, make: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+        let store = self.store.get();
+        let (made, floor) = store.track_reads(make);
+        let made = made?;
+        self.waited_for(&store, floor)?;
+        Ok(made)
+    }
+
     /// Put the database's commit number on an answer given outside a
-    /// transaction, as `"lsn"`: the number of the last commit made when
+    /// transaction, as `"lsn"`: the number of the last commit on disk when
     /// the answer was given. A write's own commit is that one or an
     /// earlier one, so a server that has reached this number holds the
     /// write: it is what a client sends as `min_lsn` to read what it
     /// wrote from another server. An answer kept from before carries the
     /// number as it is now, which is no less than it was. Inside a
     /// transaction nothing is committed yet, and the commit's answer
-    /// carries the number.
+    /// carries the number. The answer must have come from
+    /// [`Self::having_waited`].
     fn numbered(&self, alone: bool, answered: Kept) -> Kept {
         let (mut body, kept) = answered?;
-        self.settled()?;
         if alone {
-            body["lsn"] = json!(self.store.get().committed_lsn());
+            body["lsn"] = json!(self.store.get().durable_lsn());
         }
         Ok((body, kept))
     }
@@ -1163,11 +1177,10 @@ impl Server {
         let body = match body {
             Body::Tree(tree) => return self.numbered(alone, Ok((tree, kept))).map(|(tree, kept)| (tree.into(), kept)),
             Body::Written(mut text) => {
-                self.settled()?;
                 if alone {
                     // In place of the closing brace.
                     text.pop();
-                    text.extend_from_slice(format!(",\"lsn\":{}}}", self.store.get().committed_lsn()).as_bytes());
+                    text.extend_from_slice(format!(",\"lsn\":{}}}", self.store.get().durable_lsn()).as_bytes());
                 }
                 Body::Written(text)
             }
@@ -1289,9 +1302,9 @@ impl Server {
     /// A commit can be read a moment before it is on disk. An answer made
     /// from it is not given out until it is, and is refused if it never
     /// will be: a client is never told of a row that a restart would not
-    /// have. That covers a read, a statement in a transaction that has
-    /// not committed, and an answer kept from a write whose sync is still
-    /// under way. With nothing waiting to be synced this costs nothing.
+    /// have. This waits for every commit there is: [`Self::having_waited`]
+    /// and [`Self::read_rendered`] wait for less. With nothing waiting to be
+    /// synced this costs nothing.
     ///
     /// A writer that keeps a lease answers only while it holds: past it,
     /// another server may have taken the database over, and what this
@@ -1306,16 +1319,6 @@ impl Server {
             Some(why) => Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "lease_lapsed", why)),
             None => Ok(()),
         }
-    }
-
-    /// A read's answer with the number [`Self::numbered`] puts on one. A
-    /// read that did not wait for every commit gives the last one on disk,
-    /// which no write yet acknowledged is past.
-    fn numbered_read(&self, mut text: Vec<u8>) -> Body {
-        // In place of the closing brace.
-        text.pop();
-        text.extend_from_slice(format!(",\"lsn\":{}}}", self.store.get().durable_lsn()).as_bytes());
-        Body::Written(text)
     }
 
     fn forget(&self, id: u64) -> bool {
@@ -1374,8 +1377,7 @@ async fn query(
 ) -> Response {
     blocking_keyed(move || {
         let alone = request.transaction.is_none();
-        let mut read_alone = false;
-        let answered: Kept<Body> = (|| {
+        let answered: Kept<Body> = server.having_waited(|| {
         if let Some(min_lsn) = request.min_lsn {
             let current_lsn = server.store.get().committed_lsn();
             if current_lsn < min_lsn {
@@ -1403,8 +1405,7 @@ async fn query(
         // write, and the transaction stays the client's to end.
         if request.read_only && request.transaction.is_none() {
             let text = server.read_rendered(&executor, &bound, budget, |rows| written_text(&executor, &rows))?;
-            read_alone = true;
-            return Ok((server.numbered_read(text), false));
+            return Ok((Body::Written(text), false));
         }
         if request.read_only && QueryExecutor::<RustStore>::writes(&bound) {
             return Err(Failure::would_write());
@@ -1414,15 +1415,6 @@ async fn query(
                 .map_err(|error| Failure::of_statement(error, &executor))
         };
         let run = || Ok(Body::Written(written_text(&executor, &rows()?)?));
-        // The same for a read sent with no word of being one.
-        if !QueryExecutor::<RustStore>::writes(&bound) && request.transaction.is_none() {
-            let store = server.store.get();
-            let (text, floor) = store.track_reads(|| written_text(&executor, &rows()?));
-            let text = text?;
-            server.waited_for(&store, floor)?;
-            read_alone = true;
-            return Ok((server.numbered_read(text), false));
-        }
         // A read may be asked again as it is, so only a write is kept. A
         // client can then send a key with every statement without knowing
         // which of them write.
@@ -1434,12 +1426,8 @@ async fn query(
         let tree = || Ok(json!({ "rows": rows_to_json(&executor, &rows()?)? }));
         let (answer, kept) = server.once(key, &what, || server.within(request.transaction, tree))?;
         Ok((answer.into(), kept))
-        })();
-        // A read on its own has waited for what it read, and is numbered.
-        match answered {
-            Ok((body, kept)) if read_alone => Ok((body, kept)),
-            answered => server.numbered_body(alone, answered),
-        }
+        });
+        server.numbered_body(alone, answered)
     })
     .await
 }
@@ -1532,7 +1520,7 @@ async fn insert(
 ) -> Response {
     blocking_keyed(move || {
         let alone = request.transaction.is_none();
-        let answered: Kept = (|| {
+        let answered: Kept = server.having_waited(|| {
         let key = key_of(&headers)?;
         if key.is_some() && request.transaction.is_some() {
             return Err(Failure::invalid(
@@ -1586,7 +1574,7 @@ async fn insert(
                 Ok(json!({ "inserted": inserted.len(), "ids": ids }))
             })
         })
-        })();
+        });
         server.numbered(alone, answered)
     })
     .await
@@ -1607,26 +1595,27 @@ async fn script(
         takes_no_key(&headers, "a script takes no Idempotency-Key: it is not one write, and is not kept as one")?;
         let file = parse_oql_file(&request.source)
             .map_err(|error| Failure::new(StatusCode::BAD_REQUEST, "parse_error", error.to_string()))?;
-        let report = execute_oql_file_quietly(&file, &server.executor()).map_err(|error| {
-            Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "rejected", error.to_string())
-        })?;
-        if let Some(first) = report.errors.first() {
-            return Err(Failure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "rejected",
-                first.clone(),
-            ));
-        }
-        server.settled()?;
-        Ok(json!({
-            // What the last statement gave, when it was a query or a
-            // transaction block that ended in one.
-            "rows": rows_to_json(&server.executor(), &report.rows)?,
-            "statements": report.results.len(),
-            "schemas": report.schema_count,
-            "queries": report.query_count,
-            "functions": report.function_count,
-        }))
+        server.having_waited(|| {
+            let report = execute_oql_file_quietly(&file, &server.executor()).map_err(|error| {
+                Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "rejected", error.to_string())
+            })?;
+            if let Some(first) = report.errors.first() {
+                return Err(Failure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "rejected",
+                    first.clone(),
+                ));
+            }
+            Ok(json!({
+                // What the last statement gave, when it was a query or a
+                // transaction block that ended in one.
+                "rows": rows_to_json(&server.executor(), &report.rows)?,
+                "statements": report.results.len(),
+                "schemas": report.schema_count,
+                "queries": report.query_count,
+                "functions": report.function_count,
+            }))
+        })
     })
     .await
 }
@@ -1665,7 +1654,7 @@ async fn commit(
 ) -> Response {
     blocking_keyed(move || {
         let alone = true;
-        let answered: Kept = (|| {
+        let answered: Kept = server.having_waited(|| {
         let key = key_of(&headers)?;
         let asked = asked(&json!({ "commit": id }));
         let _held = key.as_deref().map(|key| server.hold(key));
@@ -1699,7 +1688,7 @@ async fn commit(
             false => Failure::of_statement(error, &server.executor()),
         })?;
         Ok((answer, false))
-        })();
+        });
         server.numbered(alone, answered)
     })
     .await
