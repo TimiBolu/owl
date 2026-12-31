@@ -2,8 +2,10 @@
 
 use crate::graph::{Graph, Random};
 use crate::dgraph::DgraphServer;
+use crate::mongo::{Model, MongoServer};
 use crate::neo4j::Neo4jServer;
 use crate::reads::{Read, READS};
+use crate::sqlite::SqliteFile;
 use crate::systems::{OwlServer, PostgresServer, Rows, System};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -165,10 +167,21 @@ pub fn run(settings: &Settings) -> Result<()> {
     let folder = storefront::scratch()?;
     let graph = Graph::new(settings.people, settings.follows);
     println!("{} people, {} follows", graph.people, graph.follows.len());
+    // One server for every way it is asked to keep the graph.
+    let started = std::cell::OnceCell::new();
+    let mongo = || -> Result<_> {
+        if started.get().is_none() {
+            let _ = started.set(MongoServer::start()?);
+        }
+        Ok(started.get().expect("it was just set").clone())
+    };
     type Load<'a> = &'a dyn Fn() -> Result<Box<dyn System>>;
-    let loads: [(&str, Load); 4] = [
+    let loads: [(&str, Load); 7] = [
         ("Owl", &|| Ok(Box::new(OwlServer::load(folder.path(), &graph)?))),
         ("PostgreSQL", &|| Ok(Box::new(PostgresServer::load(&graph)?))),
+        ("SQLite", &|| Ok(Box::new(SqliteFile::load(folder.path(), &graph)?))),
+        ("MongoDB lists", &|| Ok(Box::new(MongoServer::load(&mongo()?, Model::Lists, &graph)?))),
+        ("MongoDB follows", &|| Ok(Box::new(MongoServer::load(&mongo()?, Model::Follows, &graph)?))),
         ("Neo4j", &|| Ok(Box::new(Neo4jServer::load(&graph)?))),
         ("Dgraph", &|| Ok(Box::new(DgraphServer::load(&graph, "filesystem")?))),
     ];

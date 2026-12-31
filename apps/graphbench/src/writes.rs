@@ -19,7 +19,7 @@ pub enum Change {
 
 impl Change {
     /// The place of its statement among a system's.
-    fn kind(&self) -> usize {
+    pub fn kind(&self) -> usize {
         match self {
             Change::Follow { .. } => 0,
             Change::Unfollow { .. } => 1,
@@ -215,7 +215,9 @@ impl PostgresClient {
         let mut prepare = |statements: &[&str]| -> Result<Vec<postgres::Statement>> {
             statements.iter().map(|sql| Ok(client.prepare(sql)?)).collect()
         };
-        let reads: Vec<&str> = READS[..MIXED].iter().map(|read| read.postgres[0].1).collect();
+        // The hops are quickest asked by set.
+        let reads: Vec<&str> =
+            READS[..MIXED].iter().zip([0, 0, 0, 2]).map(|(read, form)| read.postgres[form].1).collect();
         let reads = prepare(&reads)?;
         let one = prepare(&[
             include_str!("../queries/follow.pg.sql"),

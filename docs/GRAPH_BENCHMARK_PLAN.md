@@ -3,7 +3,8 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: steps 1 to 5 are done, in `apps/graphbench`. The rest is a plan.
+Status: steps 1 to 6 are done, in `apps/graphbench`. Step 7, the report, is
+left.
 
 ## What it has to answer
 
@@ -31,11 +32,12 @@ That is 550,000 rows, under the million that needs asking for.
 | Neo4j | a relationship with a property |
 | Dgraph | an edge with `@reverse` and a facet for the time |
 | PostgreSQL, SQLite | a row in a join table, with an index each way |
-| MongoDB | a document, with an index each way |
+| MongoDB | an entry in the follower's list, or a document with an index each way: both are shown |
 
 Each gets the model, indexes and prepared queries its own users would write.
 Where a system has a second sensible model, such as a list of references on
-the person in Owl or MongoDB, it is tried once and the faster is used.
+the person in Owl or MongoDB, it is tried once and the faster is used. MongoDB
+had no one faster model, so step 6 shows two.
 
 ## What is timed
 
@@ -504,6 +506,160 @@ list on a reference is answered from the rows referred to, in one hold of the
 lock, so that a row a commit moves from one of them to another is seen once.
 Every row is still read when a large part of the collection refers to them, when
 `null` is in the list, and in a transaction that has written.
+
+## Step 6: MongoDB and SQLite
+
+2026-12-31, on the charger, with Owl and PostgreSQL asked again in the same
+run. Everything is the median of three rounds.
+
+**How each is set up.** SQLite is a library in the benchmark's own process,
+with a write-ahead log, 4,000 pages between checkpoints, and writers who queue
+in order, since it has one at a time. MongoDB is 9.0.9, asked over its own
+protocol, with the graph kept in two ways, because neither was the faster at
+both reading and writing:
+
+- **Lists**: a person holds a list of whom they follow, each with a copy of
+  their name. A change of name changes every copy.
+- **Follows**: a follow is a document of its own, with an index each way.
+
+Lists without names and follows with them were tried for one round, and left
+out: each gave up some of what its model is good at.
+
+**Reads**, ms, the fastest form of each:
+
+| People of few follows | Owl | PostgreSQL | SQLite, no network | MongoDB lists | MongoDB follows |
+|---|---:|---:|---:|---:|---:|
+| r1 one person | 0.017 | 0.021 | **0.002** | 0.048 | 0.050 |
+| r2 ten newest | 0.021 | 0.029 | **0.010** | 0.053 | 0.167 |
+| r3 followers | 0.018 | 0.024 | **0.004** | 0.056 | 0.056 |
+| r4 two hops | 0.028 | 0.048 | **0.023** | 0.155 | 0.350 |
+| r5 three hops | **0.099** | 0.187 | 0.127 | 0.424 | 0.899 |
+| r6 four hops | **0.680** | 1.427 | 1.337 | 2.016 | 3.995 |
+| r7 most followed | 0.084 | 0.054 | **0.028** | 0.161 | 0.350 |
+| r8 triangles | 0.043 | 0.044 | **0.020** | 0.160 | 0.305 |
+| r9 shortest path | **0.175** | 0.576 | 0.604 | 0.826 | 1.589 |
+
+| People of many follows | Owl | PostgreSQL | SQLite, no network | MongoDB lists | MongoDB follows |
+|---|---:|---:|---:|---:|---:|
+| r1 one person | 0.016 | 0.021 | **0.001** | 0.055 | 0.049 |
+| r2 ten newest | 0.030 | 0.042 | **0.012** | 0.108 | 0.193 |
+| r3 followers | 0.026 | 0.068 | **0.018** | 0.187 | 0.149 |
+| r4 two hops | **0.665** | 1.250 | 1.203 | 1.797 | 3.403 |
+| r5 three hops | **4.887** | 9.976 | 11.144 | 11.285 | 26.260 |
+| r6 four hops | **24.151** | 51.209 | 54.159 | 48.483 | 106.726 |
+| r7 most followed | **0.644** | 1.501 | 1.362 | 1.813 | 3.852 |
+| r8 triangles | **0.810** | 0.933 | 1.053 | 1.697 | 4.544 |
+| r9 shortest path | **0.203** | 14.203 | 21.270 | 0.525 | 1.058 |
+
+**PostgreSQL's r4 to r6 are faster than in step 4.** Asking by set,
+`WHERE follower IN (SELECT .. UNION SELECT ..)`, was found for SQLite and is
+PostgreSQL's best form too, by 6% to 40%. These figures replace step 4's.
+
+**Writes by one client**, rows a second, on disk before the client is told:
+
+| | Owl | PostgreSQL | SQLite | MongoDB lists | MongoDB follows |
+|---|---:|---:|---:|---:|---:|
+| Follow | 2,964 | 3,001 | 2,444 | 1,377 | 2,694 |
+| Unfollow | 3,018 | 3,173 | 2,435 | 1,756 | 2,758 |
+| Change a person | 3,155 | 3,094 | 2,663 | 1,185 | 2,744 |
+| Follow, 100 to a commit | 40,054 | 51,885 | 29,878 | 7,115 | **61,976** |
+| Unfollow, 100 | 49,790 | **127,215** | 30,336 | 7,684 | 48,060 |
+| Change, 100 | 54,442 | **95,727** | 53,467 | 3,137 | 44,439 |
+
+Relaxed, which does not flush first. Owl has no such setting:
+
+| | PostgreSQL | SQLite | MongoDB lists | MongoDB follows |
+|---|---:|---:|---:|---:|
+| Follow | 24,461 | 31,321 | 3,175 | 17,327 |
+| Unfollow | 40,803 | 32,916 | 6,370 | 17,932 |
+| Change a person | 32,267 | 106,414 | 2,774 | 16,347 |
+| Follow, 100 to a commit | 62,687 | 36,478 | 7,433 | 105,163 |
+| Unfollow, 100 | 225,760 | 39,928 | 6,168 | 78,421 |
+| Change, 100 | 132,527 | 162,595 | 3,209 | 65,137 |
+
+**Many clients**, requests a second, durable, mixed as in step 5:
+
+| | Clients | Owl | PostgreSQL | SQLite | MongoDB lists | MongoDB follows |
+|---|---:|---:|---:|---:|---:|---:|
+| Reads | 1 | 33,336 | 29,686 | **87,068** | 14,272 | 6,933 |
+| | 8 | 101,778 | 75,207 | **179,174** | 31,025 | 17,983 |
+| | 64 | 84,386 | 60,611 | **157,377** | 27,876 | 15,706 |
+| 0.2% writes | 1 | 29,550 | 27,202 | **77,028** | 12,860 | 6,256 |
+| | 8 | 69,177 | 64,700 | **107,211** | 27,928 | 16,302 |
+| | 64 | 71,212 | 51,428 | **106,109** | 25,099 | 14,936 |
+| 31% writes | 1 | 7,838 | 7,859 | 7,208 | 3,504 | 4,222 |
+| | 8 | 28,602 | 29,457 | 6,276 | 11,516 | 13,964 |
+| | 64 | **49,849** | 35,425 | 5,491 | 13,559 | 15,632 |
+| Writes | 1 | 3,004 | 3,042 | 2,528 | 1,399 | 2,687 |
+| | 8 | 14,172 | 13,622 | 2,037 | 4,929 | 11,410 |
+| | 64 | 33,102 | 35,468 | 1,817 | 7,005 | 23,928 |
+
+Relaxed, at 64 clients: with 31% writes PostgreSQL 49,334, SQLite 18,349,
+MongoDB 14,081 as lists and 16,112 as follows; writes only 49,797, 7,449, 7,365
+and 28,689.
+
+Against what was expected:
+
+- **Ahead of all three from two hops on**: so for people of many follows, by
+  1.8 to 2.7 times over the best form of each. For people of few, SQLite is a
+  little ahead at two hops, having no network to cross.
+- **By more with each hop**: not so. Over PostgreSQL the lead stays near two
+  times. Over MongoDB's lists it shrinks, from 5.5 to 3.0 times for few
+  follows and from 2.7 to 2.0 for many.
+- **About level on r1 and r2**: so with PostgreSQL. SQLite is far ahead, and
+  Owl is 2.5 to 3.6 times ahead of MongoDB's lists.
+- **The shortest path** is Owl's widest lead: 70 times over PostgreSQL for
+  people of many follows, and 2.6 over MongoDB.
+
+What else it shows:
+
+- **SQLite reads fastest and cannot share a flush.** Its writers go one at a
+  time, a flush each, so 64 clients write no more than one does. Owl makes 18
+  times as many writes there, and 9 times as many requests with 31% writes.
+- **With 0.2% writes and 64 clients, a SQLite write takes 198 ms** in the
+  middle case. Why was not traced; the readers may leave the writers little of
+  the processor.
+- **SQLite writes 1.9 MB for 100 follows**, where Owl writes 37 KiB and MongoDB as
+  follows 23: whole pages go to its log, and the follows are scattered over them.
+- **MongoDB's lists cost at each write.** A change of name takes 0.75 ms
+  against 0.34, and 100 of them 29 ms against 2.
+- **MongoDB as follows is the fastest at following 100 at once**, 1.5 times
+  Owl. Its 100 are not one commit: see below.
+
+What Owl should fix, beside step 5's list:
+
+1. **Many changes to a commit** are still behind PostgreSQL: 1.3 times for
+   follows, 1.8 for changes and 2.6 for unfollows.
+2. **r7 for people of few follows** takes 1.6 times PostgreSQL's time, the one
+   read here where PostgreSQL is clearly ahead.
+3. **Two hops while others write**, as step 5 found: 0.102 ms at 8 clients, and
+   0.332 with 31% writes. Of the systems here, PostgreSQL slows too, 0.156 to
+   0.379, and MongoDB hardly.
+
+How far to trust them:
+
+- **All answers were alike** on all five, for forty askings of each read, in
+  every form. Each system held what it was told once loaded, once warm and at
+  the end, and every copy of a name was the name its person had.
+- **SQLite has no server.** It is spared the round trip that the others pay,
+  which is most of the time of r1 to r3. Read it as a floor, not a rival for an
+  application that talks to a server.
+- **MongoDB's 100 changes are one request and one flush, but not atomic
+  together.** A crash may keep some of them. All or nothing needs a
+  transaction, which needs a replica set, and was not measured.
+- **MongoDB does not check** that the people of a follow exist.
+- **Copies of names may lag for a moment.** A follow made during a change of
+  name looks again afterwards and corrects its copy.
+- **MongoDB's best reads count in the application**, a few requests each. They
+  beat `$graphLookup` and the server's own grouping everywhere they were tried.
+- **100 unfollows to a commit vary most**: 90,184 to 139,551 for PostgreSQL
+  and 1,978 to 9,250 for MongoDB's lists.
+- SQLite's checkpoint interval was chosen between two that were timed, 1,000
+  and 10,000 pages. 4,000 itself was not compared with them.
+
+Repeat it with `target/release/graphbench reads --systems
+owl,postgres,sqlite,mongo` and `target/release/graphbench writes --systems
+owl,postgres,sqlite,mongodb`.
 
 ## Downloaded for step 1, with a yes
 

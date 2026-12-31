@@ -1,5 +1,5 @@
 //! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first five steps.
+//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first six steps.
 
 mod bolt;
 mod compare;
@@ -7,8 +7,10 @@ mod dgraph;
 mod durability;
 mod graph;
 mod mixes;
+mod mongo;
 mod neo4j;
 mod reads;
+mod sqlite;
 mod started;
 mod systems;
 mod writes;
@@ -73,7 +75,8 @@ enum Command {
         /// Only what has a name holding one of these, as in `follow,31%`.
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
-        /// Only these of `owl`, `postgres`, `neo4j` and `dgraph`.
+        /// Only these of `owl`, `postgres`, `sqlite`, `mongodb`, `neo4j` and
+        /// `dgraph`.
         #[arg(long, value_delimiter = ',')]
         systems: Vec<String>,
         /// Run Dgraph with its default setting, which does not flush.

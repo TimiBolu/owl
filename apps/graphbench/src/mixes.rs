@@ -5,7 +5,9 @@
 use crate::compare::{clock, median};
 use crate::dgraph::DgraphServer;
 use crate::graph::{name, Graph, Random};
+use crate::mongo::{Model, MongoClient, MongoServer};
 use crate::neo4j::Neo4jServer;
+use crate::sqlite::{SqliteClient, SqliteFile};
 use crate::systems::{OwlServer, PostgresServer};
 use crate::writes::{Change, Client, DgraphClient, Neo4jClient, OwlClient, PostgresClient, State, MIXED};
 use anyhow::{bail, ensure, Context, Result};
@@ -256,7 +258,13 @@ fn one_client(
             Work::Mix(_) => None,
         };
         if let Some((kind, batch)) = write {
-            let of = random.below(mine.len());
+            let of = match kind {
+                // From whoever has the most, so that no share runs out.
+                Kind::Unfollow if batch > 1 => {
+                    (0..mine.len()).max_by_key(|at| mine[*at].follows.len()).context("no share")?
+                }
+                _ => random.below(mine.len()),
+            };
             let changes = mine[of].change(graph, &mut random, kind, batch);
             let asked = Instant::now();
             let again = client.write(&changes)?;
@@ -419,8 +427,9 @@ pub fn run(settings: &Settings) -> Result<()> {
     let mut servers: Vec<Box<dyn std::any::Any>> = Vec::new();
     let mut graphs: Vec<Vec<Mutex<Share>>> = Vec::new();
     let mut systems: Vec<Asked> = Vec::new();
-    for system in ["owl", "postgres", "neo4j", "dgraph"] {
-        if !settings.systems.is_empty() && !settings.systems.iter().any(|wanted| wanted == system) {
+    let mut mongo = None;
+    for system in ["owl", "postgres", "sqlite", "mongodb-lists", "mongodb-follows", "neo4j", "dgraph"] {
+        if !settings.systems.is_empty() && !settings.systems.iter().any(|wanted| system.starts_with(wanted.as_str())) {
             continue;
         }
         let began = Instant::now();
@@ -438,6 +447,24 @@ pub fn run(settings: &Settings) -> Result<()> {
                 servers.push(Box::new(PostgresServer::load(&graph)?));
                 add("PostgreSQL", Box::new(|| Ok(Box::new(PostgresClient::connect(false)?) as _)));
                 add("PostgreSQL relaxed", Box::new(|| Ok(Box::new(PostgresClient::connect(true)?) as _)));
+            }
+            "sqlite" => {
+                let file = SqliteFile::load(folder.path(), &graph)?;
+                let path = file.path().to_path_buf();
+                servers.push(Box::new(file));
+                let relaxed = path.clone();
+                add("SQLite", Box::new(move || Ok(Box::new(SqliteClient::connect(&path, false)?) as _)));
+                add("SQLite relaxed", Box::new(move || Ok(Box::new(SqliteClient::connect(&relaxed, true)?) as _)));
+            }
+            "mongodb-lists" | "mongodb-follows" => {
+                let model = if system == "mongodb-lists" { Model::Lists } else { Model::Follows };
+                if mongo.is_none() {
+                    mongo = Some(MongoServer::start()?);
+                }
+                servers.push(Box::new(MongoServer::load(mongo.as_ref().expect("just started"), model, &graph)?));
+                add(model.title(), Box::new(move || Ok(Box::new(MongoClient::connect(model, false)?) as _)));
+                let relaxed = [model.title(), " relaxed"].concat().leak();
+                add(relaxed, Box::new(move || Ok(Box::new(MongoClient::connect(model, true)?) as _)));
             }
             "neo4j" => {
                 servers.push(Box::new(Neo4jServer::load(&graph)?));
@@ -500,7 +527,7 @@ pub fn run(settings: &Settings) -> Result<()> {
     if settings.rounds > 0 {
         report(&cells, &systems, &figures);
         for (asked, clocks) in systems.iter().zip(&mut clocks) {
-            println!("{:<18} fastest core at {:.2} GHz", asked.name, median(clocks));
+            println!("{:<24} fastest core at {:.2} GHz", asked.name, median(clocks));
         }
     }
     check("at the end")
@@ -508,7 +535,7 @@ pub fn run(settings: &Settings) -> Result<()> {
 
 fn report(cells: &[Cell], systems: &[Asked], figures: &[Vec<Vec<Figures>>]) {
     println!(
-        "{:<16} {:>3} {:<18} {:>9} {:>19} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
+        "{:<16} {:>3} {:<24} {:>9} {:>19} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
         "", "", "", "rows/s", "(low to high)", "read ms", "p99", "2 hops", "write ms", "p99", "cpu µs", "flush/w", "KiB/w", "again"
     );
     for (cell, by_system) in cells.iter().zip(figures) {
@@ -521,7 +548,7 @@ fn report(cells: &[Cell], systems: &[Asked], figures: &[Vec<Vec<Figures>>]) {
             let low = rounds.iter().map(|figures| figures.requests).fold(f64::INFINITY, f64::min);
             let high = rounds.iter().map(|figures| figures.requests).fold(0.0, f64::max);
             println!(
-                "{:<16} {:>3} {:<18} {:>9.0} {:>19} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
+                "{:<16} {:>3} {:<24} {:>9.0} {:>19} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
                 cell.name,
                 cell.clients,
                 asked.name,

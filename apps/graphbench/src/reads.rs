@@ -11,6 +11,10 @@ macro_rules! forms {
     ($($file:literal),+) => { &[$(($file, include_str!(concat!("../queries/", $file)))),+] };
 }
 
+macro_rules! named {
+    ($($name:literal),+) => { &[$(($name, "")),+] };
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum About {
     /// Whom a person follows, onwards.
@@ -32,6 +36,10 @@ pub struct Read {
     pub postgres: &'static [Form],
     pub cypher: &'static [Form],
     pub dql: &'static [Form],
+    pub sqlite: &'static [Form],
+    /// Written out in `mongo.rs`, by name.
+    pub mongo_lists: &'static [Form],
+    pub mongo_follows: &'static [Form],
 }
 
 pub static READS: [Read; 9] = [
@@ -44,6 +52,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r1.pg.sql"),
         cypher: forms!("r1.cypher"),
         dql: forms!("r1.dql"),
+        sqlite: forms!("r1.sqlite.sql"),
+        mongo_lists: named!("r1"),
+        mongo_follows: named!("r1"),
     },
     Read {
         name: "r2",
@@ -54,6 +65,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r2.pg.sql"),
         cypher: forms!("r2.cypher", "r2_named_last.cypher", "r2_from_index.cypher"),
         dql: forms!("r2.dql"),
+        sqlite: forms!("r2.sqlite.sql"),
+        mongo_lists: named!("r2", "r2 by the server"),
+        mongo_follows: named!("r2", "r2 by the server"),
     },
     Read {
         name: "r3",
@@ -64,6 +78,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r3.pg.sql"),
         cypher: forms!("r3.cypher", "r3_by_match.cypher"),
         dql: forms!("r3.dql"),
+        sqlite: forms!("r3.sqlite.sql"),
+        mongo_lists: named!("r3"),
+        mongo_follows: named!("r3"),
     },
     Read {
         name: "r4",
@@ -71,9 +88,12 @@ pub static READS: [Read; 9] = [
         about: About::Following,
         fields: &[],
         oql: forms!("r4.oql"),
-        postgres: forms!("r4.pg.sql", "r4_by_level.pg.sql"),
+        postgres: forms!("r4.pg.sql", "r4_by_level.pg.sql", "r4_by_set.pg.sql"),
         cypher: forms!("r4.cypher", "r4_by_level.cypher"),
         dql: forms!("r4.dql", "r4_by_recurse.dql"),
+        sqlite: forms!("r4.sqlite.sql", "r4_by_level.sqlite.sql", "r4_by_set.sqlite.sql"),
+        mongo_lists: named!("r4", "r4 by $graphLookup"),
+        mongo_follows: named!("r4", "r4 by $graphLookup"),
     },
     Read {
         name: "r5",
@@ -81,9 +101,12 @@ pub static READS: [Read; 9] = [
         about: About::Following,
         fields: &[],
         oql: forms!("r5.oql"),
-        postgres: forms!("r5.pg.sql", "r5_by_level.pg.sql"),
+        postgres: forms!("r5.pg.sql", "r5_by_level.pg.sql", "r5_by_set.pg.sql"),
         cypher: forms!("r5.cypher"),
         dql: forms!("r5.dql", "r5_by_recurse.dql"),
+        sqlite: forms!("r5.sqlite.sql", "r5_by_level.sqlite.sql", "r5_by_set.sqlite.sql"),
+        mongo_lists: named!("r5", "r5 by $graphLookup"),
+        mongo_follows: named!("r5", "r5 by $graphLookup"),
     },
     Read {
         name: "r6",
@@ -91,9 +114,12 @@ pub static READS: [Read; 9] = [
         about: About::Following,
         fields: &[],
         oql: forms!("r6.oql"),
-        postgres: forms!("r6.pg.sql", "r6_by_level.pg.sql"),
+        postgres: forms!("r6.pg.sql", "r6_by_level.pg.sql", "r6_by_set.pg.sql"),
         cypher: forms!("r6.cypher"),
         dql: forms!("r6.dql", "r6_by_recurse.dql"),
+        sqlite: forms!("r6.sqlite.sql", "r6_by_level.sqlite.sql", "r6_by_set.sqlite.sql"),
+        mongo_lists: named!("r6", "r6 by $graphLookup"),
+        mongo_follows: named!("r6"),
     },
     Read {
         name: "r7",
@@ -104,6 +130,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r7.pg.sql"),
         cypher: forms!("r7.cypher", "r7_named_last.cypher"),
         dql: forms!("r7.dql", "r7_by_paths.dql"),
+        sqlite: forms!("r7.sqlite.sql"),
+        mongo_lists: named!("r7", "r7 counted here"),
+        mongo_follows: named!("r7", "r7 by the server"),
     },
     Read {
         name: "r8",
@@ -114,6 +143,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r8.pg.sql"),
         cypher: forms!("r8.cypher", "r8_by_list.cypher"),
         dql: forms!("r8.dql"),
+        sqlite: forms!("r8.sqlite.sql", "r8_by_in.sqlite.sql", "r8_in_order.sqlite.sql"),
+        mongo_lists: named!("r8", "r8 counted here"),
+        mongo_follows: named!("r8"),
     },
     Read {
         name: "r9",
@@ -124,6 +156,9 @@ pub static READS: [Read; 9] = [
         postgres: forms!("r9.pg.sql", "r9_from_both_ends.pg.sql"),
         cypher: forms!("r9.cypher", "r9_by_shortest_1.cypher"),
         dql: forms!("r9.dql", "r9_from_both_ends.dql"),
+        sqlite: forms!("r9.sqlite.sql", "r9_from_both_ends.sqlite.sql"),
+        mongo_lists: named!("r9"),
+        mongo_follows: named!("r9"),
     },
 ];
 
