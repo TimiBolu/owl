@@ -207,7 +207,8 @@ Every query is in [queries/](../apps/graphbench/queries), but for MongoDB's, in
 `mongo.rs`, and Owl's changes of 100, in
 [writes.rs](../apps/graphbench/src/writes.rs). Owl, PostgreSQL, Neo4j and
 MongoDB are asked over their own binary protocols and Dgraph over gRPC. Owl's
-changes of 100 people go as one script over HTTP, for want of a statement.
+changes of 100 people are 100 statements sent and committed together. For the
+tables here they went as one script over HTTP.
 
 To do it again, with the machine left alone for about an hour and a quarter:
 
@@ -320,6 +321,12 @@ writes makes a commit, and a flush, of each: 3,400 rows a second in the plan's
 step 5, where one commit made 40,000. An application that writes an order and its lines
 has to use HTTP instead. Beside it, OQL has no statement that gives many rows a
 different value each, as PostgreSQL's `UPDATE .. FROM` and Cypher's `UNWIND` do.
+
+*Done since:* a new message, `EXEC_TRANSACTION`, runs several prepared statements
+and commits them together or not at all. The benchmark now changes 100 people with
+it, where it sent a script over HTTP. On 13,000 people, in three turns each, that
+went from 63,040 to 82,281 rows a second (31%). The tables above are from before.
+The statement that gives many rows a different value each is still to be made.
 
 **3. Many writers at once.** At 64 clients who only write, Owl makes 32,319 commits a
 second and PostgreSQL 35,259. Owl spends less processor time on each, 153 µs

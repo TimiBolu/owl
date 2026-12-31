@@ -10,6 +10,13 @@
 //!   0x04 EXEC_BATCH_READ  [count: u16]([stmt_id: u32][n_params: u16][param...])*
 //!   0x05 EXEC_WRITE       [stmt_id: u32][n_params: u16][param...]
 //!   0x06 EXEC_BATCH_WRITE [count: u16]([stmt_id: u32][n_params: u16][param...])*
+//!   0x07 EXEC_TRANSACTION [count: u16]([stmt_id: u32][n_params: u16][param...])*
+//!
+//! EXEC_BATCH_WRITE commits each statement as it runs, so one that fails
+//! leaves those before it done. EXEC_TRANSACTION commits them together or not
+//! at all, and each sees what those before it wrote. When another client
+//! changed one of its rows first, the server runs the whole of it again. It is
+//! answered with OK, and its rows are not sent back.
 //!
 //! Response Opcodes:
 //!   0x80 OK               []
@@ -39,6 +46,7 @@ const OP_EXEC_READ: u8 = 0x03;
 const OP_EXEC_BATCH_READ: u8 = 0x04;
 const OP_EXEC_WRITE: u8 = 0x05;
 const OP_EXEC_BATCH_WRITE: u8 = 0x06;
+const OP_EXEC_TRANSACTION: u8 = 0x07;
 
 const RESP_OK: u8 = 0x80;
 const RESP_ERR: u8 = 0x81;
@@ -143,6 +151,20 @@ fn decode_params(buf: &[u8], pos: &mut usize) -> Result<HashMap<String, Value>, 
         params.insert(format!("p{}", i + 1), val);
     }
     Ok(params)
+}
+
+/// The statements of a batch, each with its parameters in place.
+fn bind_batch(stmts: &[OQLQuery], body: &[u8]) -> Result<Vec<OQLQuery>, String> {
+    let mut pos = 0usize;
+    let count = read_u16_le(body, &mut pos).ok_or("missing batch count")?;
+    let mut bound = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let id = read_u32_le(body, &mut pos).ok_or("missing stmt_id in batch")?;
+        let parsed = stmts.get(id as usize).ok_or("unknown stmt_id in batch")?;
+        let params = decode_params(body, &mut pos)?;
+        bound.push(bind_parameters(parsed, &params).map_err(|error| error.to_string())?);
+    }
+    Ok(bound)
 }
 
 fn write_frame<W: Write>(w: &mut W, op: u8, body: &[u8]) -> io::Result<()> {
@@ -262,68 +284,43 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
             }
 
             OP_EXEC_BATCH_READ => {
-                let mut pos = 0usize;
-                let Some(count) = read_u16_le(body, &mut pos) else {
-                    write_err(&mut writer, "missing batch count")?;
-                    continue;
+                let bound_reads = match bind_batch(&stmts, body) {
+                    Ok(bound) => bound,
+                    Err(e) => {
+                        write_err(&mut writer, &e)?;
+                        continue;
+                    }
                 };
                 let executor = server.executor();
                 out_buf.clear();
-                out_buf.extend_from_slice(&count.to_le_bytes());
+                out_buf.extend_from_slice(&(bound_reads.len() as u16).to_le_bytes());
                 let mut err_msg: Option<String> = None;
                 let mut item_json: Vec<u8> = Vec::with_capacity(256);
 
-                let mut bound_reads: Vec<OQLQuery> = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    let Some(stmt_id) = read_u32_le(body, &mut pos) else {
-                        err_msg = Some("missing stmt_id in batch".to_string());
-                        break;
-                    };
-                    let Some(parsed) = stmts.get(stmt_id as usize) else {
-                        err_msg = Some("unknown stmt_id in batch".to_string());
-                        break;
-                    };
-                    let params = match decode_params(body, &mut pos) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            err_msg = Some(e);
-                            break;
-                        }
-                    };
-                    match bind_parameters(parsed, &params) {
-                        Ok(b) => bound_reads.push(b),
-                        Err(e) => {
-                            err_msg = Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                if err_msg.is_none() {
-                    let store = server.store.get();
-                    let ((), floor) = store.track_reads(|| {
-                        let _reading = store.bind_read_only();
-                        for b in &bound_reads {
-                            match owl_db::with_budget(budget, || executor.execute_query(b)) {
-                                Ok(rows) => {
-                                    item_json.clear();
-                                    if let Err(e) = write_rows(&executor, &rows, &mut item_json) {
-                                        err_msg = Some(e.message);
-                                        break;
-                                    }
-                                    out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
-                                    out_buf.extend_from_slice(&item_json);
-                                }
-                                Err(e) => {
-                                    err_msg = Some(crate::Failure::of_statement(e, &executor).message);
+                let store = server.store.get();
+                let ((), floor) = store.track_reads(|| {
+                    let _reading = store.bind_read_only();
+                    for b in &bound_reads {
+                        match owl_db::with_budget(budget, || executor.execute_query(b)) {
+                            Ok(rows) => {
+                                item_json.clear();
+                                if let Err(e) = write_rows(&executor, &rows, &mut item_json) {
+                                    err_msg = Some(e.message);
                                     break;
                                 }
+                                out_buf.extend_from_slice(&(item_json.len() as u32).to_le_bytes());
+                                out_buf.extend_from_slice(&item_json);
+                            }
+                            Err(e) => {
+                                err_msg = Some(crate::Failure::of_statement(e, &executor).message);
+                                break;
                             }
                         }
-                    });
-                    if err_msg.is_none() {
-                        if let Err(e) = server.waited_for(&store, floor) {
-                            err_msg = Some(e.message);
-                        }
+                    }
+                });
+                if err_msg.is_none() {
+                    if let Err(e) = server.waited_for(&store, floor) {
+                        err_msg = Some(e.message);
                     }
                 }
                 if let Some(e) = err_msg {
@@ -370,50 +367,33 @@ fn handle_conn(stream: TcpStream, server: Server) -> io::Result<()> {
                 }
             }
 
-            OP_EXEC_BATCH_WRITE => {
-                let mut pos = 0usize;
-                let Some(count) = read_u16_le(body, &mut pos) else {
-                    write_err(&mut writer, "missing batch count")?;
-                    continue;
-                };
-                let mut bound_batch: Vec<OQLQuery> = Vec::with_capacity(count as usize);
-                let mut parse_err: Option<String> = None;
-                for _ in 0..count {
-                    let Some(stmt_id) = read_u32_le(body, &mut pos) else {
-                        parse_err = Some("missing stmt_id in write batch".to_string());
-                        break;
-                    };
-                    let Some(parsed) = stmts.get(stmt_id as usize) else {
-                        parse_err = Some("unknown stmt_id in write batch".to_string());
-                        break;
-                    };
-                    let params = match decode_params(body, &mut pos) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            parse_err = Some(e);
-                            break;
-                        }
-                    };
-                    match bind_parameters(parsed, &params) {
-                        Ok(b) => bound_batch.push(b),
-                        Err(e) => {
-                            parse_err = Some(e.to_string());
-                            break;
-                        }
+            OP_EXEC_BATCH_WRITE | OP_EXEC_TRANSACTION => {
+                let bound_batch = match bind_batch(&stmts, body) {
+                    Ok(bound) => bound,
+                    Err(e) => {
+                        write_err(&mut writer, &e)?;
+                        continue;
                     }
-                }
-                if let Some(e) = parse_err {
-                    write_err(&mut writer, &e)?;
-                    continue;
-                }
+                };
                 let executor = server.executor();
-                let res = server.within(None, || {
-                    for b in &bound_batch {
-                        let _ = owl_db::with_budget(budget, || executor.execute_query(b))
-                            .map_err(|e| crate::Failure::of_statement(e, &executor))?;
+                let run = || {
+                    for (at, b) in bound_batch.iter().enumerate() {
+                        owl_db::with_budget(budget, || executor.execute_query(b)).map_err(|e| {
+                            let mut failure = crate::Failure::of_statement(e, &executor);
+                            if op == OP_EXEC_TRANSACTION {
+                                failure.message =
+                                    format!("statement {} of {}: {}", at + 1, bound_batch.len(), failure.message);
+                            }
+                            failure
+                        })?;
                     }
                     Ok(())
-                });
+                };
+                let res = if op == OP_EXEC_TRANSACTION {
+                    server.as_one_commit(run).and_then(|()| server.settled())
+                } else {
+                    run()
+                };
                 match res {
                     Ok(()) => write_frame(&mut writer, RESP_OK, &[])?,
                     Err(e) => write_err(&mut writer, &e.message)?,

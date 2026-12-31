@@ -1192,28 +1192,35 @@ impl Server {
         if let Some(answer) = self.kept(&key, &asked)? {
             return Ok((answer, true));
         }
+        let answer = self.as_one_commit(|| {
+            let answer = work()?;
+            self.keep(&key, &asked, &answer)?;
+            Ok(answer)
+        })?;
+        Ok((answer, false))
+    }
+
+    /// Run `work` in a transaction of the server's own and commit it: all
+    /// that it wrote is kept, or none.
+    ///
+    /// A commit that loses to another is the server's to run again, as
+    /// often as it loses: what is sent as one request is never answered
+    /// with a conflict. Each loss is another commit made, so of any number
+    /// of writers to one document one gets through each time.
+    fn as_one_commit<T>(&self, work: impl Fn() -> Result<T, Failure>) -> Result<T, Failure> {
         let store = self.store.get();
-        // The transaction is the server's own, so a commit that loses to
-        // another is the server's to run again, as often as it loses: a
-        // statement sent alone is never answered with a conflict, with a
-        // key or without. Each loss is another commit made, so of any
-        // number of writers to one document one gets through each time.
         loop {
             let id = store.begin_transaction()?;
-            let outcome = store.bind_transaction(id).map_err(Failure::from).and_then(|_bound| {
-                let answer = work()?;
-                self.keep(&key, &asked, &answer)?;
-                Ok(answer)
-            });
-            let answer = match outcome {
-                Ok(answer) => answer,
+            let outcome = store.bind_transaction(id).map_err(Failure::from).and_then(|_bound| work());
+            let done = match outcome {
+                Ok(done) => done,
                 Err(failure) => {
                     let _ = store.rollback_transaction(id);
                     return Err(failure);
                 }
             };
             match store.commit_transaction(id) {
-                Ok(()) => return Ok((answer, false)),
+                Ok(()) => return Ok(done),
                 Err(error) if error.is_transaction_conflict() => continue,
                 // What is refused only at the commit, such as a value
                 // that must be unique, is the statement's failure all

@@ -439,9 +439,9 @@ pub fn run(settings: &Settings) -> Result<()> {
         match system {
             "owl" => {
                 let server = OwlServer::load(folder.path(), &graph)?;
-                let (binary, http) = server.addresses();
+                let address = server.address();
                 servers.push(Box::new(server));
-                add("Owl", Box::new(move || Ok(Box::new(OwlClient::connect(binary, &http)?) as _)));
+                add("Owl", Box::new(move || Ok(Box::new(OwlClient::connect(address)?) as _)));
             }
             "postgres" => {
                 servers.push(Box::new(PostgresServer::load(&graph)?));

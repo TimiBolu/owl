@@ -100,9 +100,9 @@ impl OwlServer {
         Ok(Self { client, statements, server })
     }
 
-    /// Where it answers its binary protocol, and HTTP.
-    pub fn addresses(&self) -> (std::net::SocketAddr, String) {
-        (self.server.binary, self.server.http.clone())
+    /// Where it answers its binary protocol.
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.server.binary
     }
 
     fn send(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Vec<u8>> {

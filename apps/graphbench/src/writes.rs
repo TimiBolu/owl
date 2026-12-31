@@ -58,12 +58,10 @@ pub struct OwlClient {
     /// The statements that follow and unfollow so many at once, made when
     /// first needed.
     many: [Option<(usize, u32)>; 2],
-    runtime: tokio::runtime::Runtime,
-    http: owl_client::Client,
 }
 
 impl OwlClient {
-    pub fn connect(address: SocketAddr, http: &str) -> Result<Self> {
+    pub fn connect(address: SocketAddr) -> Result<Self> {
         let stream = TcpStream::connect(address)?;
         stream.set_nodelay(true)?;
         let mut binary = Binary(stream);
@@ -76,35 +74,39 @@ impl OwlClient {
             include_str!("../queries/rename.oql"),
         ];
         let writes = writes.iter().map(|oql| binary.prepare(oql)).collect::<Result<_>>()?;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let http = owl_client::Client::builder(http).build();
-        Ok(Self { binary, reads, writes, many: [None; 2], runtime, http })
+        Ok(Self { binary, reads, writes, many: [None; 2] })
     }
 
-    /// Many changes as one commit. The binary protocol's batch is a commit
-    /// for each of its statements, so follows are made and ended by one
-    /// statement. Names are a script: OQL has no statement that gives many
-    /// rows a different value each.
+    /// Many changes as one commit. Follows are made and ended by one
+    /// statement. OQL has none that gives many rows a different value each,
+    /// so names are a statement each, sent and committed together.
     fn write_many(&mut self, changes: &[Change]) -> Result<()> {
-        let mut script = String::from("transaction {\n");
+        if let Change::Rename { .. } = changes[0] {
+            let ids: Vec<String> = changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Rename { person, .. } => Some(owl_id(*person)),
+                    _ => None,
+                })
+                .collect();
+            let names = changes.iter().filter_map(|change| match change {
+                Change::Rename { name, .. } => Some(name),
+                _ => None,
+            });
+            let rename = self.writes[changes[0].kind()];
+            let statements: Vec<_> = ids
+                .iter()
+                .zip(names)
+                .map(|(id, name)| (rename, vec![Param::Text(id), Param::Text(name)]))
+                .collect();
+            return self.binary.write_together(&statements);
+        }
         let mut follows = Vec::new();
         for change in changes {
-            match change {
-                Change::Follow { follower, followed, .. } | Change::Unfollow { follower, followed } => {
-                    let (follower, followed) = (owl_id(*follower), owl_id(*followed));
-                    follows.push((format!("{follower}>{followed}"), follower, followed));
-                }
-                Change::Rename { person, name } => writeln!(
-                    script,
-                    "people.where {{ .id == \"{}\" }}.update {{ name: \"{name}\" }}",
-                    owl_id(*person)
-                )?,
+            if let Change::Follow { follower, followed, .. } | Change::Unfollow { follower, followed } = change {
+                let (follower, followed) = (owl_id(*follower), owl_id(*followed));
+                follows.push((format!("{follower}>{followed}"), follower, followed));
             }
-        }
-        if follows.is_empty() {
-            script.push('}');
-            self.runtime.block_on(self.http.script(&script))?;
-            return Ok(());
         }
         let kind = changes[0].kind();
         let statement = match self.many[kind] {

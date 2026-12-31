@@ -130,6 +130,15 @@ impl Binary {
         self.ask(0x05, &body).map(|_| ())
     }
 
+    /// Run several statements that write, as one commit.
+    pub fn write_together(&mut self, statements: &[(u32, Vec<Param>)]) -> Result<()> {
+        let mut body = u16::try_from(statements.len())?.to_le_bytes().to_vec();
+        for (statement, params) in statements {
+            put_statement(&mut body, *statement, params);
+        }
+        self.ask(0x07, &body).map(|_| ())
+    }
+
     fn run(&mut self, statement: u32) -> Result<Vec<Json>> {
         let mut body = statement.to_le_bytes().to_vec();
         body.extend_from_slice(&0u16.to_le_bytes());
