@@ -3,8 +3,9 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: steps 1 to 6 are done, in `apps/graphbench`. Step 7, the report, is
-left.
+Status: all seven steps are done, in `apps/graphbench`. [The report](GRAPH_BENCHMARK.md)
+has the figures to go by, all from one run. Those below are of each step as it
+was done.
 
 ## What it has to answer
 

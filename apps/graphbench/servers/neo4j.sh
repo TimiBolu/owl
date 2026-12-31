@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # neo4j.sh start|stop: Neo4j Community from target/bench, on 127.0.0.1:57687,
 # with a new and empty database each time it starts.
+# It does not watch its own files, for which the machine may have no watches left.
 set -euo pipefail
 bench=$(cd "$(dirname "$0")/../../../target/bench" && pwd)
 export JAVA_HOME=$bench/java NEO4J_HOME=$bench/neo4j NEO4J_CONF=$bench/neo4j-run/conf
@@ -21,6 +22,7 @@ server.bolt.listen_address=127.0.0.1:57687
 server.http.enabled=false
 dbms.security.auth_enabled=false
 dbms.usage_report.enabled=false
+db.filewatcher.enabled=false
 server.fleet_discovery.enabled=false
 dbms.fleet_manager.enabled=false
 server.memory.heap.initial_size=6g

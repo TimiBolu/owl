@@ -1,0 +1,335 @@
+50000 people, 500000 follows
+📋 Schema definition: people
+📋 Schema definition: follows
+
+📊 Summary: 2/2 statements executed successfully
+   - 2 schemas
+   - 0 bindings
+   - 0 queries
+   - 0 functions
+   - 0 transactions
+Owl loaded in 11.6 s
+PostgreSQL loaded in 1.4 s
+SQLite loaded in 1.1 s
+MongoDB lists loaded in 1.8 s
+MongoDB follows loaded in 3.0 s
+WARNING: Using incubator modules: jdk.incubator.vector
+Neo4j loaded in 23.6 s
+Dgraph loaded in 34.0 s
+
+r1 one person by id: alike for 40 askings, 40 rows
+r2 the ten newest they follow: alike for 40 askings, 305 rows
+r3 how many follow them: alike for 40 askings, 40 rows
+r4 people within two hops: alike for 40 askings, 40 rows
+r5 people within three hops: alike for 40 askings, 40 rows
+r6 people within four hops: alike for 40 askings, 40 rows
+r7 whom those they follow follow most: alike for 40 askings, 397 rows
+r8 follows among those they follow: alike for 40 askings, 40 rows
+r9 the shortest path to another: alike for 40 askings, 37 rows
+
+Owl warm after 5 passes and 20 s: 0.181 ms on average at first, 0.154 at last
+PostgreSQL warm after 5 passes and 41 s: 0.881 ms on average at first, 0.860 at last
+SQLite warm after 4 passes and 44 s: 0.890 ms on average at first, 0.865 at last
+MongoDB lists warm after 4 passes and 37 s: 0.923 ms on average at first, 0.922 at last
+MongoDB follows warm after 4 passes and 42 s: 1.379 ms on average at first, 1.357 at last
+Neo4j warm after 7 passes and 42 s: 1.207 ms on average at first, 0.439 at last
+Dgraph warm after 12 passes and 123 s: 8.037 ms on average at first, 5.584 at last
+
+milliseconds, the median of each round's median, and the lowest and highest
+
+about people of few follows
+r1 one person by id
+    Owl         r1.oql                                    0.017  (0.017 to 0.018)
+    PostgreSQL  r1.pg.sql                                 0.021  (0.021 to 0.022)
+    SQLite      r1.sqlite.sql                             0.001  (0.001 to 0.002)
+    MongoDB lists r1                                        0.049  (0.047 to 0.050)
+    MongoDB follows r1                                        0.049  (0.047 to 0.052)
+    Neo4j       r1.cypher                                 0.097  (0.092 to 0.104)
+    Dgraph      r1.dql                                    0.371  (0.357 to 0.388)
+    Dgraph      r1.dql                       relaxed      0.200  (0.198 to 0.218)
+r2 the ten newest they follow
+    Owl         r2.oql                                    0.033  (0.033 to 0.035)
+    Owl         r2_from_follows.oql                       0.024  (0.024 to 0.025)
+    PostgreSQL  r2.pg.sql                                 0.033  (0.032 to 0.034)
+    SQLite      r2.sqlite.sql                             0.010  (0.010 to 0.011)
+    MongoDB lists r2                                        0.061  (0.061 to 0.062)
+    MongoDB lists r2 by the server                          0.287  (0.269 to 0.300)
+    MongoDB follows r2                                        0.184  (0.175 to 0.224)
+    MongoDB follows r2 by the server                          0.296  (0.272 to 0.302)
+    Neo4j       r2.cypher                                 0.111  (0.109 to 0.118)
+    Neo4j       r2_named_last.cypher                      0.114  (0.112 to 0.119)
+    Neo4j       r2_from_index.cypher                      0.129  (0.127 to 0.136)
+    Dgraph      r2.dql                                    0.449  (0.439 to 0.461)
+    Dgraph      r2.dql                       relaxed      0.276  (0.267 to 0.281)
+r3 how many follow them
+    Owl         r3.oql                                    0.021  (0.018 to 0.022)
+    Owl         r3_from_follows.oql                       0.025  (0.025 to 0.028)
+    PostgreSQL  r3.pg.sql                                 0.024  (0.023 to 0.024)
+    SQLite      r3.sqlite.sql                             0.004  (0.004 to 0.004)
+    MongoDB lists r3                                        0.059  (0.058 to 0.066)
+    MongoDB follows r3                                        0.056  (0.055 to 0.057)
+    Neo4j       r3.cypher                                 0.089  (0.086 to 0.107)
+    Neo4j       r3_by_match.cypher                        0.094  (0.091 to 0.125)
+    Dgraph      r3.dql                                    0.377  (0.357 to 0.384)
+    Dgraph      r3.dql                       relaxed      0.198  (0.197 to 0.211)
+r4 people within two hops
+    Owl         r4.oql                                    0.033  (0.028 to 0.036)
+    PostgreSQL  r4.pg.sql                                 0.064  (0.063 to 0.064)
+    PostgreSQL  r4_by_level.pg.sql                        0.059  (0.057 to 0.060)
+    PostgreSQL  r4_by_set.pg.sql                          0.050  (0.049 to 0.052)
+    SQLite      r4.sqlite.sql                             0.049  (0.047 to 0.051)
+    SQLite      r4_by_level.sqlite.sql                    0.038  (0.037 to 0.038)
+    SQLite      r4_by_set.sqlite.sql                      0.023  (0.023 to 0.023)
+    MongoDB lists r4                                        0.160  (0.157 to 0.163)
+    MongoDB lists r4 by $graphLookup                        0.235  (0.234 to 0.238)
+    MongoDB follows r4                                        0.342  (0.290 to 0.357)
+    MongoDB follows r4 by $graphLookup                        0.402  (0.398 to 0.410)
+    Neo4j       r4.cypher                                 0.117  (0.111 to 0.127)
+    Neo4j       r4_by_level.cypher                        0.137  (0.133 to 0.146)
+    Dgraph      r4.dql                                    0.520  (0.512 to 0.546)
+    Dgraph      r4.dql                       relaxed      0.348  (0.346 to 0.350)
+    Dgraph      r4_by_recurse.dql                         0.580  (0.567 to 0.590)
+    Dgraph      r4_by_recurse.dql            relaxed      0.400  (0.400 to 0.414)
+r5 people within three hops
+    Owl         r5.oql                                    0.095  (0.095 to 0.128)
+    PostgreSQL  r5.pg.sql                                 0.286  (0.271 to 0.321)
+    PostgreSQL  r5_by_level.pg.sql                        0.292  (0.259 to 0.322)
+    PostgreSQL  r5_by_set.pg.sql                          0.191  (0.184 to 0.192)
+    SQLite      r5.sqlite.sql                             0.288  (0.286 to 0.306)
+    SQLite      r5_by_level.sqlite.sql                   20.741  (20.392 to 21.491)
+    SQLite      r5_by_set.sqlite.sql                      0.129  (0.127 to 0.139)
+    MongoDB lists r5                                        0.421  (0.408 to 0.479)
+    MongoDB lists r5 by $graphLookup                        0.606  (0.576 to 0.638)
+    MongoDB follows r5                                        0.852  (0.815 to 0.866)
+    MongoDB follows r5 by $graphLookup                        1.527  (1.521 to 1.619)
+    Neo4j       r5.cypher                                 0.218  (0.214 to 0.220)
+    Dgraph      r5.dql                                    1.189  (1.170 to 1.194)
+    Dgraph      r5.dql                       relaxed      1.015  (0.995 to 1.015)
+    Dgraph      r5_by_recurse.dql                         1.402  (1.376 to 1.408)
+    Dgraph      r5_by_recurse.dql            relaxed      1.186  (1.140 to 1.266)
+r6 people within four hops
+    Owl         r6.oql                                    0.709  (0.687 to 0.718)
+    PostgreSQL  r6.pg.sql                                 1.936  (1.889 to 1.962)
+    PostgreSQL  r6_by_level.pg.sql                        1.835  (1.821 to 1.855)
+    PostgreSQL  r6_by_set.pg.sql                          1.492  (1.391 to 1.505)
+    SQLite      r6.sqlite.sql                             3.470  (3.346 to 3.509)
+    SQLite      r6_by_level.sqlite.sql                   43.439  (42.704 to 48.303)
+    SQLite      r6_by_set.sqlite.sql                      1.402  (1.330 to 1.513)
+    MongoDB lists r6                                        2.159  (2.091 to 2.343)
+    MongoDB lists r6 by $graphLookup                        3.249  (3.129 to 3.333)
+    MongoDB follows r6                                        4.194  (4.012 to 4.392)
+    Neo4j       r6.cypher                                 0.952  (0.940 to 1.010)
+    Dgraph      r6.dql                                    6.074  (5.812 to 6.660)
+    Dgraph      r6.dql                       relaxed      5.996  (5.823 to 6.571)
+    Dgraph      r6_by_recurse.dql                         8.399  (7.995 to 8.494)
+    Dgraph      r6_by_recurse.dql            relaxed      7.681  (7.609 to 7.878)
+r7 whom those they follow follow most
+    Owl         r7.oql                                    0.098  (0.093 to 0.113)
+    Owl         r7_named_last.oql                         0.090  (0.084 to 0.090)
+    PostgreSQL  r7.pg.sql                                 0.056  (0.055 to 0.056)
+    SQLite      r7.sqlite.sql                             0.029  (0.029 to 0.029)
+    MongoDB lists r7                                        0.283  (0.282 to 0.284)
+    MongoDB lists r7 counted here                           0.182  (0.169 to 0.217)
+    MongoDB follows r7                                        0.355  (0.355 to 0.405)
+    MongoDB follows r7 by the server                          0.527  (0.520 to 0.531)
+    Neo4j       r7.cypher                                 0.165  (0.154 to 0.168)
+    Neo4j       r7_named_last.cypher                      0.150  (0.149 to 0.180)
+    Dgraph      r7.dql                                    7.960  (7.806 to 10.497)
+    Dgraph      r7.dql                       relaxed      8.057  (7.709 to 8.483)
+    Dgraph      r7_by_paths.dql                           0.663  (0.658 to 0.681)
+    Dgraph      r7_by_paths.dql              relaxed      0.481  (0.473 to 0.493)
+r8 follows among those they follow
+    Owl         r8.oql                                    0.042  (0.042 to 0.047)
+    Owl         r8_by_exists.oql                          0.098  (0.090 to 0.102)
+    PostgreSQL  r8.pg.sql                                 0.042  (0.040 to 0.042)
+    SQLite      r8.sqlite.sql                             0.021  (0.021 to 0.022)
+    SQLite      r8_by_in.sqlite.sql                       0.111  (0.109 to 0.118)
+    SQLite      r8_in_order.sqlite.sql                    0.022  (0.022 to 0.022)
+    MongoDB lists r8                                        0.245  (0.233 to 0.266)
+    MongoDB lists r8 counted here                           0.163  (0.163 to 0.179)
+    MongoDB follows r8                                        0.362  (0.322 to 0.671)
+    Neo4j       r8.cypher                                 0.459  (0.412 to 0.621)
+    Neo4j       r8_by_list.cypher                         0.156  (0.115 to 0.164)
+    Dgraph      r8.dql                                    0.552  (0.525 to 0.585)
+    Dgraph      r8.dql                       relaxed      0.352  (0.345 to 0.376)
+r9 the shortest path to another
+    Owl         r9.oql                                    0.180  (0.177 to 0.262)
+    PostgreSQL  r9.pg.sql                                27.309  (26.870 to 27.609)
+    PostgreSQL  r9_from_both_ends.pg.sql                  0.577  (0.563 to 0.577)
+    SQLite      r9.sqlite.sql                            80.845  (80.252 to 81.938)
+    SQLite      r9_from_both_ends.sqlite.sql              0.587  (0.579 to 0.604)
+    MongoDB lists r9                                        0.841  (0.816 to 0.957)
+    MongoDB follows r9                                        1.508  (1.420 to 1.569)
+    Neo4j       r9.cypher                                 0.272  (0.237 to 0.277)
+    Neo4j       r9_by_shortest_1.cypher                   0.256  (0.237 to 0.312)
+    Dgraph      r9.dql                                  100.532  (96.550 to 105.186)
+    Dgraph      r9.dql                       relaxed    109.736  (103.727 to 128.356)
+    Dgraph      r9_from_both_ends.dql                     3.304  (3.076 to 3.569)
+    Dgraph      r9_from_both_ends.dql        relaxed      1.727  (1.641 to 2.114)
+
+about people of many follows
+r1 one person by id
+    Owl         r1.oql                                    0.017  (0.016 to 0.019)
+    PostgreSQL  r1.pg.sql                                 0.022  (0.021 to 0.023)
+    SQLite      r1.sqlite.sql                             0.002  (0.002 to 0.002)
+    MongoDB lists r1                                        0.059  (0.059 to 0.101)
+    MongoDB follows r1                                        0.053  (0.052 to 0.065)
+    Neo4j       r1.cypher                                 0.106  (0.094 to 0.107)
+    Dgraph      r1.dql                                    0.378  (0.377 to 0.384)
+    Dgraph      r1.dql                       relaxed      0.201  (0.199 to 0.203)
+r2 the ten newest they follow
+    Owl         r2.oql                                    0.037  (0.036 to 0.039)
+    Owl         r2_from_follows.oql                       0.029  (0.029 to 0.030)
+    PostgreSQL  r2.pg.sql                                 0.042  (0.042 to 0.043)
+    SQLite      r2.sqlite.sql                             0.012  (0.012 to 0.012)
+    MongoDB lists r2                                        0.090  (0.087 to 0.099)
+    MongoDB lists r2 by the server                          0.442  (0.437 to 0.442)
+    MongoDB follows r2                                        0.183  (0.182 to 0.188)
+    MongoDB follows r2 by the server                          0.375  (0.371 to 0.399)
+    Neo4j       r2.cypher                                 2.415  (2.351 to 2.438)
+    Neo4j       r2_named_last.cypher                      2.448  (2.385 to 2.546)
+    Neo4j       r2_from_index.cypher                      0.136  (0.133 to 0.149)
+    Dgraph      r2.dql                                    0.855  (0.833 to 1.028)
+    Dgraph      r2.dql                       relaxed      0.643  (0.617 to 0.660)
+r3 how many follow them
+    Owl         r3.oql                                    0.023  (0.023 to 0.027)
+    Owl         r3_from_follows.oql                       0.647  (0.631 to 0.706)
+    PostgreSQL  r3.pg.sql                                 0.062  (0.061 to 0.063)
+    SQLite      r3.sqlite.sql                             0.021  (0.020 to 0.021)
+    MongoDB lists r3                                        0.188  (0.180 to 0.203)
+    MongoDB follows r3                                        0.145  (0.140 to 0.157)
+    Neo4j       r3.cypher                                 0.097  (0.092 to 0.097)
+    Neo4j       r3_by_match.cypher                        0.201  (0.196 to 0.208)
+    Dgraph      r3.dql                                    0.587  (0.581 to 0.598)
+    Dgraph      r3.dql                       relaxed      0.435  (0.421 to 0.531)
+r4 people within two hops
+    Owl         r4.oql                                    0.718  (0.709 to 0.746)
+    PostgreSQL  r4.pg.sql                                 2.069  (1.960 to 2.202)
+    PostgreSQL  r4_by_level.pg.sql                        1.770  (1.729 to 1.882)
+    PostgreSQL  r4_by_set.pg.sql                          1.282  (1.277 to 1.309)
+    SQLite      r4.sqlite.sql                             3.504  (3.501 to 3.565)
+    SQLite      r4_by_level.sqlite.sql                    2.077  (2.037 to 2.140)
+    SQLite      r4_by_set.sqlite.sql                      1.230  (1.224 to 1.298)
+    MongoDB lists r4                                        1.859  (1.836 to 1.981)
+    MongoDB lists r4 by $graphLookup                        3.234  (3.195 to 3.992)
+    MongoDB follows r4                                        3.629  (3.488 to 3.718)
+    MongoDB follows r4 by $graphLookup                       11.346  (11.290 to 11.542)
+    Neo4j       r4.cypher                                 0.943  (0.942 to 0.945)
+    Neo4j       r4_by_level.cypher                        1.665  (1.577 to 1.763)
+    Dgraph      r4.dql                                    5.583  (5.528 to 5.975)
+    Dgraph      r4.dql                       relaxed      6.284  (5.623 to 6.342)
+    Dgraph      r4_by_recurse.dql                         7.845  (7.784 to 7.958)
+    Dgraph      r4_by_recurse.dql            relaxed      7.190  (6.987 to 7.348)
+r5 people within three hops
+    Owl         r5.oql                                    5.747  (5.430 to 7.171)
+    PostgreSQL  r5.pg.sql                                19.098  (14.774 to 20.899)
+    PostgreSQL  r5_by_level.pg.sql                       12.876  (12.488 to 20.562)
+    PostgreSQL  r5_by_set.pg.sql                         10.127  (10.120 to 12.920)
+    SQLite      r5.sqlite.sql                            25.045  (23.714 to 37.333)
+    SQLite      r5_by_level.sqlite.sql                   33.192  (32.971 to 36.597)
+    SQLite      r5_by_set.sqlite.sql                     10.954  (10.851 to 12.771)
+    MongoDB lists r5                                       11.516  (11.200 to 13.401)
+    MongoDB lists r5 by $graphLookup                       28.597  (27.500 to 31.672)
+    MongoDB follows r5                                       28.853  (26.691 to 30.539)
+    MongoDB follows r5 by $graphLookup                      110.109  (109.897 to 121.992)
+    Neo4j       r5.cypher                                 5.426  (4.907 to 5.678)
+    Dgraph      r5.dql                                   22.557  (21.742 to 22.745)
+    Dgraph      r5.dql                       relaxed     22.521  (21.262 to 23.441)
+    Dgraph      r5_by_recurse.dql                        31.683  (31.589 to 32.872)
+    Dgraph      r5_by_recurse.dql            relaxed     33.929  (31.969 to 35.980)
+r6 people within four hops
+    Owl         r6.oql                                   25.601  (24.672 to 28.874)
+    PostgreSQL  r6.pg.sql                                68.789  (67.765 to 71.284)
+    PostgreSQL  r6_by_level.pg.sql                       61.102  (60.922 to 61.195)
+    PostgreSQL  r6_by_set.pg.sql                         52.358  (52.081 to 52.934)
+    SQLite      r6.sqlite.sql                           104.762  (104.742 to 105.416)
+    SQLite      r6_by_level.sqlite.sql                   97.272  (96.054 to 97.651)
+    SQLite      r6_by_set.sqlite.sql                     56.056  (55.907 to 58.722)
+    MongoDB lists r6                                       52.803  (50.897 to 54.461)
+    MongoDB lists r6 by $graphLookup                      243.778  (241.626 to 457.017)
+    MongoDB follows r6                                      125.220  (120.143 to 130.473)
+    Neo4j       r6.cypher                                20.654  (20.177 to 24.953)
+    Dgraph      r6.dql                                   95.161  (92.060 to 95.785)
+    Dgraph      r6.dql                       relaxed     97.203  (96.709 to 97.371)
+    Dgraph      r6_by_recurse.dql                       140.405  (134.512 to 150.436)
+    Dgraph      r6_by_recurse.dql            relaxed    141.836  (125.258 to 142.030)
+r7 whom those they follow follow most
+    Owl         r7.oql                                    0.714  (0.702 to 0.735)
+    Owl         r7_named_last.oql                         0.695  (0.679 to 0.721)
+    PostgreSQL  r7.pg.sql                                 1.573  (1.545 to 1.611)
+    SQLite      r7.sqlite.sql                             1.453  (1.404 to 1.466)
+    MongoDB lists r7                                        3.436  (3.416 to 3.510)
+    MongoDB lists r7 counted here                           2.005  (1.929 to 2.091)
+    MongoDB follows r7                                        4.305  (4.103 to 4.516)
+    MongoDB follows r7 by the server                         17.316  (16.929 to 20.203)
+    Neo4j       r7.cypher                                 2.381  (2.221 to 2.696)
+    Neo4j       r7_named_last.cypher                      2.227  (2.157 to 3.628)
+    Dgraph      r7.dql                                   74.361  (67.950 to 75.182)
+    Dgraph      r7.dql                       relaxed     75.402  (70.151 to 77.972)
+    Dgraph      r7_by_paths.dql                           9.569  (7.948 to 9.695)
+    Dgraph      r7_by_paths.dql              relaxed      7.317  (7.096 to 7.791)
+r8 follows among those they follow
+    Owl         r8.oql                                    0.942  (0.931 to 0.993)
+    Owl         r8_by_exists.oql                          4.571  (4.510 to 4.644)
+    PostgreSQL  r8.pg.sql                                 0.985  (0.917 to 1.026)
+    SQLite      r8.sqlite.sql                            39.471  (38.874 to 41.085)
+    SQLite      r8_by_in.sqlite.sql                       7.961  (7.657 to 8.117)
+    SQLite      r8_in_order.sqlite.sql                    1.153  (1.100 to 1.187)
+    MongoDB lists r8                                       12.290  (12.018 to 12.359)
+    MongoDB lists r8 counted here                           1.824  (1.732 to 2.649)
+    MongoDB follows r8                                        5.197  (5.169 to 5.485)
+    Neo4j       r8.cypher                                16.733  (16.690 to 17.188)
+    Neo4j       r8_by_list.cypher                         1.340  (1.311 to 1.399)
+    Dgraph      r8.dql                                    6.165  (6.122 to 6.440)
+    Dgraph      r8.dql                       relaxed      6.812  (6.296 to 6.968)
+r9 the shortest path to another
+    Owl         r9.oql                                    0.216  (0.213 to 0.269)
+    PostgreSQL  r9.pg.sql                                29.067  (28.801 to 29.453)
+    PostgreSQL  r9_from_both_ends.pg.sql                 14.792  (14.341 to 15.981)
+    SQLite      r9.sqlite.sql                           104.393  (94.744 to 106.733)
+    SQLite      r9_from_both_ends.sqlite.sql             22.269  (22.116 to 22.313)
+    MongoDB lists r9                                        0.579  (0.575 to 0.641)
+    MongoDB follows r9                                        1.133  (1.093 to 1.355)
+    Neo4j       r9.cypher                                 0.285  (0.276 to 0.286)
+    Neo4j       r9_by_shortest_1.cypher                   0.283  (0.264 to 0.338)
+    Dgraph      r9.dql                                  131.050  (130.094 to 164.643)
+    Dgraph      r9.dql                       relaxed    122.593  (120.724 to 125.107)
+    Dgraph      r9_from_both_ends.dql                    23.729  (23.149 to 24.053)
+    Dgraph      r9_from_both_ends.dql        relaxed     23.576  (23.321 to 24.598)
+
+the faster form of each, none of them relaxed
+
+| people of few follows | Owl | PostgreSQL | SQLite | MongoDB lists | MongoDB follows | Neo4j | Dgraph |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| r1 one person by id | 0.017 | 0.021 | 0.001 | 0.049 | 0.049 | 0.097 | 0.371 |
+| r2 the ten newest they follow | 0.024 | 0.033 | 0.010 | 0.061 | 0.184 | 0.111 | 0.449 |
+| r3 how many follow them | 0.021 | 0.024 | 0.004 | 0.059 | 0.056 | 0.089 | 0.377 |
+| r4 people within two hops | 0.033 | 0.050 | 0.023 | 0.160 | 0.342 | 0.117 | 0.520 |
+| r5 people within three hops | 0.095 | 0.191 | 0.129 | 0.421 | 0.852 | 0.218 | 1.189 |
+| r6 people within four hops | 0.709 | 1.492 | 1.402 | 2.159 | 4.194 | 0.952 | 6.074 |
+| r7 whom those they follow follow most | 0.090 | 0.056 | 0.029 | 0.182 | 0.355 | 0.150 | 0.663 |
+| r8 follows among those they follow | 0.042 | 0.042 | 0.021 | 0.163 | 0.362 | 0.156 | 0.552 |
+| r9 the shortest path to another | 0.180 | 0.577 | 0.587 | 0.841 | 1.508 | 0.256 | 3.304 |
+
+| people of many follows | Owl | PostgreSQL | SQLite | MongoDB lists | MongoDB follows | Neo4j | Dgraph |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| r1 one person by id | 0.017 | 0.022 | 0.002 | 0.059 | 0.053 | 0.106 | 0.378 |
+| r2 the ten newest they follow | 0.029 | 0.042 | 0.012 | 0.090 | 0.183 | 0.136 | 0.855 |
+| r3 how many follow them | 0.023 | 0.062 | 0.021 | 0.188 | 0.145 | 0.097 | 0.587 |
+| r4 people within two hops | 0.718 | 1.282 | 1.230 | 1.859 | 3.629 | 0.943 | 5.583 |
+| r5 people within three hops | 5.747 | 10.127 | 10.954 | 11.516 | 28.853 | 5.426 | 22.557 |
+| r6 people within four hops | 25.601 | 52.358 | 56.056 | 52.803 | 125.220 | 20.654 | 95.161 |
+| r7 whom those they follow follow most | 0.695 | 1.573 | 1.453 | 2.005 | 4.305 | 2.227 | 9.569 |
+| r8 follows among those they follow | 0.942 | 0.985 | 1.153 | 1.824 | 5.197 | 1.340 | 6.165 |
+| r9 the shortest path to another | 0.216 | 14.792 | 22.269 | 0.579 | 1.133 | 0.283 | 23.729 |
+
+Owl         fastest core at 3.60 GHz, 2.80 to 4.30
+PostgreSQL  fastest core at 3.70 GHz, 2.00 to 3.91
+SQLite      fastest core at 3.80 GHz, 2.90 to 4.00
+MongoDB lists fastest core at 3.70 GHz, 2.70 to 4.10
+MongoDB follows fastest core at 3.70 GHz, 2.60 to 4.18
+Neo4j       fastest core at 3.50 GHz, 2.70 to 3.80
+Dgraph      fastest core at 3.10 GHz, 2.00 to 3.60
+tail: OS file watch limit reached. about ["/dev/null"]
+tail: OS file watch limit reached. about ["/dev/null"]
+tail: OS file watch limit reached. about ["/dev/null"]

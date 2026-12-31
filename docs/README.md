@@ -28,6 +28,7 @@ Welcome to the Owl Database documentation! This directory contains comprehensive
 - **[Historical Storage Migration](OWL_STORAGE_ENGINE_MIGRATION.md)** - Compatibility status of removed prototype formats
 - **[Performance Tuning](OPERATIONS.md#performance-tuning)** - Optimization techniques
 - **[Capacity Planning](OPERATIONS.md#capacity-planning)** - Scaling strategies
+- **[Graph Benchmark](GRAPH_BENCHMARK.md)** - Following relationships beside PostgreSQL, SQLite, MongoDB, Neo4j and Dgraph
 
 ## Quick Links
 

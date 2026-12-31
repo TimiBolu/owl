@@ -1,5 +1,6 @@
-//! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first six steps.
+//! Owl beside graph databases and databases that join. What it found is in
+//! `docs/GRAPH_BENCHMARK.md`, and how it came about in
+//! `docs/GRAPH_BENCHMARK_PLAN.md`.
 
 mod bolt;
 mod compare;

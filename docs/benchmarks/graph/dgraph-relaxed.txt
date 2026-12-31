@@ -1,0 +1,51 @@
+50000 people, 500000 follows
+dgraph loaded in 12.2 s
+Dgraph relaxed holds what it was told once loaded: 500000 follows
+Dgraph relaxed read through in 12 s
+Dgraph relaxed warm after 4 passes and 22 s: 6218 requests a second on average at first, 4047 at last
+Dgraph relaxed holds what it was told once warm: 511195 follows
+round 1 done
+round 2 done
+round 3 done
+
+                                                 rows/s       (low to high)  read ms      p99   2 hops write ms      p99   cpu µs flush/w   KiB/w  again
+follow             1 Dgraph relaxed                1132      (1057 to 1246)        -        -        -    0.848    1.509   2750.6    0.00     0.2   0.00
+
+unfollow           1 Dgraph relaxed                 923        (880 to 934)        -        -        -    0.992    2.498   3754.1    0.01     0.7   0.00
+
+change a person    1 Dgraph relaxed                1129      (1092 to 1357)        -        -        -    0.820    1.477   2270.9    0.00     0.7   0.00
+
+follow, 100        1 Dgraph relaxed               35587    (33887 to 37564)        -        -        -    2.771    4.199     80.9    0.00     0.0   0.00
+
+unfollow, 100      1 Dgraph relaxed               14836    (14567 to 18414)        -        -        -    6.281   12.903    167.5    0.01     0.2   0.00
+
+change, 100        1 Dgraph relaxed               40699    (36654 to 47582)        -        -        -    2.428    2.956     50.9    0.00     0.0   0.00
+
+reads              1 Dgraph relaxed                2421      (2389 to 2519)    0.377    0.983    0.560        -        -   1106.9       -       -      -
+
+reads              8 Dgraph relaxed                8489      (7987 to 8909)    0.823    2.959    1.165        -        -    891.2       -       -      -
+
+reads             64 Dgraph relaxed                9898     (9662 to 10066)    5.136   26.406    5.575        -        -    807.3       -       -      -
+
+0.2% writes        1 Dgraph relaxed                2772      (2743 to 2935)    0.325    0.852    0.491    0.874    1.108    773.7    0.07    30.9   0.00
+
+0.2% writes        8 Dgraph relaxed                8502      (8295 to 8561)    0.804    3.333    1.119    2.574    6.569    894.4    0.00     0.0   0.00
+
+0.2% writes       64 Dgraph relaxed                9910     (9485 to 10767)    5.302   22.455    5.716   18.269   56.325    801.8    0.00     0.0   0.00
+
+31% writes         1 Dgraph relaxed                1909      (1708 to 2045)    0.365    0.990    0.531    0.769    1.334   1259.5    0.00     0.0   0.00
+
+31% writes         8 Dgraph relaxed                6500      (5516 to 7150)    0.714    2.074    1.025    2.087    4.340   1066.9    0.00     0.0   0.00
+
+31% writes        64 Dgraph relaxed                8447      (8039 to 8776)    1.719    8.351    2.146   18.055   41.672    935.3    0.00     0.1   0.00
+
+writes             1 Dgraph relaxed                1192      (1187 to 1213)        -        -        -    0.793    1.528   2245.6    0.00     0.3   0.00
+
+writes             8 Dgraph relaxed                3981      (3875 to 4225)        -        -        -    1.797    6.524   1529.0    0.00     0.1   0.00
+
+writes            64 Dgraph relaxed                6382      (6025 to 6912)        -        -        -    9.150   19.044   1142.7    0.00     0.1   0.00
+
+Dgraph relaxed           fastest core at 2.70 GHz
+Dgraph relaxed holds what it was told at the end: 509857 follows
+tail: OS file watch limit reached. about ["/dev/null"]
+tail: OS file watch limit reached. about ["/dev/null"]
