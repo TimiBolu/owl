@@ -774,6 +774,19 @@ impl BTreeIndex {
         Ok(removed)
     }
 
+    /// Take out everything under the keys that begin with `prefix`.
+    pub(crate) fn delete_prefix(&self, prefix: [u8; 8]) -> Result<(), String> {
+        let end = u64::from_be_bytes(prefix)
+            .checked_add(1)
+            .map_or(Bound::Unbounded, |next| Bound::Excluded(next.to_be_bytes().to_vec()));
+        let (entries, _) =
+            self.range_entry_page(Bound::Included(prefix.to_vec()), end, None, None, false)?;
+        for (key, value) in entries {
+            self.delete_key(&key, value)?;
+        }
+        Ok(())
+    }
+
     pub fn range_keys(&self, start: &[u8], end: &[u8]) -> Result<Vec<ObjRef>, String> {
         if start > end {
             return Ok(Vec::new());

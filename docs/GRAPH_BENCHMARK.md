@@ -303,8 +303,14 @@ thread that answers the client, for 100 rows to a commit:
   with the server before it, follows rose from 41,106 to 45,460 rows a second,
   and unfollows from 49,597 to 52,648. Changes, commits of one row and
   mixed loads stayed as they were. The tables above are from before.
-- **The index of references is kept by the committing thread**, while other indexes
-  are handed to helper threads.
+- **The index of references was kept by the committing thread**, while other
+  indexes were handed to helper threads.
+
+  *Done since:* it is handed over too. Helpers now take work 64 changes at a time
+  and leave when there is none, where they used to wait for more. On a smaller
+  graph of 13,000 people, in two turns each with the server before it, follows
+  rose from 50,159 to 53,049 rows a second and unfollows from 61,727 to 71,884.
+  Changes, commits of one row and mixed loads stayed level.
 - **The rows written are always sent back**, whether or not the client wants them.
 - **Changing 100 people** spends 25% of its time reading the script's text, which
   is the next.

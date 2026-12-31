@@ -7907,6 +7907,7 @@ impl RustStore {
                             Some(&document),
                             object_ref,
                             batch_lsn,
+                            index_work,
                         )?;
                     }
                     keep_vector_indexes(state, &document.schema, object_ref, Some(&document), batch_lsn);
@@ -7969,8 +7970,9 @@ impl RustStore {
                             None,
                             object_ref,
                             batch_lsn,
+                            index_work,
                         )?;
-                        remove_reverse_reference_target(state, object_ref)?;
+                        remove_reverse_reference_target(state, object_ref, index_work)?;
                     }
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
                     state.unsynced.wrote(batch_lsn, object_ref, &schema, &id);
@@ -16939,6 +16941,7 @@ fn update_reverse_reference_index(
     current: Option<&Document>,
     source: ObjRef,
     lsn: u64,
+    index_work: &mut IndexWork,
 ) -> OQLResult<()> {
     let (previous, current) = (
         previous.map(|document| changed_reverse_keys(document, current)).unwrap_or_default(),
@@ -16950,39 +16953,23 @@ fn update_reverse_reference_index(
             state.unsynced.retargeted(lsn, ObjRef::new(u64::from_be_bytes(packed)));
         }
     }
-    for key in previous.difference(&current) {
-        state
-            .reverse_reference_index
-            .delete_key(key, source)
-            .map_err(|error| OQLError::storage_error(&error, None))?;
-    }
-    for key in current.difference(&previous) {
-        state
-            .reverse_reference_index
-            .insert_key(key.clone(), source, false)
-            .map_err(|error| OQLError::storage_error(&error, None))?;
-    }
-    Ok(())
+    let removed = previous.iter().filter(|key| !current.contains(*key)).cloned();
+    let added = current.iter().filter(|key| !previous.contains(*key)).cloned();
+    index_work
+        .refile(&state.reverse_reference_index, source, removed, added)
+        .map_err(|error| OQLError::storage_error(&error, None))
 }
 
-fn remove_reverse_reference_target(state: &State, target: ObjRef) -> OQLResult<()> {
-    let start = target.packed().to_be_bytes().to_vec();
-    let end = target
-        .packed()
-        .checked_add(1)
-        .map(|next| Bound::Excluded(next.to_be_bytes().to_vec()))
-        .unwrap_or(Bound::Unbounded);
-    let (entries, _) = state
-        .reverse_reference_index
-        .range_entry_page(Bound::Included(start), end, None, None, false)
-        .map_err(|error| OQLError::storage_error(&error, None))?;
-    for (key, source) in entries {
-        state
-            .reverse_reference_index
-            .delete_key(&key, source)
-            .map_err(|error| OQLError::storage_error(&error, None))?;
-    }
-    Ok(())
+/// A deleted row is referred to by nothing. A reverse key starts with the
+/// reference it is filed under.
+fn remove_reverse_reference_target(
+    state: &State,
+    target: ObjRef,
+    index_work: &mut IndexWork,
+) -> OQLResult<()> {
+    index_work
+        .clear(&state.reverse_reference_index, target.packed().to_be_bytes())
+        .map_err(|error| OQLError::storage_error(&error, None))
 }
 
 fn resolve_reference_targets_from_state(

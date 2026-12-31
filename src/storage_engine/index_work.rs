@@ -1,40 +1,57 @@
 //! Changing indexes beside the rows.
 //!
 //! About half of what applying a commit takes is moving its rows in the
-//! indexes, and no index needs anything of another or of the rows. So while
-//! the thread that applies a group of commits puts their rows in place, it
-//! leaves the index work, index by index and in the order of the commits,
-//! for helper threads to do at the same time. It holds the state for
-//! writing until all of it is done, so no reader sees an index and the rows
-//! apart. What no helper has begun by then it does itself: a machine with
-//! no thread to spare loses next to nothing.
+//! indexes, the index of references among them, and no index needs anything
+//! of another or of the rows. So while the thread that applies a group of
+//! commits puts their rows in place, it leaves the index work, index by
+//! index and in the order of the commits, for helper threads to do at the
+//! same time. It holds the state for writing until all of it is done, so no
+//! reader sees an index and the rows apart.
+//!
+//! The work is handed over some moves at a time. A helper does what there is
+//! and turns to something else: one that waited for more would keep a core
+//! from the clients. What is too little to hand over, or no helper has begun
+//! by the end, the applying thread does itself.
 
 use super::commit_trace::{self, Part};
 use super::{BTreeIndex, ObjRef};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-/// Groups that write fewer rows than this are not worth waking a helper.
-const LEAST_ROWS: usize = 4;
+/// Moves in one index that are worth waking a helper for.
+const HANDED_OVER: usize = 64;
 const MOST_HELPERS: usize = 2;
 
 enum Move {
     Remove(Vec<u8>, ObjRef),
     Insert(Vec<u8>, ObjRef, bool),
+    /// Whatever is under a key that begins with these bytes.
+    Clear([u8; 8]),
 }
 
-/// What is to be done to one index, by whichever thread claims it.
+impl Move {
+    fn make(self, index: &BTreeIndex) -> Result<(), String> {
+        match self {
+            Self::Remove(key, row) => index.delete_key(&key, row).map(|_| ()),
+            Self::Insert(key, row, unique) => index.insert_key(key, row, unique),
+            Self::Clear(prefix) => index.delete_prefix(prefix),
+        }
+    }
+}
+
+/// What is to be done to one index, by one thread at a time.
 struct Lane {
     index: Arc<BTreeIndex>,
-    moves: Mutex<Vec<Move>>,
-    /// Nothing more will be put in `moves`.
-    closed: AtomicBool,
-    claimed: AtomicBool,
-    outcome: Mutex<Result<(), String>>,
-    /// Set last, by the thread that claimed it, however its work ended.
-    done: AtomicBool,
+    queue: Mutex<Queue>,
+}
+
+struct Queue {
+    moves: Vec<Move>,
+    /// A thread is making them, and will not stop while there are any.
+    running: bool,
+    /// The first failure. Nothing is done to the index after one.
+    outcome: Result<(), String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -45,48 +62,50 @@ impl Lane {
     fn new(index: Arc<BTreeIndex>) -> Self {
         Self {
             index,
-            moves: Mutex::default(),
-            closed: AtomicBool::new(false),
-            claimed: AtomicBool::new(false),
-            outcome: Mutex::new(Ok(())),
-            done: AtomicBool::new(false),
+            queue: Mutex::new(Queue { moves: Vec::new(), running: false, outcome: Ok(()) }),
         }
     }
 
-    /// Do the lane's work to its end, unless another thread has begun it.
-    fn run_if_unclaimed(&self) {
-        if self.claimed.swap(true, Ordering::AcqRel) {
+    /// Add to the moves. Whether a thread has yet to be found for them.
+    fn put(&self, moves: &mut Vec<Move>) -> bool {
+        let mut queue = lock(&self.queue);
+        queue.moves.append(moves);
+        !queue.running
+    }
+
+    /// Make every move there is, unless another thread is at it.
+    fn run(&self) {
+        let mut queue = lock(&self.queue);
+        if queue.running {
             return;
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.run()))
-            .unwrap_or_else(|_| Err("a change to an index panicked".to_string()));
-        *lock(&self.outcome) = outcome;
-        self.done.store(true, Ordering::Release);
-    }
-
-    fn run(&self) -> Result<(), String> {
-        let mut pause = Pause::default();
-        loop {
-            // Asked before the moves are taken: any put in before the lane
-            // closed are then among them.
-            let closed = self.closed.load(Ordering::Acquire);
-            let moves = std::mem::take(&mut *lock(&self.moves));
-            if moves.is_empty() {
-                if closed {
-                    return Ok(());
-                }
-                pause.wait();
+        queue.running = true;
+        while !queue.moves.is_empty() {
+            let moves = std::mem::take(&mut queue.moves);
+            if queue.outcome.is_err() {
                 continue;
             }
-            pause = Pause::default();
-            for step in moves {
-                match step {
-                    Move::Remove(key, row) => {
-                        self.index.delete_key(&key, row)?;
-                    }
-                    Move::Insert(key, row, unique) => self.index.insert_key(key, row, unique)?,
-                }
+            drop(queue);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                moves.into_iter().try_for_each(|step| step.make(&self.index))
+            }))
+            .unwrap_or_else(|_| Err("a change to an index panicked".to_string()));
+            queue = lock(&self.queue);
+            queue.outcome = outcome;
+        }
+        queue.running = false;
+    }
+
+    /// Return once no thread is at it, with how it went.
+    fn finished(&self) -> Result<(), String> {
+        let mut pause = Pause::default();
+        loop {
+            let mut queue = lock(&self.queue);
+            if !queue.running {
+                return std::mem::replace(&mut queue.outcome, Ok(()));
             }
+            drop(queue);
+            pause.wait();
         }
     }
 }
@@ -163,7 +182,7 @@ impl Helpers {
                     }
                 }
             };
-            lane.run_if_unclaimed();
+            lane.run();
         }
     }
 
@@ -173,8 +192,8 @@ impl Helpers {
     }
 
     /// Take back what nobody began, which is not work any more.
-    fn withdraw(&self, lanes: &[Arc<Lane>]) {
-        lock(&self.offered).retain(|offered| !lanes.iter().any(|lane| Arc::ptr_eq(lane, offered)));
+    fn withdraw(&self, lanes: &[(Arc<Lane>, Vec<Move>)]) {
+        lock(&self.offered).retain(|offered| !lanes.iter().any(|(lane, _)| Arc::ptr_eq(lane, offered)));
     }
 }
 
@@ -183,7 +202,8 @@ impl Helpers {
 #[derive(Default)]
 pub(super) struct IndexWork {
     helpers: Option<&'static Helpers>,
-    lanes: Vec<Arc<Lane>>,
+    /// Each index with work, and the moves not handed over yet.
+    lanes: Vec<(Arc<Lane>, Vec<Move>)>,
 }
 
 impl IndexWork {
@@ -195,7 +215,7 @@ impl IndexWork {
     /// The work of commits that write `rows` rows. Nothing else may read or
     /// change the indexes until it is finished.
     pub(super) fn of(rows: usize) -> Self {
-        if rows < LEAST_ROWS {
+        if rows < HANDED_OVER {
             return Self::inline();
         }
         Self::with(Helpers::get())
@@ -214,28 +234,50 @@ impl IndexWork {
         new: Option<Vec<u8>>,
         unique: bool,
     ) -> Result<(), String> {
-        let Some(helpers) = self.helpers else {
-            if let Some(key) = old {
-                index.delete_key(&key, row)?;
-            }
-            if let Some(key) = new {
-                index.insert_key(key, row, unique)?;
-            }
+        let removed = old.map(|key| Move::Remove(key, row));
+        let added = new.map(|key| Move::Insert(key, row, unique));
+        self.make(index, removed.into_iter().chain(added))
+    }
+
+    /// Take `row` from under each of the keys `old` in an index that is not
+    /// unique, and put it under each of `new`.
+    pub(super) fn refile(
+        &mut self,
+        index: &Arc<BTreeIndex>,
+        row: ObjRef,
+        old: impl Iterator<Item = Vec<u8>>,
+        new: impl Iterator<Item = Vec<u8>>,
+    ) -> Result<(), String> {
+        let removed = old.map(|key| Move::Remove(key, row));
+        self.make(index, removed.chain(new.map(|key| Move::Insert(key, row, false))))
+    }
+
+    /// Empty an index of every key that begins with `prefix`.
+    pub(super) fn clear(&mut self, index: &Arc<BTreeIndex>, prefix: [u8; 8]) -> Result<(), String> {
+        self.make(index, std::iter::once(Move::Clear(prefix)))
+    }
+
+    fn make(&mut self, index: &Arc<BTreeIndex>, steps: impl Iterator<Item = Move>) -> Result<(), String> {
+        let mut steps = steps.peekable();
+        if steps.peek().is_none() {
             return Ok(());
+        }
+        let Some(helpers) = self.helpers else {
+            return steps.try_for_each(|step| step.make(index));
         };
         // A collection has a few indexes, so they are looked through.
-        let at = match self.lanes.iter().position(|lane| Arc::ptr_eq(&lane.index, index)) {
+        let at = match self.lanes.iter().position(|(lane, _)| Arc::ptr_eq(&lane.index, index)) {
             Some(at) => at,
             None => {
-                let lane = Arc::new(Lane::new(index.clone()));
-                helpers.offer(lane.clone());
-                self.lanes.push(lane);
+                self.lanes.push((Arc::new(Lane::new(index.clone())), Vec::new()));
                 self.lanes.len() - 1
             }
         };
-        let mut moves = lock(&self.lanes[at].moves);
-        moves.extend(old.map(|key| Move::Remove(key, row)));
-        moves.extend(new.map(|key| Move::Insert(key, row, unique)));
+        let (lane, waiting) = &mut self.lanes[at];
+        waiting.extend(steps);
+        if waiting.len() >= HANDED_OVER && lane.put(waiting) {
+            helpers.offer(lane.clone());
+        }
         Ok(())
     }
 
@@ -243,44 +285,34 @@ impl IndexWork {
     /// begun on.
     pub(super) fn finish(mut self) -> Result<(), String> {
         let waited = commit_trace::now();
-        let lanes = self.close();
-        for lane in &lanes {
-            lane.run_if_unclaimed();
+        for (lane, waiting) in &mut self.lanes {
+            lane.put(waiting);
+        }
+        for (lane, _) in &self.lanes {
+            lane.run();
         }
         let mut outcome = Ok(());
-        for lane in &lanes {
-            let mut pause = Pause::default();
-            while !lane.done.load(Ordering::Acquire) {
-                pause.wait();
-            }
-            outcome = outcome.and(std::mem::replace(&mut *lock(&lane.outcome), Ok(())));
+        for (lane, _) in &self.lanes {
+            outcome = outcome.and(lane.finished());
         }
         commit_trace::since(Part::ApplyHelpers, waited);
         outcome
     }
-
-    fn close(&mut self) -> Vec<Arc<Lane>> {
-        let lanes = std::mem::take(&mut self.lanes);
-        for lane in &lanes {
-            lane.closed.store(true, Ordering::Release);
-        }
-        if let (Some(helpers), false) = (self.helpers, lanes.is_empty()) {
-            helpers.withdraw(&lanes);
-        }
-        lanes
-    }
 }
 
-/// Applying failed part way: no helper is left waiting for more.
+/// What was offered is done by now, or applying failed part way.
 impl Drop for IndexWork {
     fn drop(&mut self) {
-        self.close();
+        if let (Some(helpers), false) = (self.helpers, self.lanes.is_empty()) {
+            helpers.withdraw(&self.lanes);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Bound;
 
     fn index() -> Arc<BTreeIndex> {
         Arc::new(BTreeIndex::create(16, 0).unwrap())
@@ -319,6 +351,39 @@ mod tests {
         }
     }
 
+    /// Refer rows to others under several keys each, now and then clearing
+    /// all that is under one, and return every entry left.
+    fn referred(mut work: IndexWork) -> Vec<(Vec<u8>, ObjRef)> {
+        let index = index();
+        let key = |target: u32, field: u8| {
+            let mut key = row(target).packed().to_be_bytes().to_vec();
+            key.push(field);
+            key
+        };
+        let mut held = vec![Vec::new(); 40];
+        for step in 0..4_000_u32 {
+            let number = step * 7 % 40;
+            let new = vec![key(step % 13, 0), key(step % 9, 1)];
+            let old = std::mem::replace(&mut held[number as usize], new.clone());
+            work.refile(&index, row(number), old.into_iter(), new.into_iter()).unwrap();
+            if step % 17 == 0 {
+                work.clear(&index, row(step % 13).packed().to_be_bytes()).unwrap();
+            }
+        }
+        work.finish().unwrap();
+        index.range_entry_page(Bound::Unbounded, Bound::Unbounded, None, None, false).unwrap().0
+    }
+
+    #[test]
+    fn helpers_refile_and_clear_in_the_order_asked() {
+        let inline = referred(IndexWork::inline());
+        assert!(inline.len() > 20);
+        let helpers = Helpers::start(2);
+        for _ in 0..20 {
+            assert_eq!(referred(IndexWork::with(helpers)), inline);
+        }
+    }
+
     #[test]
     fn work_no_helper_takes_is_done_by_who_asked_for_it() {
         // Said to be there, and never started.
@@ -345,17 +410,30 @@ mod tests {
     }
 
     #[test]
-    fn work_that_is_dropped_lets_its_helper_go() {
+    fn work_that_is_dropped_leaves_the_helpers_working() {
         let helpers = Helpers::start(1);
-        let mut work = IndexWork::with(helpers);
-        work.change(&index(), row(1), None, Some(vec![1]), false).unwrap();
-        let lane = work.lanes[0].clone();
-        while !lane.claimed.load(Ordering::Acquire) {
-            std::thread::yield_now();
+        for number in 0..50 {
+            let mut work = IndexWork::with(helpers);
+            let indexes = [index(), index()];
+            for step in 0..HANDED_OVER as u32 + number {
+                work.change(&indexes[0], row(step), None, Some(vec![1]), false).unwrap();
+                work.change(&indexes[1], row(step), None, Some(vec![2]), false).unwrap();
+            }
         }
-        drop(work);
-        while !lane.done.load(Ordering::Acquire) {
-            std::thread::yield_now();
+        assert_eq!(moved(IndexWork::with(helpers)), moved(IndexWork::inline()));
+        assert!(lock(&helpers.offered).is_empty());
+    }
+
+    #[test]
+    fn a_little_work_wakes_nobody() {
+        let helpers = Helpers::start(0);
+        let mut work = IndexWork { helpers: Some(helpers), lanes: Vec::new() };
+        let index = index();
+        for step in 1..HANDED_OVER as u32 {
+            work.change(&index, row(step), None, Some(vec![1]), false).unwrap();
         }
+        assert!(lock(&helpers.offered).is_empty());
+        work.finish().unwrap();
+        assert_eq!(index.search_key(&[1]).unwrap().len(), HANDED_OVER - 1);
     }
 }
