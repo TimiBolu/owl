@@ -1156,6 +1156,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
         let schema = self.schema_of(&query.collection)?;
         let reordered = Self::storage_filter_first(query, schema.as_deref());
         let query = reordered.as_ref().unwrap_or(query);
+        let listed = self.with_ids_listed(query)?;
+        let query = listed.as_ref().unwrap_or(query);
         if let Some(documents) = self.aggregate_from_columns(query, false)? {
             return Ok(documents);
         }
@@ -1200,6 +1202,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     rows
                 } else if let Some(prefiltered) = self.prefilter_documents_for_query(query)? {
                     prefiltered
+                } else if let Some((rows, applied)) = self.rows_of_listed_references(query)? {
+                    filters_applied = applied;
+                    rows
                 } else if let Some(rows) = self.rows_through_reference(query)? {
                     // Only rows that can pass the filter; it still runs.
                     rows
@@ -2885,7 +2890,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 let schema = self.schema_of(&sourced.collection)?;
                 let reordered = Self::storage_filter_first(sourced, schema.as_deref());
                 let sourced = reordered.as_ref().unwrap_or(sourced);
-                let by_id = Self::reads_by_id(sourced);
+                let given = self.ids_of_a_query(sourced)?.is_some();
+                let by_id = given || Self::reads_by_id(sourced);
                 let index_plan = self
                     .pipeline_prefix(sourced)?
                     .filter(|(plan, _)| !by_id && Self::contains_native_index_scan(&plan.root));
@@ -2902,6 +2908,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                                 (None, Some((_, _, ids))) => {
                                     format!("the rows of {} by the {} ids listed", query.collection, ids.len())
                                 }
+                                _ if given => format!("the rows of {} by the ids a query gives", query.collection),
                                 _ => format!("one row of {} by its id", query.collection),
                             },
                             query.operations.len(),
@@ -7359,6 +7366,274 @@ impl<S: DocumentStore> QueryExecutor<S> {
             Some(error) => Err(error),
             None => Ok(Some((rows, at + 1))),
         }
+    }
+
+    /// The conditions that must all hold for a row to pass the leading
+    /// filters, as written and in that order.
+    fn leading_conjuncts(query: &OQLQuery) -> Vec<&Condition> {
+        fn conjuncts<'a>(condition: &'a Condition, parts: &mut Vec<&'a Condition>) {
+            match condition {
+                Condition::And(left, right) => {
+                    conjuncts(left, parts);
+                    conjuncts(right, parts);
+                }
+                other => parts.push(other),
+            }
+        }
+        let mut parts = Vec::new();
+        for operation in &query.operations {
+            let Operation::Where(block) = operation else {
+                break;
+            };
+            conjuncts(&block.condition, &mut parts);
+        }
+        parts
+    }
+
+    /// Whether an expression is the rows of a query, or a field of them.
+    fn is_a_query(expression: &Expression) -> bool {
+        match expression {
+            Expression::ChainedAccess { base, .. } => Self::is_a_query(base),
+            Expression::QueryExpression { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// What the query `right` gives to look for an id among, when it is the
+    /// same for every row of `collection`. A query that fails is left to be
+    /// asked row by row: with no row to ask it for, it is no failure.
+    fn members_for_any(&self, collection: &str, right: &Expression) -> Option<Arc<Members>> {
+        let row = Document::new(collection.to_string(), Default::default());
+        let members = self.members_for(&row, right);
+        MANY_VALUED.with(|flag| flag.set(false));
+        members.ok().flatten()
+    }
+
+    /// The part of a leading filter that asks for the ids a query gives,
+    /// `.id in orders.where { .. }.customer`, and the query. `None` when the
+    /// ids are known without it, or it may differ from row to row.
+    fn ids_of_a_query<'a>(&self, query: &'a OQLQuery) -> OQLResult<Option<(&'a Condition, &'a Expression)>> {
+        if Self::reads_by_id(query) || Self::identified_id(query).is_some() {
+            return Ok(None);
+        }
+        for part in Self::leading_conjuncts(query) {
+            let Condition::Comparison {
+                left: Expression::FieldAccess(FieldAccess { path }),
+                operator: ComparisonOperator::In,
+                right,
+            } = part
+            else {
+                continue;
+            };
+            if path.len() != 1 || path[0] != "id" {
+                continue;
+            }
+            let mut under = right;
+            while let Expression::ChainedAccess { base, .. } = under {
+                under = base;
+            }
+            let Expression::QueryExpression { query: asked } = under else {
+                continue;
+            };
+            let row = Document::new(query.collection.clone(), Default::default());
+            if !asked.operations.iter().any(|operation| Self::operation_names(operation, &query.collection))
+                && self.materialize_query_with_scope(asked, &row).is_ok_and(|bound| bound == *asked)
+            {
+                return Ok(Some((part, right)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The query with the ids that another query gives written in its place,
+    /// so that they are looked up as any list of ids is. `None` when there
+    /// is no such query, or it gives something other than ids.
+    fn with_ids_listed(&self, query: &OQLQuery) -> OQLResult<Option<OQLQuery>> {
+        fn replaced(condition: &Condition, part: &Condition, list: &mut Option<Expression>) -> Condition {
+            match condition {
+                Condition::Comparison { left, operator, .. } if std::ptr::eq(condition, part) => Condition::Comparison {
+                    left: left.clone(),
+                    operator: operator.clone(),
+                    right: list.take().unwrap_or(Expression::ArrayLiteral(Vec::new())),
+                },
+                Condition::And(left, right) => Condition::And(
+                    Box::new(replaced(left, part, list)),
+                    Box::new(replaced(right, part, list)),
+                ),
+                other => other.clone(),
+            }
+        }
+        let Some((part, right)) = self.ids_of_a_query(query)? else {
+            return Ok(None);
+        };
+        // An id is looked for among ids, not among whole rows.
+        let Some(members) = self.members_for_any(&query.collection, right).filter(|members| !members.whole_rows)
+        else {
+            return Ok(None);
+        };
+        let ids = members.ids.iter().map(|id| Expression::Literal(Literal::String(id.clone())));
+        let mut list = Some(Expression::ArrayLiteral(ids.collect()));
+        let mut leading = true;
+        Ok(Some(OQLQuery {
+            operations: query
+                .operations
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Where(block) if leading => Operation::Where(crate::parser::WhereBlock {
+                        condition: replaced(&block.condition, part, &mut list),
+                    }),
+                    other => {
+                        leading = false;
+                        other.clone()
+                    }
+                })
+                .collect(),
+            ..query.clone()
+        }))
+    }
+
+    /// The rows whose reference a leading filter looks for in a list or
+    /// among the rows of a query, `.customer in ["a", "b"]`, found from the
+    /// rows referred to, and how many leading filters they have passed. They
+    /// come by id, as a scan gives them. `None` when so many refer to them
+    /// that reading every row costs less.
+    fn rows_of_listed_references(&self, query: &OQLQuery) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        /// `.customer == "a" || .customer in ["b"]`: the one field asked
+        /// about and the ids. A null may equal a reference to nothing, and
+        /// so is not among what can be looked up.
+        fn listed<'a>(condition: &'a Condition, field: &mut Option<&'a [String]>, ids: &mut Vec<&'a Literal>) -> bool {
+            let mut same = |path: &'a [String]| *field.get_or_insert(path) == path;
+            let mut add = |item: &'a Expression| match item {
+                Expression::Literal(literal @ (Literal::String(_) | Literal::Integer(_))) => {
+                    ids.push(literal);
+                    true
+                }
+                _ => false,
+            };
+            match condition {
+                Condition::Or(left, right) => listed(left, field, ids) && listed(right, field, ids),
+                Condition::Comparison {
+                    left: Expression::FieldAccess(access),
+                    operator: ComparisonOperator::In,
+                    right: Expression::ArrayLiteral(items),
+                } => same(&access.path) && items.iter().all(add),
+                Condition::Comparison { left, operator: ComparisonOperator::Equal, right } => match (left, right) {
+                    (Expression::FieldAccess(access), item) | (item, Expression::FieldAccess(access)) => {
+                        same(&access.path) && add(item)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        // `None` too for a transaction with writes of its own.
+        let Some(total) = self.store.collection_len(&query.collection)? else {
+            return Ok(None);
+        };
+        let Some(schema) = self.schema_of(&query.collection)? else {
+            return Ok(None);
+        };
+        let plain = |mut declared: Option<&FieldType>| {
+            while let Some(FieldType::Optional(inner)) = declared {
+                declared = Some(inner);
+            }
+            declared.cloned()
+        };
+        let parts = Self::leading_conjuncts(query);
+        for part in &parts {
+            let (path, literals, asked) = match part {
+                Condition::Comparison {
+                    left: Expression::FieldAccess(access),
+                    operator: ComparisonOperator::In,
+                    right,
+                } if Self::is_a_query(right) => (&access.path[..], Vec::new(), Some(right)),
+                _ => {
+                    let (mut field, mut ids) = (None, Vec::new());
+                    match (listed(part, &mut field, &mut ids), field) {
+                        (true, Some(path)) => (path, ids, None),
+                        _ => continue,
+                    }
+                }
+            };
+            // `.customer` or `.customer.id`, one reference in each row.
+            let (field, by_field) = match path {
+                [field] if field != "id" => (field, false),
+                [field, id] if field != "id" && id == "id" => (field, true),
+                _ => continue,
+            };
+            let Some(FieldType::Reference(reference)) = plain(schema.fields.get(field)) else {
+                continue;
+            };
+            let Some(target) = self.schema_of(&reference.target_schema)? else {
+                continue;
+            };
+            let text_ids = matches!(plain(target.fields.get("id")), Some(FieldType::String));
+            if by_field && !text_ids {
+                continue;
+            }
+            let mut ids: Vec<String> = match asked {
+                Some(right) => match self.members_for_any(&query.collection, right) {
+                    Some(members) if !members.nulls => members.ids.iter().cloned().collect(),
+                    _ => continue,
+                },
+                // A reference is compared as text, which no number equals.
+                None => literals
+                    .iter()
+                    .filter_map(|literal| match literal {
+                        Literal::String(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            ids.sort_unstable();
+            ids.dedup();
+            // Finding a row costs a few times what reading it in a scan
+            // does; but a scan goes through a written list for every row.
+            let worth = match asked {
+                Some(_) => total / 4,
+                None => (total / 4).saturating_mul(1 + ids.len() / 8),
+            };
+            // An index on a field compared beside it may leave fewer rows.
+            let compared = |part: &&Condition| match part {
+                Condition::Comparison { left: Expression::FieldAccess(access), right: Expression::Literal(_), .. } => {
+                    Some(access.path.join("."))
+                }
+                _ => None,
+            };
+            let compared: Vec<String> = parts.iter().filter_map(compared).collect();
+            let indexed = !compared.is_empty()
+                && self
+                    .store
+                    .list_scalar_indexes(Some(&query.collection))?
+                    .iter()
+                    .any(|index| index.fields.first().is_some_and(|first| compared.contains(first)));
+            let at_most = if indexed { worth.min(64) } else { worth.max(64) };
+            let Some(mut found) = self.store.rows_referring_to_any(
+                &reference.target_schema,
+                &ids,
+                &query.collection,
+                field,
+                at_most,
+            )?
+            else {
+                continue;
+            };
+            found.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            let mut rows = Vec::new();
+            'found: for row in found {
+                // Every row found refers to one of them.
+                for condition in parts.iter().filter(|other| !std::ptr::eq(**other, *part)) {
+                    if !self.evaluate_condition(&row, condition)? {
+                        continue 'found;
+                    }
+                }
+                rows.push(row.as_ref().clone());
+            }
+            let applied =
+                query.operations.iter().take_while(|operation| matches!(operation, Operation::Where(_))).count();
+            return Ok(Some((rows, applied)));
+        }
+        Ok(None)
     }
 
     /// The rows referring to one row, filtered, sorted, cut and shaped where
@@ -17778,6 +18053,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
             ids: read.iter().map(|row| row.id.clone()).collect(),
             rows: rows.into_iter().map(|row| (row, ())).collect(),
             whole_rows: false,
+            nulls: false,
         }))
     }
 
@@ -17823,10 +18099,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                 }
                 other => other.clone(),
             };
-            let Value::String(id) = id else {
-                return Ok(None);
-            };
-            members.ids.insert(id.to_string());
+            match id {
+                Value::String(id) => {
+                    members.ids.insert(id.to_string());
+                }
+                Value::Null => members.nulls = true,
+                _ => return Ok(None),
+            }
         }
         MEMBER_SETS_RUN.with(|run| run.set(run.get() + 1));
         Ok(Some(members))
@@ -22855,6 +23134,8 @@ struct Members {
     ids: HashSet<String>,
     /// Whether any is a row in full, which is its id to a reference only.
     whole_rows: bool,
+    /// Whether any is null, which a reference to nothing equals.
+    nulls: bool,
 }
 
 /// How many groups are kept of those `group` makes of rows by the row they

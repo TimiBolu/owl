@@ -266,7 +266,9 @@ literal syntax, and reads and writes are symmetric.
 | `&&`, `\|\|`, `!` with short-circuit | Works |
 | `a \|\| b` yields the first present, truthy operand | Works |
 | Membership `x in [..]` | Works |
-| Rows by a list of ids, `.id in ["a", "b"]`, `.id in $ids`, or `.id == "a" \|\| .id == "b"` | Works. Each id is looked up and no other row is read, all as they stood at one moment, for a read, an update or a delete, and with other conditions beside it. A list with a fraction in it, or ids given by a query, is compared with every row |
+| Rows by a list of ids, `.id in ["a", "b"]`, `.id in $ids`, or `.id == "a" \|\| .id == "b"` | Works. Each id is looked up and no other row is read, all as they stood at one moment, for a read, an update or a delete, and with other conditions beside it. A list with a fraction in it is compared with every row |
+| Rows by the ids a query gives, `.id in orders.where { .. }.customer` | Works. The query is asked once, and each id it gives is looked up. One that asks something else for each row, or gives whole rows or whole numbers, is compared with every row |
+| Rows by a list on a reference, `.customer in ["a", "b"]`, `.customer in customers.where { .. }`, or `.customer == "a" \|\| .customer == "b"` | Works. The rows are found from the rows they refer to, all as they stood at one moment. Every row is read instead when a large part of the collection refers to them, when `null` is among them, or in a transaction that has written |
 | `list contains x`, `text contains part` | Works |
 | `starts_with`, `ends_with` infix | Works |
 | Range `x between a and b`, `x not between a and b` | Works. Both ends are included. |

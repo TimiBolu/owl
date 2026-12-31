@@ -75,7 +75,7 @@ const QUERIES: &[(&str, &str)] = &[
     ("links.where { .cost > 2 && !(.to in links.where { .from == \"A\" }.to) }.select { id }", "m"),
     ("links.where { .to in links.where { .from == \"A\" }.via }.select { id }", "m"),
     ("nodes.where { .name in nodes.where { .boss == \"A\" }.name }.select { id }", "m"),
-    ("nodes.where { .id in links.where { .from == \"A\" }.to }.select { id }", ""),
+    ("nodes.where { .id in links.where { .from == \"A\" }.to }.select { id }", "m"),
     ("nodes.where { .rank in nodes.where { .boss == \"A\" }.rank }.select { id }", ""),
     ("nodes.where { .boss in nodes.where { .rank > nodes.rank } }.select { id }", ""),
 ];

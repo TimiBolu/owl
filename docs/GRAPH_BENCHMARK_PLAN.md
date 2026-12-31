@@ -491,12 +491,19 @@ A thousand ids take 1 ms. Unfollowing 100 to a commit is now one statement in
 the benchmark, and makes 48,920 rows a second where the script made 39,315.
 PostgreSQL makes 117,018. The other reads and writes take what they did.
 
-Two things like it still read every row, of 80,000 follows and 20,000 people:
+Two filters like it read every row as well, and no longer do. With 80,000
+follows and 20,000 people:
 
-- **Ids that a query gives**: `people.where { .id in follows.where { .follower
-  == "p1" }.followed }` takes 127 ms for ten people.
-- **A list on a reference**: `follows.where { .follower in ["p1", ..] }` takes
-  72 ms for ten people, where one with `==` takes 0.04.
+| ms | Before | Now |
+|---|---:|---:|
+| `people.where { .id in follows.where { .follower == "p1" }.followed }`, ten people | 127 | 0.05 |
+| `follows.where { .follower in ["p1", ..] }`, ten people and their 398 follows | 72 | 0.22 |
+
+The ids a query gives are asked for once and then looked up as a list is. A
+list on a reference is answered from the rows referred to, in one hold of the
+lock, so that a row a commit moves from one of them to another is seen once.
+Every row is still read when a large part of the collection refers to them, when
+`null` is in the list, and in a transaction that has written.
 
 ## Downloaded for step 1, with a yes
 

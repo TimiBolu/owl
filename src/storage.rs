@@ -1072,6 +1072,22 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The rows of `source` whose `field` refers to any of the documents
+    /// `ids` names, as they stood at one moment: a row that a commit points
+    /// from one of them to another is given once. `None` when there are more
+    /// than `at_most`, or the store cannot say, as for a transaction with
+    /// writes of its own. `field` holds one reference.
+    fn rows_referring_to_any(
+        &self,
+        _target_schema: &str,
+        _ids: &[DocumentId],
+        _source: &str,
+        _field: &str,
+        _at_most: usize,
+    ) -> OQLResult<Option<Vec<Arc<Document>>>> {
+        Ok(None)
+    }
+
     /// Show `visit` each row of `source` that refers to the target through
     /// `field`, in the order `scan_referencing_documents` gives them, where
     /// the store holds it: nothing is listed or copied. `false` when the

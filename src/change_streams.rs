@@ -529,6 +529,17 @@ impl<S: DocumentStore + Send + Sync + 'static> DocumentStore for ChangeTrackingS
         self.inner.get_document(schema, id)
     }
 
+    fn rows_referring_to_any(
+        &self,
+        target_schema: &str,
+        ids: &[DocumentId],
+        source: &str,
+        field: &str,
+        at_most: usize,
+    ) -> OQLResult<Option<Vec<Arc<Document>>>> {
+        self.inner.rows_referring_to_any(target_schema, ids, source, field, at_most)
+    }
+
     fn get_documents(&self, schema: &str, ids: &[DocumentId]) -> OQLResult<Vec<Document>> {
         self.inner.get_documents(schema, ids)
     }

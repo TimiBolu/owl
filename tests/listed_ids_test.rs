@@ -23,7 +23,7 @@ fn store() -> (TempDir, Arc<RustStore>, Executor) {
         &executor,
         r#"
         schema teams { id: String, name: String }
-        schema p { id: String, level: Integer, team: Ref(teams) as members, index(.level) }
+        schema p { id: String, level: Integer, team: Ref(teams) as members, boss: Ref(p)? as led, index(.level) }
         teams.insert [{ id: "x", name: "X" }, { id: "y", name: "Y" }]
         "#,
     );
@@ -33,6 +33,10 @@ fn store() -> (TempDir, Arc<RustStore>, Executor) {
         })
         .collect();
     script(&executor, &format!("p.insert [{}]", rows.join(", ")));
+    // Some have a boss and most have none.
+    for (boss, led) in [("07", "08"), ("07", "11"), ("04", "12"), ("04", "55"), ("20", "03")] {
+        script(&executor, &format!(r#"p.where {{ .id == "{led}" }}.update {{ boss: "{boss}" }}"#));
+    }
     (directory, store, executor)
 }
 
@@ -50,7 +54,7 @@ fn answer(executor: &Executor, query: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-const LISTS: [&str; 10] = [
+const LISTS: &[&str] = &[
     r#".id in ["07", "03", "55"]"#,
     r#".id in ["07", "07", "nobody", "03"]"#,
     r#".id in []"#,
@@ -61,6 +65,38 @@ const LISTS: [&str; 10] = [
     r#".id == "07" || .id == "03""#,
     r#""07" == .id || .id in ["11", "12"]"#,
     r#".id == "07" || .level == 3"#,
+    // Ids that a query gives.
+    r#".id in p.where { .level == 3 }.id"#,
+    r#".id in p.where { .level == 99 }.id"#,
+    r#".id in p.where { .level == 3 }"#,
+    r#".id in p.where { .level == 3 }.level"#,
+    r#".id in p.where { .team == "x" }.boss"#,
+    r#".id in p.where { .boss == "07" || .boss == "04" }.boss"#,
+    r#".id in p.boss"#,
+    r#".id in p.where { .level == 3 }.sort { .id desc }.limit(3).id"#,
+    r#".id in p.where { .level == 3 }.id || .id == "07""#,
+    r#".id in teams.id"#,
+    // Lists on a reference, and rows of a query.
+    r#".team in ["x"]"#,
+    r#".team in ["y", "x", "nobody"]"#,
+    r#".team in []"#,
+    r#".team in ["x", 7]"#,
+    r#".team.id in ["x"]"#,
+    r#".team == "x" || .team == "y""#,
+    r#""x" == .team || .team in ["nobody"]"#,
+    r#".team in teams.where { .name == "X" }"#,
+    r#".team in teams.where { .name == "X" }.id"#,
+    r#".team in teams.where { .name == "Z" }"#,
+    r#".boss in ["07", "04"]"#,
+    r#".boss in ["07", null]"#,
+    r#".boss == "07" || .boss == null"#,
+    r#".boss in p.boss"#,
+    r#".boss in p.where { .level == 0 }"#,
+    r#".boss in p.where { .boss == "20" }"#,
+    r#".boss.id in ["07", "20"]"#,
+    r#".boss in ["07"] && .id in ["08", "12"]"#,
+    r#".boss in ["07"] || .level == 3"#,
+    r#".boss.boss in ["20"]"#,
 ];
 
 /// `query`, with `LIST` for each list, must answer as it does when the list
@@ -169,6 +205,58 @@ fn a_bound_or_named_list_is_looked_up() {
     let scanned = executor.execute_query(&parse_oql(r#"p.where { .id == "07" || .level == 3 }.explain()"#).unwrap());
     let plan = format!("{:?}", scanned.unwrap()[0].fields);
     assert!(!plan.contains("ids listed"), "{plan}");
+}
+
+#[test]
+fn ids_a_query_gives_are_looked_up() {
+    let (_directory, _store, executor) = store();
+    let plan = |query: &str| format!("{:?}", executor.execute_query(&parse_oql(query).unwrap()).unwrap()[0].fields);
+    let looked_up = plan(r#"p.where { .id in p.where { .level == 3 }.boss }.explain()"#);
+    assert!(looked_up.contains("by the ids a query gives"), "{looked_up}");
+    // This one asks something else for each row.
+    let correlated = plan(r#"p.where { .id in teams.where { .name == p.level }.id }.explain()"#);
+    assert!(!correlated.contains("by the ids a query gives"), "{correlated}");
+}
+
+#[test]
+fn rows_found_by_a_query_or_a_reference_are_changed() {
+    let (_directory, _store, executor) = store();
+    script(&executor, r#"p.where { .boss in ["07", "20"] }.update { level: 77 }"#);
+    assert_eq!(answer(&executor, "p.where { .level == 77 }.select { id }").unwrap().len(), 3);
+    script(&executor, r#"p.where { .id in p.where { .level == 77 }.id }.delete()"#);
+    assert_eq!(answer(&executor, "p.select { id }").unwrap().len(), 57);
+}
+
+/// One row goes back and forth between two teams. A reader that looked the
+/// teams up one after the other could see it in both, or in neither.
+#[test]
+fn a_row_that_moves_between_listed_references_is_seen_once() {
+    let (_directory, store, executor) = store();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let reader = QueryExecutor::new_with_real_clock(store.clone());
+                    let query = parse_oql(r#"p.where { .team in ["x", "y"] }"#).unwrap();
+                    let mut seen = 0;
+                    while !done.load(Ordering::Relaxed) || seen == 0 {
+                        assert_eq!(reader.execute_query(&query).unwrap().len(), 60);
+                        seen += 1;
+                    }
+                })
+            })
+            .collect();
+        for turn in 0..400 {
+            let team = if turn % 2 == 0 { "x" } else { "y" };
+            let query = format!(r#"p.where {{ .id == "01" }}.update {{ team: "{team}" }}"#);
+            executor.execute_query(&parse_oql(&query).unwrap()).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
 }
 
 /// Two rows are always changed by one commit, to the same level. A reader
