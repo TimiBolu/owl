@@ -863,6 +863,7 @@ enum Rows<'a> {
     /// None: schemas and indexes only.
     Catalog,
     Id(&'a str, &'a DocumentId),
+    Ids(&'a str, &'a [DocumentId]),
     Refs(&'a [ObjRef]),
 }
 
@@ -4709,6 +4710,7 @@ impl StoreCore {
             Ok(match rows {
                 Rows::Catalog => 0,
                 Rows::Id(schema, id) => state.unsynced.of_id(schema, id),
+                Rows::Ids(schema, ids) => ids.iter().map(|id| state.unsynced.of_id(schema, id)).max().unwrap_or(0),
                 Rows::Refs(refs) => refs.iter().map(|row| state.unsynced.of_row(*row)).max().unwrap_or(0),
             })
         })
@@ -14654,6 +14656,38 @@ impl DocumentStore for RustStore {
             };
             self.keep_decoded(decoded)?;
             Ok(document)
+        })
+    }
+
+    fn get_documents(&self, schema: &str, ids: &[DocumentId]) -> OQLResult<Vec<Document>> {
+        self.reading(Rows::Ids(schema, ids), || {
+            // What the open transaction last did to each comes first.
+            let written: Vec<Option<Option<Document>>> = if self.has_pending_writes()? {
+                ids.iter().map(|id| self.pending_write(schema, id)).collect::<OQLResult<_>>()?
+            } else {
+                Vec::new()
+            };
+            let mut decoded = Vec::new();
+            let mut documents = Vec::with_capacity(ids.len());
+            {
+                // One hold of the lock for them all, so that no commit comes
+                // between two of them.
+                let state = self.read_state()
+                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+                for (at, id) in ids.iter().enumerate() {
+                    if let Some(Some(own)) = written.get(at) {
+                        documents.extend(own.clone());
+                        continue;
+                    }
+                    let Some(object_ref) = lookup_object_ref(&state, schema, id)? else {
+                        continue;
+                    };
+                    let document = shared_document(&state, object_ref, &mut decoded)?;
+                    documents.extend(document.map(|document| document.as_ref().clone()));
+                }
+            }
+            self.keep_decoded(decoded)?;
+            Ok(documents)
         })
     }
 

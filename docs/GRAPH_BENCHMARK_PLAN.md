@@ -437,9 +437,10 @@ Against what was expected:
 
 What Owl should fix, from this:
 
-1. **`.id in [..]` reads the whole collection.** A hundred ids take 122 ms of
-   20,000 rows and 496 of 80,000, reading or deleting, where one `==` takes
-   0.07. Deleting a hundred follows this way took four seconds here.
+1. **`.id in [..]` read the whole collection.** A hundred ids took 122 ms of
+   20,000 rows and 496 of 80,000, reading or deleting, where one `==` took
+   0.07. Deleting a hundred follows this way took four seconds here. Fixed: see
+   below.
 2. **The binary protocol cannot make several statements one commit.** Its
    batch of writes is a commit, and a flush, for each: 3,400 rows a second
    where one commit makes 40,000. The first run here used it, and was thrown
@@ -474,6 +475,28 @@ How far to trust them:
 
 Repeat it with `target/release/graphbench writes`, in some 25 minutes, and
 `--systems dgraph --dgraph-relaxed` for Dgraph's default setting.
+
+### Lists of ids since then
+
+`.id in [..]`, a list given as `$ids`, and `.id == "a" || .id == "b"` now look
+each id up, and read no other row. The rows are taken in one hold of the
+store's lock, so a commit is seen in all of them or in none, as in a scan.
+
+| 100 ids, ms | Before, 20,000 rows | Before, 80,000 | Now, 20,000 | Now, 80,000 |
+|---|---:|---:|---:|---:|
+| Read | 122 | 496 | 0.09 | 0.09 |
+| Delete | 123 | 489 | 0.9 | 1.0 |
+
+A thousand ids take 1 ms. Unfollowing 100 to a commit is now one statement in
+the benchmark, and makes 48,920 rows a second where the script made 39,315.
+PostgreSQL makes 117,018. The other reads and writes take what they did.
+
+Two things like it still read every row, of 80,000 follows and 20,000 people:
+
+- **Ids that a query gives**: `people.where { .id in follows.where { .follower
+  == "p1" }.followed }` takes 127 ms for ten people.
+- **A list on a reference**: `follows.where { .follower in ["p1", ..] }` takes
+  72 ms for ten people, where one with `==` takes 0.04.
 
 ## Downloaded for step 1, with a yes
 

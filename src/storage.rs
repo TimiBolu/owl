@@ -700,6 +700,16 @@ pub trait DocumentStore: Send + Sync + 'static {
     }
 
     fn get_document(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Document>>;
+    /// Those of the documents named by `ids` that there are, in the order
+    /// asked. A store that others write to must give them as they stood at
+    /// one moment, as a scan does: a commit is seen in all of them or none.
+    fn get_documents(&self, schema: &str, ids: &[DocumentId]) -> OQLResult<Vec<Document>> {
+        let mut documents = Vec::with_capacity(ids.len());
+        for id in ids {
+            documents.extend(self.get_document(schema, id)?);
+        }
+        Ok(documents)
+    }
     fn put_document(&self, document: &Document) -> OQLResult<()>;
     /// Persist a document batch. Backends may override this to provide one
     /// atomic durability boundary; the default preserves compatibility.

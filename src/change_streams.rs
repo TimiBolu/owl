@@ -529,6 +529,10 @@ impl<S: DocumentStore + Send + Sync + 'static> DocumentStore for ChangeTrackingS
         self.inner.get_document(schema, id)
     }
 
+    fn get_documents(&self, schema: &str, ids: &[DocumentId]) -> OQLResult<Vec<Document>> {
+        self.inner.get_documents(schema, ids)
+    }
+
     fn put_document(&self, document: &Document) -> OQLResult<()> {
         // Get existing document for change tracking
         let old_document = self.inner.get_document(&document.schema, &document.id)?;

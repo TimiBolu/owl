@@ -55,8 +55,9 @@ pub struct OwlClient {
     binary: Binary,
     reads: Vec<u32>,
     writes: Vec<u32>,
-    /// The statement that follows so many at once, made when first needed.
-    follow_many: Option<(usize, u32)>,
+    /// The statements that follow and unfollow so many at once, made when
+    /// first needed.
+    many: [Option<(usize, u32)>; 2],
     runtime: tokio::runtime::Runtime,
     http: owl_client::Client,
 }
@@ -77,29 +78,22 @@ impl OwlClient {
         let writes = writes.iter().map(|oql| binary.prepare(oql)).collect::<Result<_>>()?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let http = owl_client::Client::builder(http).build();
-        Ok(Self { binary, reads, writes, follow_many: None, runtime, http })
+        Ok(Self { binary, reads, writes, many: [None; 2], runtime, http })
     }
 
     /// Many changes as one commit. The binary protocol's batch is a commit
-    /// for each of its statements, so follows are inserted by one statement.
-    /// The rest is a script: OQL has no statement that gives many rows a
-    /// different value each, and a delete `where { .id in [..] }` reads the
-    /// whole collection, which took four seconds.
+    /// for each of its statements, so follows are made and ended by one
+    /// statement. Names are a script: OQL has no statement that gives many
+    /// rows a different value each.
     fn write_many(&mut self, changes: &[Change]) -> Result<()> {
         let mut script = String::from("transaction {\n");
-        let mut ids = Vec::new();
+        let mut follows = Vec::new();
         for change in changes {
             match change {
-                Change::Follow { follower, followed, at } => {
+                Change::Follow { follower, followed, .. } | Change::Unfollow { follower, followed } => {
                     let (follower, followed) = (owl_id(*follower), owl_id(*followed));
-                    ids.push((format!("{follower}>{followed}"), follower, followed, *at));
+                    follows.push((format!("{follower}>{followed}"), follower, followed));
                 }
-                Change::Unfollow { follower, followed } => writeln!(
-                    script,
-                    "follows.where {{ .id == \"{}>{}\" }}.delete()",
-                    owl_id(*follower),
-                    owl_id(*followed)
-                )?,
                 Change::Rename { person, name } => writeln!(
                     script,
                     "people.where {{ .id == \"{}\" }}.update {{ name: \"{name}\" }}",
@@ -107,30 +101,38 @@ impl OwlClient {
                 )?,
             }
         }
-        if ids.is_empty() {
+        if follows.is_empty() {
             script.push('}');
             self.runtime.block_on(self.http.script(&script))?;
             return Ok(());
         }
-        let statement = match self.follow_many {
-            Some((rows, statement)) if rows == ids.len() => statement,
+        let kind = changes[0].kind();
+        let statement = match self.many[kind] {
+            Some((rows, statement)) if rows == follows.len() => statement,
             _ => {
-                let row = |at: usize| {
-                    let at = at * 4;
-                    format!("{{ id: $p{}, follower: $p{}, followed: $p{}, at: $p{} }}", at + 1, at + 2, at + 3, at + 4)
+                let oql = if kind == 0 {
+                    let row = |at: usize| {
+                        let at = at * 4;
+                        format!("{{ id: $p{}, follower: $p{}, followed: $p{}, at: $p{} }}", at + 1, at + 2, at + 3, at + 4)
+                    };
+                    let rows: Vec<String> = (0..follows.len()).map(row).collect();
+                    format!("follows.insert [{}]", rows.join(", "))
+                } else {
+                    let ids: Vec<String> = (1..=follows.len()).map(|at| format!("$p{at}")).collect();
+                    format!("follows.where {{ .id in [{}] }}.delete()", ids.join(", "))
                 };
-                let rows: Vec<String> = (0..ids.len()).map(row).collect();
-                let statement = self.binary.prepare(&format!("follows.insert [{}]", rows.join(", ")))?;
-                self.follow_many = Some((ids.len(), statement));
+                let statement = self.binary.prepare(&oql)?;
+                self.many[kind] = Some((follows.len(), statement));
                 statement
             }
         };
-        let params: Vec<Param> = ids
-            .iter()
-            .flat_map(|(id, follower, followed, at)| {
-                [Param::Text(id), Param::Text(follower), Param::Text(followed), Param::Whole(*at)]
-            })
-            .collect();
+        let mut params = Vec::with_capacity(follows.len() * 4);
+        for (change, (id, follower, followed)) in changes.iter().zip(&follows) {
+            params.push(Param::Text(id));
+            if let Change::Follow { at, .. } = change {
+                params.extend([Param::Text(follower), Param::Text(followed), Param::Whole(*at)]);
+            }
+        }
         self.binary.write(statement, &params)
     }
 

@@ -26,7 +26,7 @@ use crate::streaming::{
     PaginatedResult, QueryStream, StreamConfig, StreamCursor, StreamingExecutor,
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use web_time::{Duration, Instant};
 use crate::planner::reuse;
@@ -1193,6 +1193,9 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     filters_applied = applied;
                     rows
                 } else if let Some((rows, applied)) = self.first_rows_by_id(query)? {
+                    filters_applied = applied;
+                    rows
+                } else if let Some((rows, applied)) = self.rows_of_listed_ids(query)? {
                     filters_applied = applied;
                     rows
                 } else if let Some(prefiltered) = self.prefilter_documents_for_query(query)? {
@@ -2894,8 +2897,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
                     "plan".to_string(),
                     Value::String(match index_plan {
                         None if by_id => format!(
-                            "read one row of {} by its id, then apply {} operation(s) in order: {}",
-                            query.collection,
+                            "read {}, then apply {} operation(s) in order: {}",
+                            match (Self::identified_id(sourced), Self::listed_ids(sourced)) {
+                                (None, Some((_, _, ids))) => {
+                                    format!("the rows of {} by the {} ids listed", query.collection, ids.len())
+                                }
+                                _ => format!("one row of {} by its id", query.collection),
+                            },
                             query.operations.len(),
                             Self::steps_in_words(&query.operations)
                         ).into(),
@@ -7231,6 +7239,128 @@ impl<S: DocumentStore> QueryExecutor<S> {
             .find_map(identified)
     }
 
+    /// The part of a leading filter that names every id a row may have, and
+    /// which of the leading filters it is in: `.id in ["a", "b"]`, or
+    /// `.id == "a" || .id == "b"`, among conditions that must all hold.
+    /// `None` when an id is given as something other than text or a whole
+    /// number, which may equal an id written another way.
+    fn listed_ids(query: &OQLQuery) -> Option<(usize, &Condition, Vec<&Literal>)> {
+        fn is_id(expression: &Expression) -> bool {
+            matches!(expression, Expression::FieldAccess(FieldAccess { path }) if path.len() == 1 && path[0] == "id")
+        }
+        fn named<'a>(condition: &'a Condition, ids: &mut Vec<&'a Literal>) -> bool {
+            let mut add = |literal: &'a Literal| match literal {
+                Literal::String(_) | Literal::Integer(_) => {
+                    ids.push(literal);
+                    true
+                }
+                // No row has such an id.
+                Literal::Null | Literal::Boolean(_) => true,
+                Literal::Float(_) | Literal::Timestamp(_) => false,
+            };
+            match condition {
+                Condition::Or(left, right) => named(left, ids) && named(right, ids),
+                Condition::Comparison { left, operator: ComparisonOperator::In, right: Expression::ArrayLiteral(items) }
+                    if is_id(left) =>
+                {
+                    items.iter().all(|item| matches!(item, Expression::Literal(literal) if add(literal)))
+                }
+                Condition::Comparison { left, operator: ComparisonOperator::Equal, right } => match (left, right) {
+                    (field, Expression::Literal(literal)) | (Expression::Literal(literal), field) if is_id(field) => {
+                        add(literal)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        fn listed(condition: &Condition) -> Option<(&Condition, Vec<&Literal>)> {
+            if let Condition::And(left, right) = condition {
+                return listed(left).or_else(|| listed(right));
+            }
+            let mut ids = Vec::new();
+            named(condition, &mut ids).then_some((condition, ids))
+        }
+        query
+            .operations
+            .iter()
+            .map_while(|operation| match operation {
+                Operation::Where(block) => Some(&block.condition),
+                _ => None,
+            })
+            .enumerate()
+            .find_map(|(at, condition)| listed(condition).map(|(part, ids)| (at, part, ids)))
+    }
+
+    /// The rows whose ids a leading filter lists, looked up by them, and how
+    /// many leading filters they have passed. They come by id, as a scan
+    /// gives them, each once however often it is listed.
+    fn rows_of_listed_ids(&self, query: &OQLQuery) -> OQLResult<Option<(Vec<Document>, usize)>> {
+        // One id for certain is a shorter way than any list beside it.
+        if Self::identified_id(query).is_some() {
+            return Ok(None);
+        }
+        let Some((at, listing, literals)) = Self::listed_ids(query) else {
+            return Ok(None);
+        };
+        let mut wanted: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for literal in literals {
+            let id = match literal {
+                Literal::String(id) => id.clone(),
+                Literal::Integer(id) => id.to_string(),
+                _ => continue,
+            };
+            let values = wanted.entry(id).or_default();
+            let value = self.literal_to_value(literal);
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        let ids: Vec<String> = wanted.keys().cloned().collect();
+        let own_id = Expression::FieldAccess(FieldAccess { path: vec!["id".to_string()] });
+        let mut rows = self.store.get_documents(&query.collection, &ids)?;
+        let mut failed = None;
+        rows.retain(|row| {
+            // The filters as written and in that order, but the list is not
+            // gone through again for each row it gave. The number 5 and the
+            // text "5" are looked up alike, and only one of them is its id.
+            fn passes(
+                condition: &Condition,
+                listing: &Condition,
+                listed: &dyn Fn() -> OQLResult<bool>,
+                evaluate: &dyn Fn(&Condition) -> OQLResult<bool>,
+            ) -> OQLResult<bool> {
+                match condition {
+                    _ if std::ptr::eq(condition, listing) => listed(),
+                    Condition::And(left, right) => {
+                        Ok(passes(left, listing, listed, evaluate)? && passes(right, listing, listed, evaluate)?)
+                    }
+                    other => evaluate(other),
+                }
+            }
+            let listed = || {
+                let id = self.evaluate_expression(row, &own_id)?;
+                Ok(wanted.get(&row.id).is_some_and(|values| {
+                    values.iter().any(|value| crate::value_semantics::matches(&id, &ComparisonOperator::Equal, value))
+                }))
+            };
+            let evaluate = |condition: &Condition| self.evaluate_condition(row, condition);
+            failed.is_none()
+                && query.operations[..=at].iter().all(|operation| match operation {
+                    Operation::Where(block) => passes(&block.condition, listing, &listed, &evaluate)
+                        .unwrap_or_else(|error| {
+                            failed = Some(error);
+                            false
+                        }),
+                    _ => true,
+                })
+        });
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(Some((rows, at + 1))),
+        }
+    }
+
     /// The rows referring to one row, filtered, sorted, cut and shaped where
     /// the store holds them: `where { .customer == "c1" }`, then at most one
     /// each of `sort`, `offset`, `limit` and `select`, in that order. Only
@@ -7335,13 +7465,13 @@ impl<S: DocumentStore> QueryExecutor<S> {
         .map(Some)
     }
 
-    /// Whether the query reads at most one row, by its id. No scan, column
-    /// or index is to be read for one; the general executor fetches the row.
+    /// Whether the query names the ids of the rows it reads. No scan, column
+    /// or index is to be read for those; the general executor fetches them.
     fn reads_by_id(query: &OQLQuery) -> bool {
         matches!(
             Self::identified_id(query),
             Some(Literal::String(_) | Literal::Integer(_))
-        )
+        ) || Self::listed_ids(query).is_some()
     }
 
     fn prefilter_documents_for_query(&self, query: &OQLQuery) -> OQLResult<Option<Vec<Document>>> {
