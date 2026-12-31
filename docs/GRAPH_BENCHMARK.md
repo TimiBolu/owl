@@ -325,7 +325,18 @@ different value each, as PostgreSQL's `UPDATE .. FROM` and Cypher's `UNWIND` do.
 second and PostgreSQL 35,259. Owl spends less processor time on each, 153 µs
 against 202, but keeps only about 5 of the 8 threads busy where PostgreSQL keeps
 7. So its writers are waiting for something, and there is room to pass
-PostgreSQL. What they wait for is not traced.
+PostgreSQL.
+
+*Traced since,* on 13,000 people: they wait for each other. One thread at a time
+orders a group of commits and applies it, which takes 22 µs a commit and so
+allows some 45,000 a second at the very most. Of that, 4.4 µs are ordering, 12
+are changing the rows and indexes, and 5 are letting the state go. The state is
+held for writing 70% of the time, and a write takes it to read six times, so
+dozens of threads are asleep on it when it is let go. Waking them costs the
+committing thread its core while it still holds the commit lock: told not to let
+woken threads push others off (`chrt -b 0`), Linux halves the 5 µs, and commits
+rise by about 7%, in two noisy turns each. The disk is not what they wait for:
+a flush covers 24 commits, and the disk is busy 38% of the time.
 
 **4. Reads beside writes.** Two hops go from 0.114 to 0.333 ms at 8 clients with 31%
 writes. With 0.2% writes at 64 clients, the slowest 1% of reads go from 2.7 to 5.7
