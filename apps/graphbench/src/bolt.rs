@@ -10,11 +10,13 @@ use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 
 const HELLO: u8 = 0x01;
+const RESET: u8 = 0x0F;
 const RUN: u8 = 0x10;
 const PULL: u8 = 0x3F;
 const LOGON: u8 = 0x6A;
 const SUCCESS: u8 = 0x70;
 const RECORD: u8 = 0x71;
+const IGNORED: u8 = 0x7E;
 const FAILURE: u8 = 0x7F;
 
 /// A length, in the shortest of the forms its kind has.
@@ -193,9 +195,24 @@ impl Bolt {
         }
     }
 
+    /// Make the connection usable again after an error.
+    pub fn reset(&mut self) -> Result<()> {
+        let mut sent = Vec::new();
+        put_message(&mut sent, RESET, &[])?;
+        self.stream.get_mut().write_all(&sent)?;
+        // What was sent after the message that failed is answered as ignored.
+        loop {
+            match self.message()?.get(1) {
+                Some(&IGNORED) => {}
+                Some(&SUCCESS) => return Ok(()),
+                other => bail!("a message of kind {other:?} in answer to a reset"),
+            }
+        }
+    }
+
     /// Run a query in a transaction of its own and wait for all its rows. The
     /// query and the request for its rows go together. After an error the
-    /// connection is of no more use.
+    /// connection is of no use until it is reset.
     pub fn run(&mut self, cypher: &str, parameters: &Json, writes: bool) -> Result<Answer> {
         let mut sent = Vec::with_capacity(512);
         let mode = if writes { "w" } else { "r" };

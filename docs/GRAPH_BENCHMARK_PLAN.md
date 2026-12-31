@@ -3,7 +3,7 @@
 How Owl does on following relationships, beside Neo4j and Dgraph, which are
 built for it, and PostgreSQL, MongoDB and SQLite, which join or look up.
 
-Status: steps 1 to 4 are done, in `apps/graphbench`. The rest is a plan.
+Status: steps 1 to 5 are done, in `apps/graphbench`. The rest is a plan.
 
 ## What it has to answer
 
@@ -366,6 +366,114 @@ again.
 
 Repeat it with `target/release/graphbench reads --checks 20`, in a quarter of
 an hour, or `--only r2,r3` for some.
+
+## Step 5: writes and mixes
+
+2026-12-31, on the charger. Rows a second, the median of three rounds of three
+seconds. "Relaxed" does not flush before it answers. Owl has no such setting,
+and none was found for Neo4j.
+
+**One client**
+
+| | Owl | PostgreSQL | Neo4j | Dgraph | PostgreSQL relaxed | Dgraph relaxed |
+|---|---:|---:|---:|---:|---:|---:|
+| Follow | 2,943 | 2,947 | 1,806 | 218 | 23,145 | 1,229 |
+| Unfollow | 3,053 | 3,147 | 1,863 | 219 | 41,481 | 1,139 |
+| Change a person | 3,124 | 3,113 | 2,418 | 246 | 33,515 | 1,273 |
+| Follow, 100 to a commit | 40,663 | **50,215** | 24,182 | 13,115 | 61,399 | 44,649 |
+| Unfollow, 100 | 39,315 | **117,018** | 24,338 | 10,164 | 138,754 | 19,012 |
+| Change, 100 | 49,411 | **97,037** | 72,448 | 15,324 | 134,079 | 42,651 |
+
+**Many clients**, requests a second. A quarter of the reads are r1, half r2,
+and the rest r3 and r4, about anybody. Of the writes 35% follow, 35% unfollow
+and 30% change a person, one to a commit.
+
+| | Clients | Owl | PostgreSQL | Neo4j | Dgraph | PostgreSQL relaxed | Dgraph relaxed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Reads | 1 | **31,747** | 21,455 | 7,760 | 439 | 24,926 | 2,381 |
+| | 8 | **90,725** | 61,220 | 17,257 | 3,047 | 61,779 | 8,712 |
+| | 64 | **80,493** | 47,362 | 20,597 | 7,963 | 47,218 | 10,265 |
+| 0.2% writes | 1 | **28,746** | 24,162 | 7,539 | 479 | 24,241 | 2,756 |
+| | 8 | **68,289** | 51,992 | 15,440 | 3,512 | 59,041 | 8,872 |
+| | 64 | **69,907** | 40,881 | 18,568 | 8,514 | 43,726 | 10,574 |
+| 31% writes | 1 | 7,788 | 7,154 | 3,712 | 368 | 22,493 | 1,862 |
+| | 8 | 28,920 | 28,536 | 10,945 | 1,519 | 54,776 | 6,530 |
+| | 64 | **48,495** | 33,496 | 14,922 | 4,940 | 41,099 | 8,694 |
+| Writes | 1 | 2,984 | 3,067 | 1,889 | 208 | 28,727 | 1,125 |
+| | 8 | 14,051 | 13,566 | 6,265 | 893 | 63,149 | 4,277 |
+| | 64 | 30,152 | **35,141** | 11,549 | 3,063 | 48,527 | 6,791 |
+
+**What a follow costs when it is on disk before the client is told**: 0.33 ms
+in Owl and in PostgreSQL, 0.48 in Neo4j and 4.4 in Dgraph. For the first two
+that is nearly all the flush. Clients who write together share flushes in
+every system: at 64 clients there is one for some 20 to 25 commits in all but
+Dgraph, which makes about one for each.
+
+**Do graph reads slow down while others write?** In Owl, some. Medians, ms:
+
+| r4, two hops | Clients | Reads only | 0.2% writes | 31% writes |
+|---|---:|---:|---:|---:|
+| Owl | 8 | 0.113 | 0.144 | 0.332 |
+| PostgreSQL | 8 | 0.356 | 0.455 | 0.390 |
+| Neo4j | 8 | 0.468 | 0.520 | 0.459 |
+| Owl | 64 | 0.829 | 0.859 | 0.923 |
+| PostgreSQL | 64 | 1.653 | 1.928 | 1.720 |
+
+- Owl's two hops take three times as long at 8 clients and 31% writes, though
+  still less than the others'. Its median over all reads barely moves, 0.078
+  to 0.092. The likely cause, not traced: an answer that used a commit not yet
+  on disk waits for the flush, and a read of many rows meets one more often.
+- At 64 clients a few writes hurt the slowest reads: with 0.2% writes Owl's
+  99th percentile goes from 2.7 to 6.4 ms. PostgreSQL's goes from 6.5 to 7.9.
+
+Against what was expected:
+
+- **Ahead of Neo4j and Dgraph on writes, one to a commit**: by 1.3 to 1.6
+  times over Neo4j for one client and 2.6 for 64, and by ten times or so over
+  Dgraph.
+- **Not so for 100 changes to a commit**: Neo4j changes people 1.5 times faster.
+- **Level with PostgreSQL** one to a commit up to 8 clients, 14% behind at 64,
+  and 1.2 to 3 times behind for 100 to a commit.
+
+What Owl should fix, from this:
+
+1. **`.id in [..]` reads the whole collection.** A hundred ids take 122 ms of
+   20,000 rows and 496 of 80,000, reading or deleting, where one `==` takes
+   0.07. Deleting a hundred follows this way took four seconds here.
+2. **The binary protocol cannot make several statements one commit.** Its
+   batch of writes is a commit, and a flush, for each: 3,400 rows a second
+   where one commit makes 40,000. The first run here used it, and was thrown
+   away for that. Unfollowing and changing 100 therefore go as a script over
+   HTTP, whose text is parsed each time, which is likely part of why they are
+   behind.
+3. **OQL has no statement that gives many rows a different value each**, as
+   PostgreSQL's `UPDATE .. FROM` and Cypher's `UNWIND` do.
+
+How far to trust them:
+
+- **Every system held what it was told**, compared row by row with the
+  harness's own record: each follow and its time, each name, and each count of
+  followers. That was checked once loaded, once warm and after the timings.
+  Each client changes only what its own share of the people follow, so the
+  record does not depend on who came first, but they meet at those followed.
+- **Hardly a commit had to be made again**: fewer than one in 200 was refused
+  by Neo4j or Dgraph for a clash.
+- **Dgraph's reads are slower than in step 4**, 2.1 ms against 0.4 to 0.5, and
+  in its durable setting it flushes while only reading, thousands of times a
+  second. Step 4 asked about the same hundred people over and over; here it
+  is anybody. Asking about everybody once beforehand did not help. Why is not
+  known, so its durable reads may not be its best.
+- **Dgraph does not check** that the people of a follow exist. The others do.
+  Neo4j is asked with `MERGE`, so that nobody follows twice, as a key ensures
+  in Owl and PostgreSQL.
+- **The clients run on the same eight threads as the server**, so figures at
+  64 clients are of both.
+- PostgreSQL's unfollows varied the most, 1,618 to 3,185 one to a commit.
+- Dgraph relaxed was a run of its own, on a slower clock: 2.8 GHz against 3.2
+  to 3.5.
+
+Repeat it with `target/release/graphbench writes`, in some 25 minutes, and
+`--systems dgraph --dgraph-relaxed` for Dgraph's default setting.
 
 ## Downloaded for step 1, with a yes
 

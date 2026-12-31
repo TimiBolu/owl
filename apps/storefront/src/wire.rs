@@ -64,6 +64,30 @@ pub fn serve(data: &Path) -> Result<Server> {
     Ok(server)
 }
 
+/// A parameter as the binary protocol carries it.
+pub enum Param<'a> {
+    Text(&'a str),
+    Whole(i64),
+}
+
+fn put_statement(body: &mut Vec<u8>, statement: u32, params: &[Param]) {
+    body.extend_from_slice(&statement.to_le_bytes());
+    body.extend_from_slice(&(params.len() as u16).to_le_bytes());
+    for param in params {
+        match param {
+            Param::Whole(number) => {
+                body.push(1);
+                body.extend_from_slice(&number.to_le_bytes());
+            }
+            Param::Text(text) => {
+                body.push(4);
+                body.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                body.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+}
+
 /// A connection speaking Owl's binary protocol.
 pub struct Binary(pub TcpStream);
 
@@ -93,14 +117,17 @@ impl Binary {
     /// Run a statement with parameters that are strings, and leave the
     /// answer as it arrived.
     pub fn send(&mut self, op: u8, statement: u32, params: &[&str]) -> Result<Vec<u8>> {
-        let mut body = statement.to_le_bytes().to_vec();
-        body.extend_from_slice(&(params.len() as u16).to_le_bytes());
-        for param in params {
-            body.push(4);
-            body.extend_from_slice(&(param.len() as u32).to_le_bytes());
-            body.extend_from_slice(param.as_bytes());
-        }
+        let params: Vec<Param> = params.iter().map(|param| Param::Text(param)).collect();
+        let mut body = Vec::new();
+        put_statement(&mut body, statement, &params);
         Ok(self.ask(op, &body)?.1)
+    }
+
+    /// Run a statement that writes, as a commit of its own.
+    pub fn write(&mut self, statement: u32, params: &[Param]) -> Result<()> {
+        let mut body = Vec::new();
+        put_statement(&mut body, statement, params);
+        self.ask(0x05, &body).map(|_| ())
     }
 
     fn run(&mut self, statement: u32) -> Result<Vec<Json>> {

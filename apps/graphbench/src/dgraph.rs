@@ -69,7 +69,7 @@ impl Dgraph {
     pub fn connect(address: &'static str) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let channel = runtime.block_on(Channel::from_static(address).tcp_nodelay(true).connect())?;
-        Ok(Self { runtime, grpc: Grpc::new(channel) })
+        Ok(Self { runtime, grpc: Grpc::new(channel).max_decoding_message_size(1 << 30) })
     }
 
     fn call<Asked, Answer>(&mut self, path: &'static str, asked: Asked) -> Result<Answer>
@@ -98,7 +98,7 @@ impl Dgraph {
 pub struct DgraphServer {
     client: Dgraph,
     /// A person's uid less this is their number.
-    before: u64,
+    pub before: u64,
     /// Whether to read without asking Zero what the latest commit is.
     best_effort: bool,
     _server: Started,
@@ -117,8 +117,10 @@ fn lease(people: u32) -> Result<u64> {
 }
 
 impl DgraphServer {
-    pub fn load(graph: &Graph) -> Result<Self> {
-        let server = Started::new("dgraph", &["filesystem"])?;
+    /// `survive` is `filesystem`, to flush every commit, or Dgraph's default,
+    /// `process`.
+    pub fn load(graph: &Graph, survive: &str) -> Result<Self> {
+        let server = Started::new("dgraph", &[survive])?;
         let mut client = Dgraph::connect("http://127.0.0.1:59080")?;
         client.alter("name: string .\njoined: int .\nfollows: [uid] @reverse .")?;
         let before = lease(graph.people)?;

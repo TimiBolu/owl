@@ -35,7 +35,7 @@ impl Settings {
     }
 }
 
-fn median(times: &mut [f64]) -> f64 {
+pub fn median(times: &mut [f64]) -> f64 {
     times.sort_by(f64::total_cmp);
     times[times.len() / 2]
 }
@@ -153,7 +153,7 @@ fn warm(system: &mut dyn System, graph: &Graph, settings: &Settings) -> Result<(
 
 /// The speed in GHz of the core that now runs fastest: this laptop slows as
 /// it heats, and a system asked while it was hot would seem slower.
-fn clock() -> f64 {
+pub fn clock() -> f64 {
     let speed = |core: usize| {
         let path = format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq");
         std::fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()
@@ -170,7 +170,7 @@ pub fn run(settings: &Settings) -> Result<()> {
         ("Owl", &|| Ok(Box::new(OwlServer::load(folder.path(), &graph)?))),
         ("PostgreSQL", &|| Ok(Box::new(PostgresServer::load(&graph)?))),
         ("Neo4j", &|| Ok(Box::new(Neo4jServer::load(&graph)?))),
-        ("Dgraph", &|| Ok(Box::new(DgraphServer::load(&graph)?))),
+        ("Dgraph", &|| Ok(Box::new(DgraphServer::load(&graph, "filesystem")?))),
     ];
     let mut systems: Vec<Box<dyn System>> = Vec::new();
     for (name, load) in loads {

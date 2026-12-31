@@ -43,10 +43,10 @@ pub const BATCH: usize = 5_000;
 pub struct OwlServer {
     client: wire::Binary,
     statements: Vec<Vec<u32>>,
-    _server: wire::Server,
+    server: wire::Server,
 }
 
-fn owl_id(person: u32) -> String {
+pub fn owl_id(person: u32) -> String {
     format!("p{person:06}")
 }
 
@@ -97,7 +97,12 @@ impl OwlServer {
                 read.oql.iter().map(|(file, oql)| client.prepare(oql).with_context(|| file.to_string())).collect()
             })
             .collect::<Result<_>>()?;
-        Ok(Self { client, statements, _server: server })
+        Ok(Self { client, statements, server })
+    }
+
+    /// Where it answers its binary protocol, and HTTP.
+    pub fn addresses(&self) -> (std::net::SocketAddr, String) {
+        (self.server.binary, self.server.http.clone())
     }
 
     fn send(&mut self, read: usize, form: usize, people: &[u32]) -> Result<Vec<u8>> {

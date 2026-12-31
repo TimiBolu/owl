@@ -1,15 +1,17 @@
 //! Owl beside graph databases and databases that join. The plan is in
-//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first four steps.
+//! `docs/GRAPH_BENCHMARK_PLAN.md`; so far this holds its first five steps.
 
 mod bolt;
 mod compare;
 mod dgraph;
 mod durability;
 mod graph;
+mod mixes;
 mod neo4j;
 mod reads;
 mod started;
 mod systems;
+mod writes;
 
 use clap::{Parser, Subcommand};
 
@@ -54,6 +56,30 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         systems: Vec<String>,
     },
+    /// Load each system with the graph, change it one row and a hundred to a
+    /// commit, then mix reads and writes for 1, 8 and 64 clients, and require
+    /// each system to hold what it was told.
+    Writes {
+        #[arg(long, default_value_t = 50_000)]
+        people: u32,
+        #[arg(long, default_value_t = 500_000)]
+        follows: usize,
+        /// Times the systems take turns at everything. None only checks.
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// Milliseconds measured each time.
+        #[arg(long, default_value_t = 3000)]
+        time: u64,
+        /// Only what has a name holding one of these, as in `follow,31%`.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Only these of `owl`, `postgres`, `neo4j` and `dgraph`.
+        #[arg(long, value_delimiter = ',')]
+        systems: Vec<String>,
+        /// Run Dgraph with its default setting, which does not flush.
+        #[arg(long)]
+        dgraph_relaxed: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -67,6 +93,15 @@ fn main() -> anyhow::Result<()> {
             time: std::time::Duration::from_millis(time),
             only,
             systems,
+        }),
+        Command::Writes { people, follows, rounds, time, only, systems, dgraph_relaxed } => mixes::run(&mixes::Settings {
+            people,
+            follows,
+            rounds,
+            time: std::time::Duration::from_millis(time),
+            only,
+            systems,
+            dgraph_relaxed,
         }),
     }
 }
