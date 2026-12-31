@@ -184,6 +184,19 @@ regex = { version = "1", default-features = false, features = ["std", "unicode"]
 getrandom = { version = "0.2", features = ["js"] }
 uuid = { version = "1.0", features = ["v4", "serde", "js"] }
 
+# For running the tests: `cargo test --profile checked`. After an edit it
+# builds only what the edit changed, so the whole suite is ready in under a
+# minute where a release build takes many. It is optimised enough that the
+# tests run nearly as fast, and it keeps what a release build leaves out:
+# `debug_assert!` and the checks for integer overflow. Benchmarks, and a last
+# run of the tests before a release, use the release build.
+[profile.checked]
+inherits = "release"
+opt-level = 1
+incremental = true
+debug-assertions = true
+overflow-checks = true
+
 # The engine as a browser fetches it: `wasm-pack build apps/owl-wasm --profile
 # browser`. A release build made small, since every byte is fetched before
 # the first query: optimised for size, as one unit and across crates, with no

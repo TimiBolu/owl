@@ -15,10 +15,9 @@
 //!   probably meant, and the names that do exist where one did not.
 
 use crate::error::OQLError;
-use crate::executor::QueryExecutor;
+use crate::executor::Executor;
 use crate::parser::{ComparisonOperator, Condition, Expression, Literal, OQLQuery, Operation};
 use crate::schema::{FieldType, Schema};
-use crate::storage::DocumentStore;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -1005,7 +1004,7 @@ fn by_id(condition: &Condition) -> bool {
 ///
 /// A statement that passes can still fail when run, on a value: a division
 /// by zero, a constraint, a budget.
-pub fn check<S: DocumentStore>(executor: &QueryExecutor<S>, text: &str) -> Result<Checked, Problem> {
+pub fn check(executor: &Executor, text: &str) -> Result<Checked, Problem> {
     let query = crate::parser::parse_oql(text).map_err(|error| Problem::of_parse(text, error.to_string()))?;
     executor.check_query(&query).map_err(|error| {
         // Only a refusal pays for the catalogue.
@@ -1033,7 +1032,7 @@ pub fn check<S: DocumentStore>(executor: &QueryExecutor<S>, text: &str) -> Resul
     let (gives, one, takes) = shapes.read(&query, &parameters);
     Ok(Checked {
         collection: query.collection.clone(),
-        writes: QueryExecutor::<S>::writes(&query),
+        writes: Executor::writes(&query),
         takes,
         parameters,
         gives,
@@ -1171,7 +1170,7 @@ pub struct Function {
 
 /// Read the catalogue of the database `executor` is on. It reads schemas,
 /// index definitions and row counts, and no rows.
-pub fn catalogue<S: DocumentStore>(executor: &QueryExecutor<S>) -> Result<Catalogue, OQLError> {
+pub fn catalogue(executor: &crate::executor::Executor) -> Result<Catalogue, OQLError> {
     let store = executor.store();
     let mut names = store.list_schemas()?;
     names.retain(|name| !name.starts_with('$') && !name.starts_with('_'));

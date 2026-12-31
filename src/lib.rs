@@ -67,7 +67,7 @@ pub use document::{Document, DocumentId, Fields, Value};
 pub use error::{OQLError, OQLResult};
 pub use execution::OperatorExecutionStats;
 pub use executor::{
-    with_budget, BatchQueryExecution, Budget, PlanCache, QueryExecution, QueryExecutor,
+    with_budget, BatchQueryExecution, Budget, Executor, PlanCache, QueryExecution, QueryExecutor,
 };
 pub use functions::{BuiltinFunction, FunctionRegistry};
 pub use monitoring::{

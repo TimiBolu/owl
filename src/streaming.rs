@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// Streaming query result iterator
 #[allow(dead_code)]
-pub struct QueryStream<S: DocumentStore> {
+pub struct QueryStream<S: DocumentStore + ?Sized> {
     /// Reference to the document store
     store: Arc<S>,
     /// Query being executed
@@ -91,12 +91,12 @@ pub struct StreamConfig {
 
 /// Streaming query executor with Clock dependency injection
 #[allow(dead_code)]
-pub struct StreamingExecutor<S: DocumentStore> {
+pub struct StreamingExecutor<S: DocumentStore + ?Sized> {
     store: Arc<S>,
     clock: Arc<dyn Clock>,
 }
 
-impl<S: DocumentStore> StreamingExecutor<S> {
+impl<S: DocumentStore + ?Sized> StreamingExecutor<S> {
     /// Create a new streaming executor with Clock dependency injection
     pub fn new_with_clock(store: Arc<S>, clock: Arc<dyn Clock>) -> Self {
         Self { store, clock }
@@ -238,7 +238,7 @@ impl<S: DocumentStore> StreamingExecutor<S> {
     }
 }
 
-impl<S: DocumentStore> QueryStream<S> {
+impl<S: DocumentStore + ?Sized> QueryStream<S> {
     /// Get the next document in the stream
     pub fn next(&mut self) -> Option<OQLResult<Document>> {
         if self.exhausted {
@@ -348,7 +348,7 @@ impl<S: DocumentStore> QueryStream<S> {
     }
 }
 
-impl<S: DocumentStore> Iterator for QueryStream<S> {
+impl<S: DocumentStore + ?Sized> Iterator for QueryStream<S> {
     type Item = OQLResult<Document>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -418,12 +418,12 @@ impl Default for StreamConfig {
 }
 
 /// Memory-efficient document processor for large datasets
-pub struct BatchProcessor<S: DocumentStore> {
+pub struct BatchProcessor<S: DocumentStore + ?Sized> {
     store: Arc<S>,
     batch_size: usize,
 }
 
-impl<S: DocumentStore> BatchProcessor<S> {
+impl<S: DocumentStore + ?Sized> BatchProcessor<S> {
     /// Create a new batch processor
     pub fn new(store: Arc<S>, batch_size: usize) -> Self {
         Self { store, batch_size }

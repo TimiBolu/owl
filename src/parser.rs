@@ -8705,9 +8705,9 @@ macro_rules! narrate {
 
 /// [`execute_oql_file`], printing nothing: everything it would have said
 /// is in the report it returns.
-pub fn execute_oql_file_quietly<S: crate::storage::DocumentStore>(
+pub fn execute_oql_file_quietly(
     file: &OQLFile,
-    executor: &crate::executor::QueryExecutor<S>,
+    executor: &crate::executor::Executor,
 ) -> Result<OQLFileExecutionResult, Box<dyn std::error::Error>> {
     struct Restore(bool);
     impl Drop for Restore {
@@ -8720,12 +8720,12 @@ pub fn execute_oql_file_quietly<S: crate::storage::DocumentStore>(
 }
 
 /// Execute a parsed OQL file
-pub fn execute_oql_file<S: crate::storage::DocumentStore>(
+pub fn execute_oql_file(
     file: &OQLFile,
-    executor: &crate::executor::QueryExecutor<S>,
+    executor: &crate::executor::Executor,
 ) -> Result<OQLFileExecutionResult, Box<dyn std::error::Error>> {
     let mut script_executor =
-        crate::executor::QueryExecutor::new_with_real_clock(executor.store().clone());
+        crate::executor::Executor::new_with_real_clock(executor.store().clone());
     // A function the script defines is the connection's from then on, and
     // the script sees the ones defined before it.
     script_executor.share_functions_with(executor);
@@ -9156,8 +9156,8 @@ struct StoreSnapshot {
     documents_by_schema: std::collections::HashMap<String, Vec<crate::document::Document>>,
 }
 
-fn snapshot_store<S: crate::storage::DocumentStore>(
-    store: &S,
+fn snapshot_store(
+    store: &dyn crate::storage::DocumentStore,
 ) -> Result<StoreSnapshot, Box<dyn std::error::Error>> {
     let schema_names = store.list_schemas()?;
     let mut schemas = Vec::new();
@@ -9175,8 +9175,8 @@ fn snapshot_store<S: crate::storage::DocumentStore>(
     })
 }
 
-fn restore_store<S: crate::storage::DocumentStore>(
-    store: &S,
+fn restore_store(
+    store: &dyn crate::storage::DocumentStore,
     snapshot: &StoreSnapshot,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let existing_schemas = store.list_schemas()?;

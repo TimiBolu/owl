@@ -342,6 +342,14 @@ cargo test --lib storage_engine
 cargo test --test oql_language_conformance_test --test oql_dual_representation_test
 ```
 
+To run every test, use the profile made for it. It rebuilds little after an
+edit, runs nearly as fast as a release build, and keeps the internal checks
+that a release build leaves out:
+
+```bash
+cargo test --profile checked
+```
+
 For a faster server and `owl-admin`, `tools/pgo_build.sh` builds them guided by
 a profile recorded from the gauntlet and the storefront, into
 `target/pgo/release`. It needs `rustup component add llvm-tools` once.

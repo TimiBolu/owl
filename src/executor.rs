@@ -31,14 +31,71 @@ use std::sync::{Arc, Mutex};
 use web_time::{Duration, Instant};
 use crate::planner::reuse;
 
-/// Query execution engine for OQL with dependency injection
-#[allow(dead_code)]
+/// Runs OQL on a store. It knows its store's type only to hand the store
+/// back: everything it can do is on [`Executor`], which it is used as.
 pub struct QueryExecutor<S: DocumentStore> {
     store: Arc<S>,
+    executor: Executor,
+}
+
+impl<S: DocumentStore> QueryExecutor<S> {
+    /// Create a new query executor with dependency injection
+    pub fn new(store: Arc<S>, clock: Arc<dyn Clock>) -> Self {
+        Self { store: store.clone(), executor: Executor::new(store, clock) }
+    }
+
+    /// Create a new query executor with production clock (for backward compatibility)
+    pub fn new_with_real_clock(store: Arc<S>) -> Self {
+        Self { store: store.clone(), executor: Executor::new_with_real_clock(store) }
+    }
+
+    /// Remember plans in `plans`, which other executors may share.
+    pub fn with_plan_cache(mut self, plans: PlanCache) -> Self {
+        self.executor.plans = plans;
+        self
+    }
+
+    /// Get access to the underlying store (for testing)
+    pub fn store(&self) -> &Arc<S> {
+        &self.store
+    }
+
+    /// See [`Executor::nested_queries_run`].
+    pub fn nested_queries_run() -> u64 {
+        Executor::nested_queries_run()
+    }
+
+    /// See [`Executor::writes`].
+    pub fn writes(query: &OQLQuery) -> bool {
+        Executor::writes(query)
+    }
+}
+
+impl<S: DocumentStore> std::ops::Deref for QueryExecutor<S> {
+    type Target = Executor;
+
+    fn deref(&self) -> &Executor {
+        &self.executor
+    }
+}
+
+impl<S: DocumentStore> std::ops::DerefMut for QueryExecutor<S> {
+    fn deref_mut(&mut self) -> &mut Executor {
+        &mut self.executor
+    }
+}
+
+/// Query execution engine for OQL, on a store of any type.
+///
+/// It is not generic so that it is compiled once, with this crate: a
+/// generic one is compiled again into every program that runs a query.
+#[allow(dead_code)]
+pub struct Executor {
+    store: Arc<dyn DocumentStore>,
     clock: Arc<dyn Clock>,
     functions: FunctionRegistry,
     // optimizer: QueryOptimizer, // TODO: Re-enable after optimizer module
-    streaming_executor: StreamingExecutor<S>,
+    streaming_executor: StreamingExecutor<dyn DocumentStore>,
     plans: PlanCache,
 }
 
@@ -155,7 +212,7 @@ impl BatchQueryExecution {
     }
 }
 
-impl<S: DocumentStore> QueryExecutor<S> {
+impl Executor {
     pub fn evaluate_script_expression(&self, expression: &Expression) -> OQLResult<Value> {
         self.evaluate_expression(
             &Document::with_id("$script".to_string(), "$script".to_string(), crate::document::Fields::default()),
@@ -163,7 +220,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         )
     }
     /// Create a new query executor with dependency injection
-    pub fn new(store: Arc<S>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(store: Arc<dyn DocumentStore>, clock: Arc<dyn Clock>) -> Self {
         let streaming_executor = StreamingExecutor::new_with_clock(store.clone(), clock.clone());
         let mut executor = Self {
             store: store.clone(),
@@ -232,7 +289,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     /// Create a new query executor with production clock (for backward compatibility)
-    pub fn new_with_real_clock(store: Arc<S>) -> Self {
+    pub fn new_with_real_clock(store: Arc<dyn DocumentStore>) -> Self {
         use crate::simulation::RealClock;
         Self::new(store, Arc::new(RealClock::new()))
     }
@@ -309,7 +366,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
     }
 
     /// Get access to the underlying store (for testing)
-    pub fn store(&self) -> &Arc<S> {
+    pub fn store(&self) -> &Arc<dyn DocumentStore> {
         &self.store
     }
 
@@ -463,7 +520,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
         &self,
         query: &OQLQuery,
         config: StreamConfig,
-    ) -> OQLResult<QueryStream<S>> {
+    ) -> OQLResult<QueryStream<dyn DocumentStore>> {
         self.streaming_executor
             .execute_stream(query.clone(), config)
     }
@@ -19003,7 +19060,7 @@ impl<S: DocumentStore> QueryExecutor<S> {
                         .and_then(|call| call.get("name"))
                         .and_then(|name| name.as_str())
                     {
-                        if QueryExecutor::<crate::storage::RustStore>::moves_with_rows(name) {
+                        if Executor::moves_with_rows(name) {
                             return false;
                         }
                     }
@@ -21581,8 +21638,8 @@ struct MatchedRows {
 impl MatchedRows {
     /// The key of `row` by `fields`. `None` when one of them has no value:
     /// what equality means then is for the general way to say.
-    fn key<S: DocumentStore>(
-        executor: &QueryExecutor<S>,
+    fn key(
+        executor: &Executor,
         row: &Document,
         fields: &[&str],
     ) -> OQLResult<Option<Vec<MatchAtom>>> {
@@ -21598,9 +21655,9 @@ impl MatchedRows {
     }
 
     /// The key a calling row looks its rows up by.
-    fn key_of<S: DocumentStore>(
+    fn key_of(
         &self,
-        executor: &QueryExecutor<S>,
+        executor: &Executor,
         row: &Document,
     ) -> OQLResult<Option<Vec<MatchAtom>>> {
         let fields: Vec<&str> = self.keys.iter().map(|(_, theirs)| theirs.as_str()).collect();
@@ -22970,7 +23027,7 @@ pub(crate) fn text_matches(text: &str, operator: &ComparisonOperator, wanted: &s
     })
 }
 
-impl<S: DocumentStore> crate::compiled::Stored for QueryExecutor<S> {
+impl crate::compiled::Stored for Executor {
     fn schema(&self, name: &str) -> Option<Arc<Schema>> {
         self.schema_of(name).ok().flatten()
     }
@@ -23203,7 +23260,7 @@ fn reads_through_one<'a>(expression: &'a Expression, schema: &str, field: &mut O
     let apart = |operations: &[Operation]| {
         !operations
             .iter()
-            .any(|operation| QueryExecutor::<crate::storage::RustStore>::operation_names(operation, schema))
+            .any(|operation| Executor::operation_names(operation, schema))
     };
     match expression {
         Expression::Literal(_) => true,
@@ -23441,7 +23498,7 @@ mod tests {
             let Some(Operation::Where(block)) = query.operations.first() else {
                 panic!("no filter in {filter}");
             };
-            QueryExecutor::<RustStore>::is_pipeline_safe_condition(&block.condition, schema)
+            Executor::is_pipeline_safe_condition(&block.condition, schema)
         };
         for filter in [".state == \"open\"", ".meta.kind == \"a\"", ".extra.depth.n > 1"] {
             assert!(safe(filter, Some(&schema)), "{filter}");
@@ -23454,7 +23511,7 @@ mod tests {
         // The row's own field is tested first, and the reference is followed
         // only for the rows that pass.
         let written = query("tasks.where { .project.org == \"g00\" && .state == \"open\" }");
-        let reordered = QueryExecutor::<RustStore>::storage_filter_first(&written, Some(&schema))
+        let reordered = Executor::storage_filter_first(&written, Some(&schema))
             .expect("the filter is split");
         let wanted = query("tasks.where { .state == \"open\" }.where { .project.org == \"g00\" }");
         assert_eq!(reordered.operations, wanted.operations);
@@ -23588,7 +23645,7 @@ mod tests {
             let mut expected = Vec::new();
             serialised_names(&tree, &mut expected);
             let mut names = Vec::new();
-            QueryExecutor::<RustStore>::first_names(&expression, &mut names);
+            Executor::first_names(&expression, &mut names);
             assert_eq!(names, expected, "{expression:?}");
 
             fn serialised_count(node: &serde_json::Value) -> bool {
@@ -23608,7 +23665,7 @@ mod tests {
             }
             let condition = equal(expression, Expression::Literal(crate::parser::Literal::Null));
             assert_eq!(
-                QueryExecutor::<RustStore>::counts_nothing(&condition),
+                Executor::counts_nothing(&condition),
                 serialised_count(&serde_json::to_value(&condition).unwrap()),
                 "{condition:?}"
             );
@@ -23713,7 +23770,7 @@ mod tests {
             let known = serialised_read(&tree, &user_function, &mut expected);
             let mut names = HashSet::new();
             assert_eq!(
-                QueryExecutor::<RustStore>::names_read_by(operation, &user_function, &mut names),
+                Executor::names_read_by(operation, &user_function, &mut names),
                 known,
                 "{operation:?}"
             );
