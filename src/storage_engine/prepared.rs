@@ -41,6 +41,12 @@ pub(super) struct CollectionCatalog {
 
 pub(super) struct Catalog {
     pub(super) id: CatalogId,
+    pub(super) schemas: HashMap<String, Arc<Schema>>,
+    /// Every collection's indexes, as the state lists them.
+    pub(super) indexes: HashMap<String, Vec<ScalarIndexDefinition>>,
+    /// The stored functions, which are rows and yet part of what every
+    /// statement means. `None` if they could not be read.
+    pub(super) functions: Option<Vec<Document>>,
     /// The collections a document can be prepared for. One whose fields are
     /// still to be compiled is not among them.
     pub(super) collections: HashMap<String, CollectionCatalog>,

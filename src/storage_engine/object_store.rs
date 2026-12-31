@@ -4084,7 +4084,9 @@ mod tests {
         for number in 25..60 {
             writer.put_document(&event(number)).unwrap();
         }
+        writer.put_schema(&crate::schema::Schema::new("late".into(), Default::default())).unwrap();
         assert_eq!(codes(&reader), (0..25).collect::<Vec<_>>());
+        assert!(reader.get_schema("late").unwrap().is_none());
 
         // Reader catches up directly from WAL chunks in the object store
         // without reopening.
@@ -4092,6 +4094,8 @@ mod tests {
             ObjectFileSystem::catch_up_reader(objects.as_ref(), "shop.owl", &reader).unwrap();
         assert!(caught_up_lsn >= 60);
         assert_eq!(codes(&reader), (0..60).collect::<Vec<_>>());
+
+        assert!(reader.get_schema("late").unwrap().is_some(), "the schema it knew is an old one");
 
         // A second catch-up with nothing new is a no-op.
         let same_lsn =

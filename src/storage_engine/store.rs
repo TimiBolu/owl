@@ -1151,6 +1151,15 @@ impl State {
         self.index_page_limit.clone()
     }
 
+    /// Commit `lsn` put or deleted a row. A stored function is part of the
+    /// catalog that statements go by.
+    fn wrote(&mut self, lsn: u64, row: ObjRef, schema: &str, id: &DocumentId) {
+        if schema == crate::functions::STORED_FUNCTIONS {
+            self.catalog_id = CatalogId::default();
+        }
+        self.unsynced.wrote(lsn, row, schema, id);
+    }
+
     fn note_decoded(&mut self, object_ref: ObjRef) {
         if self.bounded() {
             self.decoded_order.push_back(object_ref);
@@ -2866,8 +2875,9 @@ pub struct StoreCore {
     /// says so, and a promised reference under its write lock, so whichever
     /// comes later sees the other's.
     ordered_object_ids: Mutex<HashMap<u16, u32>>,
-    /// The state's catalog, for commits to be made ready by without the
-    /// state. Made when one asks and forgotten when it changes.
+    /// The state's catalog, for statements to go by and commits to be made
+    /// ready by without the state. Made when one asks, with the state held
+    /// to read, and forgotten in the hold that changes it.
     catalog: RwLock<Option<Arc<Catalog>>>,
     next_transaction_id: AtomicU64,
     checkpoint_sequence: AtomicU64,
@@ -3963,19 +3973,28 @@ impl RustStore {
 
     /// Do what can be done of a commit before it queues.
     fn prepare(&self, operations: &[WriteOperation]) -> Option<Prepared> {
-        let held = self.catalog.read().ok()?.clone();
-        let catalog = match held {
-            Some(catalog) => catalog,
-            None => {
-                // Kept while the state is still held to read: a commit that
-                // changes the catalog forgets it with the state held to write.
-                let state = self.state.read().ok()?;
-                let catalog = Arc::new(catalog_of(&state));
-                *self.catalog.write().ok()? = Some(catalog.clone());
-                catalog
-            }
-        };
-        Prepared::of(&catalog, operations)
+        Prepared::of(&*self.shared_catalog()?, operations)
+    }
+
+    fn catalog(&self) -> OQLResult<Arc<Catalog>> {
+        self.shared_catalog().ok_or_else(|| OQLError::generic("storage state lock poisoned"))
+    }
+
+    /// The catalog as the last commit left it, without waiting for the state
+    /// unless a commit has changed it. `None` if a lock is poisoned.
+    ///
+    /// A tracked statement need not note that it read this:
+    /// [`Self::track_reads`] adds the last change of the catalog itself.
+    fn shared_catalog(&self) -> Option<Arc<Catalog>> {
+        if let Some(catalog) = &*self.catalog.read().ok()? {
+            return Some(catalog.clone());
+        }
+        // Kept while the state is still held to read: a commit that changes
+        // the catalog forgets it with the state held to write.
+        let state = self.state.read().ok()?;
+        let catalog = Arc::new(catalog_of(&state));
+        *self.catalog.write().ok()? = Some(catalog.clone());
+        Some(catalog)
     }
 
     fn drain_commit_queue(&self) {
@@ -4725,6 +4744,11 @@ impl RustStore {
             .state
             .write()
             .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+        // No reader can make another until the state is let go, whether or
+        // not all of it is applied.
+        if let Ok(mut catalog) = self.catalog.write() {
+            *catalog = None;
+        }
         let mut applied_any = false;
         for batch in batches {
             if batch.lsn <= state.committed_lsn {
@@ -7914,7 +7938,7 @@ impl RustStore {
                     timer.lap(Part::ApplyReferences);
                     let delta_schema = document.schema.to_string();
                     let delta_id = document.id.clone();
-                    state.unsynced.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
+                    state.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
                     state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
                     count_written(state, &delta_schema, previous.is_some(), true);
                     state
@@ -7975,7 +7999,7 @@ impl RustStore {
                         remove_reverse_reference_target(state, object_ref, index_work)?;
                     }
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
-                    state.unsynced.wrote(batch_lsn, object_ref, &schema, &id);
+                    state.wrote(batch_lsn, object_ref, &schema, &id);
                     state.collection_stamps.insert(schema.clone(), batch_lsn);
                     count_written(state, &schema, previous.is_some(), false);
                     if let Some(rows) = state.collection_rows.get_mut(&schema) {
@@ -12028,7 +12052,19 @@ fn unique_violation(index: &ScalarIndexDefinition, candidate: &Document) -> OQLE
     }
 }
 
-/// What commits can be made ready by, of the state as it is.
+/// Every row of a collection, in order of id.
+fn documents_of(state: &State, schema: &str) -> OQLResult<Vec<Document>> {
+    logical_collection_object_refs(state, schema)?
+        .into_iter()
+        .map(|object_ref| {
+            logical_document_owned(state, object_ref)?.ok_or_else(|| {
+                OQLError::storage_error("ordered row points to a missing logical object", None)
+            })
+        })
+        .collect()
+}
+
+/// What statements and commits go by, of the state as it is.
 fn catalog_of(state: &State) -> Catalog {
     let mut collections = HashMap::with_capacity(state.collection_ids.len());
     for (name, &id) in &state.collection_ids {
@@ -12050,7 +12086,13 @@ fn catalog_of(state: &State) -> Catalog {
             collections.insert(name.clone(), CollectionCatalog { id, schema, compiled, indexes });
         }
     }
-    Catalog { id: state.catalog_id, collections }
+    Catalog {
+        id: state.catalog_id,
+        schemas: state.schemas.clone(),
+        indexes: state.scalar_indexes.clone(),
+        functions: documents_of(state, crate::functions::STORED_FUNCTIONS).ok(),
+        collections,
+    }
 }
 
 /// Whether a row other than `row` has `key` in a unique index, by what
@@ -14828,25 +14870,15 @@ impl DocumentStore for RustStore {
     fn scan_documents(&self, schema: &str) -> OQLResult<Vec<Document>> {
         let pending = self.pending_operations()?;
         if pending.is_empty() {
-            let documents = {
-                let state = self.read_state()
-                    .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-                logical_collection_object_refs(&state, schema)?
-                    .into_iter()
-                    .map(|object_ref| {
-                        logical_document_owned(&state, object_ref).and_then(|document| {
-                            document
-                                .ok_or_else(|| {
-                                    OQLError::storage_error(
-                                        "ordered row points to a missing logical object",
-                                        None,
-                                    )
-                                })
-                        })
-                    })
-                    .collect::<OQLResult<Vec<_>>>()?
-            };
-            return Ok(documents);
+            // Asked for by every statement, before anything else.
+            if schema == crate::functions::STORED_FUNCTIONS {
+                if let Some(functions) = self.shared_catalog().and_then(|catalog| catalog.functions.clone()) {
+                    return Ok(functions);
+                }
+            }
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            return documents_of(&state, schema);
         }
 
         let mut by_id = {
@@ -15818,23 +15850,11 @@ impl DocumentStore for RustStore {
     }
 
     fn get_schema(&self, name: &str) -> OQLResult<Option<Schema>> {
-        self.reading(Rows::Catalog, || {
-            Ok(self.read_state()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-                .schemas
-                .get(name)
-                .map(|schema| (**schema).clone()))
-        })
+        Ok(self.get_schema_shared(name)?.map(|schema| (*schema).clone()))
     }
 
     fn get_schema_shared(&self, name: &str) -> OQLResult<Option<Arc<Schema>>> {
-        self.reading(Rows::Catalog, || {
-            Ok(self.read_state()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-                .schemas
-                .get(name)
-                .cloned())
-        })
+        Ok(self.catalog()?.schemas.get(name).cloned())
     }
 
     fn put_schema(&self, schema: &Schema) -> OQLResult<()> {
@@ -15842,10 +15862,7 @@ impl DocumentStore for RustStore {
     }
 
     fn delete_schema(&self, name: &str) -> OQLResult<bool> {
-        let exists = self.read_state()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .schemas
-            .contains_key(name);
+        let exists = self.catalog()?.schemas.contains_key(name);
         if exists {
             self.queue_or_commit(WriteOperation::DeleteSchema {
                 name: name.to_string(),
@@ -15855,12 +15872,7 @@ impl DocumentStore for RustStore {
     }
 
     fn list_schemas(&self) -> OQLResult<Vec<String>> {
-        let mut schemas = self.read_state()
-            .map_err(|_| OQLError::generic("storage state lock poisoned"))?
-            .schemas
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut schemas = self.catalog()?.schemas.keys().cloned().collect::<Vec<_>>();
         schemas.sort();
         Ok(schemas)
     }
@@ -15900,11 +15912,7 @@ impl DocumentStore for RustStore {
     }
 
     fn list_scalar_indexes(&self, schema: Option<&str>) -> OQLResult<Vec<ScalarIndexDefinition>> {
-        self.reading(Rows::Catalog, || {
-            let state = self.read_state()
-                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-            Ok(catalog_values(&state.scalar_indexes, schema))
-        })
+        Ok(catalog_values(&self.catalog()?.indexes, schema))
     }
 
     fn scan_scalar_index(
@@ -20772,6 +20780,46 @@ mod tests {
 
     /// A commit is made ready by the catalog as it is, so one made ready
     /// before the catalog changed must be told from one made ready after.
+    /// What nearly every statement asks for does not wait for a group of
+    /// commits to be applied, and is never older than the last of them.
+    #[test]
+    fn statements_go_by_the_catalog_without_the_state() {
+        let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(47));
+        let store = RustStore::new_with_fs("by.owl", 64 * 1024 * 1024, files).unwrap();
+        let functions = crate::functions::STORED_FUNCTIONS;
+        let function = Document::with_id("f".into(), functions.into(), crate::document::Fields::default());
+        let seen = |store: &RustStore| {
+            (
+                store.list_schemas().unwrap(),
+                store.list_scalar_indexes(None).unwrap().len(),
+                store.scan_documents(functions).unwrap().len(),
+            )
+        };
+        assert_eq!(seen(&store), (vec![], 0, 0));
+        store.put_schema(&Schema::new("users".into(), HashMap::new())).unwrap();
+        store.put_document(&function).unwrap();
+        store
+            .upsert_scalar_index(ScalarIndexDefinition {
+                name: "email".into(),
+                schema: "users".into(),
+                fields: vec!["email".into()],
+                unique: false,
+            })
+            .unwrap();
+        let all = (vec!["users".to_string()], 1, 1);
+        assert_eq!(seen(&store), all);
+        assert!(store.get_schema("users").unwrap().is_some());
+        {
+            let _held = store.core.state.write().unwrap();
+            assert_eq!(seen(&store), all, "asked while commits are applied");
+        }
+        store.delete_document(functions, &function.id).unwrap();
+        store.delete_scalar_index("users", "email").unwrap();
+        store.delete_schema("users").unwrap();
+        assert_eq!(seen(&store), (vec![], 0, 0));
+        assert!(store.get_schema("users").unwrap().is_none());
+    }
+
     #[test]
     fn commits_are_made_ready_by_the_catalog_as_it_is() {
         let files: Arc<dyn FileSystem> = Arc::new(SimulatedFileSystem::new(43));

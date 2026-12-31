@@ -338,6 +338,14 @@ woken threads push others off (`chrt -b 0`), Linux halves the 5 µs, and commits
 rise by about 7%, in two noisy turns each. The disk is not what they wait for:
 a flush covers 24 commits, and the disk is busy 38% of the time.
 
+*Done since:* schemas, the list of indexes and the stored functions are read from
+a shared copy of the catalog, not under the state lock, so a write takes the
+state 3.1 times where it took it 6.2. On the same graph, by the middle of three
+turns each, 8 clients with 31% writes went from 31,658 to 41,320 requests a second,
+and 64 clients who only write from 46,418 to 48,987 commits. The 64 still wait as
+long in all: the times left are for rows, and the first of them waits out the
+hold. That will not change while reads and the applying of commits share a lock.
+
 **4. Reads beside writes.** Two hops go from 0.114 to 0.333 ms at 8 clients with 31%
 writes. With 0.2% writes at 64 clients, the slowest 1% of reads go from 2.7 to 5.7
 ms, where PostgreSQL's do not rise. The likely cause of the first, not traced:
