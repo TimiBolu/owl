@@ -15191,13 +15191,8 @@ impl<S: DocumentStore> QueryExecutor<S> {
 
                 // A document is stored under its id, so the target is one
                 // lookup away.
-                if self.store.document_exists(target_schema, &ref_id.to_string())? {
-                    if let Some(objref) = self.store.get_global_objref(target_schema, &ref_id.to_string())? {
-                        return Ok(Value::GlobalReference(objref));
-                    }
-                    if let Some(objref) = self.store.get_objref(target_schema, &ref_id.to_string())? {
-                        return Ok(Value::Reference(objref));
-                    }
+                if let Some(reference) = self.store.reference_to(target_schema, &ref_id.to_string())? {
+                    return Ok(reference);
                 }
 
                 // Document not found - return error or null based on whether reference is required

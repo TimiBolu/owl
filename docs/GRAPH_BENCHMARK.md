@@ -281,8 +281,33 @@ reason, for both flush once. Beyond what a commit of one row takes, each row cos
 Larger commits do not help: the benchmark loads Owl with 5,000 rows to a commit,
 without the server, and makes some 47,000 rows a second. That takes 11.6 s, tidying
 up included, where PostgreSQL's `COPY` and its indexes take 1.4. So one fix may
-serve both bulk writes and loading. Not yet profiled. The script that changes 100
-people is parsed each time, which is likely part of its cost, and is the next.
+serve both bulk writes and loading.
+
+A profile taken since shows no one thing to blame. Of the processor time of the
+thread that answers the client, for 100 rows to a commit:
+
+| Share of the time | Follow | Unfollow |
+|---|---:|---:|
+| Finding rows by their text id | 30% | 26% |
+| Keeping the index of references | 13% | 18% |
+| Copying the statement's values into it | 10% | 4% |
+| Writing out the rows the statement returns | 5% | 6% |
+
+- **The same id was looked up again and again.** A follow's own id was looked up
+  three times and an unfollow's four: by the statement, by the plan of the commit
+  and by the row count. Each of a follow's two references was looked up twice.
+  Most of a lookup is spent searching ordered maps of text.
+
+  *Done since:* each is now looked up once and the answer kept for the commit,
+  which is refused if another commit has changed the row. In three turns each
+  with the server before it, follows rose from 41,106 to 45,460 rows a second,
+  and unfollows from 49,597 to 52,648. Changes, commits of one row and
+  mixed loads stayed as they were. The tables above are from before.
+- **The index of references is kept by the committing thread**, while other indexes
+  are handed to helper threads.
+- **The rows written are always sent back**, whether or not the client wants them.
+- **Changing 100 people** spends 25% of its time reading the script's text, which
+  is the next.
 
 **2. Several statements as one commit over the binary protocol.** Its batch of
 writes makes a commit, and a flush, of each: 3,400 rows a second in the plan's

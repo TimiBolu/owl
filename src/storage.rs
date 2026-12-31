@@ -1048,6 +1048,19 @@ pub trait DocumentStore: Send + Sync + 'static {
         Ok(self.get_document(schema, id)?.is_some())
     }
 
+    /// The value by which a document being written points at this one:
+    /// `None` when there is no such document, counting what the open
+    /// transaction has written.
+    fn reference_to(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Value>> {
+        if !self.document_exists(schema, id)? {
+            return Ok(None);
+        }
+        if let Some(reference) = self.get_global_objref(schema, id)? {
+            return Ok(Some(Value::GlobalReference(reference)));
+        }
+        Ok(self.get_objref(schema, id)?.map(Value::Reference))
+    }
+
     /// The reference by which stored documents point at this document, when
     /// the store can say without reading it.
     fn object_ref_of(

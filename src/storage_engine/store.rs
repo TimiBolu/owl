@@ -1322,6 +1322,11 @@ struct PendingTransaction {
     /// References promised to documents this transaction has written, so
     /// that its later writes can point at them before it commits.
     reserved: ReservedRefs,
+    /// Stored rows this transaction has looked up by id, and what it found:
+    /// see [`Known::found`].
+    found: HashMap<String, HashMap<DocumentId, Option<ObjRef>>>,
+    /// How many ids `found` holds.
+    found_ids: usize,
     /// Where in `operations` each document was last written, by collection
     /// and then id, so that reading one does not walk them all.
     latest: HashMap<String, HashMap<DocumentId, usize>>,
@@ -1368,6 +1373,49 @@ impl PendingTransaction {
             .collect()
     }
 
+    /// Keep what a lookup of a stored row found. The latest answer counts.
+    fn note_found(&mut self, schema: &str, id: &DocumentId, row: Option<ObjRef>) {
+        if self.found_ids >= MOST_IDS_NOTED {
+            self.forget_found();
+        }
+        let ids = match self.found.get_mut(schema) {
+            Some(ids) => ids,
+            None => self.found.entry(schema.to_string()).or_default(),
+        };
+        if ids.insert(id.clone(), row).is_none() {
+            self.found_ids += 1;
+        }
+    }
+
+    fn forget_found(&mut self) {
+        self.found.clear();
+        self.found_ids = 0;
+    }
+
+    fn found(&self, schema: &str, id: &DocumentId) -> Option<Option<ObjRef>> {
+        self.found.get(schema)?.get(id).copied()
+    }
+
+    /// Its writes, and what it can tell the commit of them.
+    fn into_commit(self) -> (Vec<WriteOperation>, Known) {
+        let found = self
+            .operations
+            .iter()
+            .map(|operation| match operation {
+                WriteOperation::PutDocument(document) => self.found(&document.schema, &document.id),
+                WriteOperation::DeleteDocument { schema, id } => self.found(schema, id),
+                _ => None,
+            })
+            .collect();
+        let written: usize = self.latest.values().map(HashMap::len).sum();
+        let known = Known {
+            found,
+            distinct: written == self.operations.len(),
+            reserved: self.reserved,
+        };
+        (self.operations, known)
+    }
+
     fn has_written(&self, schema: &str, id: &DocumentId) -> bool {
         self.latest.get(schema).is_some_and(|ids| ids.contains_key(id))
     }
@@ -1400,6 +1448,22 @@ impl PendingTransaction {
 
 /// The reference each not-yet-committed document will be stored under.
 type ReservedRefs = HashMap<(String, DocumentId), ObjRef>;
+
+/// The most ids a transaction keeps the lookups of.
+const MOST_IDS_NOTED: usize = 65_536;
+
+/// What a transaction already knows of the rows it writes.
+#[derive(Debug, Default)]
+struct Known {
+    reserved: ReservedRefs,
+    /// For each write in turn, the stored row under its id if the
+    /// transaction looked: `Some(None)` when there was none. It holds at the
+    /// commit, though it was found before: had another commit written the
+    /// row since the transaction began, this one would be refused.
+    found: Vec<Option<Option<ObjRef>>>,
+    /// No two of the writes are to the same document.
+    distinct: bool,
+}
 
 struct PendingCheckpoint {
     image: CheckpointImage,
@@ -2714,7 +2778,7 @@ impl BuiltColumns {
 struct PendingCommit {
     operations: Vec<WriteOperation>,
     transaction: Option<u64>,
-    reserved: ReservedRefs,
+    known: Known,
     prepared: Option<Prepared>,
     done: CommitDone,
 }
@@ -3141,6 +3205,59 @@ impl RustStore {
             .ok_or_else(|| Self::not_open(transaction))?
             .last_write(schema, id)
             .map(|document| document.cloned()))
+    }
+
+    /// Keep what looking up stored rows by id found, for the open
+    /// transaction's later statements and its commit.
+    fn note_found<'a>(
+        &self,
+        schema: &str,
+        rows: impl Iterator<Item = (&'a DocumentId, Option<ObjRef>)>,
+    ) -> OQLResult<()> {
+        let Some(transaction) = self.current_transaction() else {
+            return Ok(());
+        };
+        // A copy's rows change without a commit to check against.
+        if self.read_only.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut transactions = self
+            .transactions
+            .lock()
+            .map_err(|_| OQLError::generic("transaction lock poisoned"))?;
+        if let Some(own) = transactions.get_mut(&transaction) {
+            for (id, row) in rows {
+                own.note_found(schema, id, row);
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored row under an id, whatever the open transaction has done
+    /// to it, kept for its commit.
+    fn find_stored(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<ObjRef>> {
+        let row = {
+            let state = self.read_state()
+                .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
+            lookup_object_ref(&state, schema, id)?
+        };
+        self.note_found(schema, std::iter::once((id, row)))?;
+        Ok(row)
+    }
+
+    /// Whether the open transaction last put a document there or deleted
+    /// it, or `None` when it has not written it.
+    fn own_write_stays(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<bool>> {
+        let Some(transaction) = self.current_transaction() else {
+            return Ok(None);
+        };
+        Ok(self
+            .transactions
+            .lock()
+            .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+            .get(&transaction)
+            .and_then(|own| own.last_write(schema, id))
+            .map(|written| written.is_some()))
     }
 
     /// What the open transaction last did to the document a reference
@@ -3757,7 +3874,7 @@ impl RustStore {
     }
 
     pub fn write_batch(&self, operations: Vec<WriteOperation>) -> OQLResult<u64> {
-        self.write_batch_for(operations, None, &ReservedRefs::new())
+        self.write_batch_for(operations, None, Known::default())
     }
 
     /// Commit a batch, on behalf of a transaction when one is given. A
@@ -3768,7 +3885,7 @@ impl RustStore {
         &self,
         operations: Vec<WriteOperation>,
         transaction: Option<u64>,
-        reserved: &ReservedRefs,
+        known: Known,
     ) -> OQLResult<u64> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(OQLError::storage_error(
@@ -3799,7 +3916,7 @@ impl RustStore {
             queue.pending.push(PendingCommit {
                 operations,
                 transaction,
-                reserved: reserved.clone(),
+                known,
                 prepared,
                 done: done.clone(),
             });
@@ -4060,7 +4177,7 @@ impl RustStore {
         let PendingCommit {
             operations,
             transaction,
-            reserved,
+            known,
             prepared,
             done: _,
         } = item;
@@ -4080,7 +4197,7 @@ impl RustStore {
         let prepared = prepared.filter(|prepared| prepared.catalog == state.catalog_id);
         let (puts, documents) = prepared.map(|made| (made.puts, made.documents)).unzip();
         let (mutations, changes) =
-            Self::plan_mutations(state, ordered, operations, &reserved, puts, followed)?;
+            Self::plan_mutations(state, ordered, operations, &known, puts, followed)?;
         step.lap(Part::Plan);
         let batch = WalBatch { lsn, mutations };
         let decoded = match documents {
@@ -4493,6 +4610,10 @@ impl RustStore {
     /// the publication is fetched again.
     pub fn set_read_only(&self, read_only: bool) {
         self.read_only.store(read_only, Ordering::Release);
+        // What open transactions found of its rows no longer has to hold.
+        if let Ok(mut transactions) = self.transactions.lock() {
+            transactions.values_mut().for_each(PendingTransaction::forget_found);
+        }
     }
 
     /// Publish for readers after every checkpoint and compaction from now
@@ -6521,8 +6642,8 @@ impl RustStore {
         if transaction.operations.is_empty() {
             return self.close_transaction(id);
         }
-        let outcome =
-            self.write_batch_for(transaction.operations, Some(id), &transaction.reserved);
+        let (operations, known) = transaction.into_commit();
+        let outcome = self.write_batch_for(operations, Some(id), known);
         // A successful commit closed it; a refused one still has to be.
         self.close_transaction(id)?;
         outcome.map(|_| ())
@@ -6665,12 +6786,12 @@ impl RustStore {
         state: &State,
         ordered: &Ordered,
         operations: Vec<WriteOperation>,
-        reserved: &ReservedRefs,
+        known: &Known,
         prepared: Option<Vec<PreparedPut>>,
         followed: bool,
     ) -> OQLResult<(Vec<Mutation>, Changes)> {
         if !operations.iter().any(WriteOperation::changes_catalog) {
-            return Self::plan_data_mutations(state, ordered, operations, reserved, prepared, followed);
+            return Self::plan_data_mutations(state, ordered, operations, known, prepared, followed);
         }
 
         let mut collection_ids = state.collection_ids.clone();
@@ -6702,7 +6823,7 @@ impl RustStore {
                         .unwrap_or(lookup_object_ref(state, &document.schema, &document.id)?);
                     let object_ref = if let Some(existing) = existing {
                         existing
-                    } else if let Some(promised) = reserved.get(&key) {
+                    } else if let Some(promised) = known.reserved.get(&key) {
                         // Other documents of this transaction already point
                         // at it under this reference.
                         *promised
@@ -6842,7 +6963,7 @@ impl RustStore {
         state: &State,
         ordered: &Ordered,
         operations: Vec<WriteOperation>,
-        reserved: &ReservedRefs,
+        known: &Known,
         prepared: Option<Vec<PreparedPut>>,
         followed: bool,
     ) -> OQLResult<(Vec<Mutation>, Changes)> {
@@ -6850,8 +6971,18 @@ impl RustStore {
             Some(row) => Ok(row),
             None => lookup_object_ref(state, schema, id),
         };
+        // The row under the id of the write at a place in the batch.
+        let row_of = |place: usize, schema: &str, id: &DocumentId| match known.found.get(place) {
+            Some(Some(row)) => {
+                debug_assert_eq!(*row, stored_ref(schema, id)?, "'{schema}' document '{id}'");
+                Ok(*row)
+            }
+            _ => stored_ref(schema, id),
+        };
         let mut changes = Changes::default();
         let multi = operations.len() > 1;
+        // Whether a write may be to a document written earlier in the batch.
+        let repeats = multi && !known.distinct;
         let mut prepared = prepared.map(Vec::into_iter);
         let mut new_collection_ids = HashMap::<String, u16>::new();
         let mut next_collection_id = state.next_collection_id.max(1);
@@ -6860,7 +6991,7 @@ impl RustStore {
         let mut new_schema_versions = HashMap::<String, u32>::new();
         let mut mutations = Vec::with_capacity(operations.len());
 
-        for operation in operations {
+        for (place, operation) in operations.into_iter().enumerate() {
             match operation {
                 WriteOperation::PutDocument(document) => {
                     let ready = prepared.as_mut().and_then(Iterator::next);
@@ -6886,7 +7017,7 @@ impl RustStore {
                             id
                         };
 
-                    let need_key = multi || !reserved.is_empty();
+                    let need_key = repeats || !known.reserved.is_empty();
                     let key = if need_key {
                         Some((document.schema.to_string(), document.id.clone()))
                     } else {
@@ -6894,16 +7025,16 @@ impl RustStore {
                     };
                     let existing = if let Some(ref key) = key {
                         match known_documents.get(key) {
-                            Some(&known) => known,
-                            None => stored_ref(&document.schema, &document.id)?,
+                            Some(&written) => written,
+                            None => row_of(place, &document.schema, &document.id)?,
                         }
                     } else {
-                        stored_ref(&document.schema, &document.id)?
+                        row_of(place, &document.schema, &document.id)?
                     };
 
                     let object_ref = if let Some(existing) = existing {
                         existing
-                    } else if let Some(promised) = key.as_ref().and_then(|k| reserved.get(k)) {
+                    } else if let Some(promised) = key.as_ref().and_then(|k| known.reserved.get(k)) {
                         *promised
                     } else {
                         let next = changes.next_object_ids.entry(collection_id).or_insert_with(|| {
@@ -6923,7 +7054,7 @@ impl RustStore {
                             Some(object_ref),
                         ));
                     }
-                    if multi {
+                    if repeats {
                         if let Some(key) = key {
                             known_documents.insert(key, Some(object_ref));
                         }
@@ -7020,14 +7151,14 @@ impl RustStore {
                     mutations.push(Mutation::PutDocument { record, object_ref });
                 }
                 WriteOperation::DeleteDocument { schema, id } => {
-                    let known = if multi {
+                    let written = if repeats {
                         known_documents.insert((schema.clone(), id.clone()), None)
                     } else {
                         None
                     };
-                    let object_ref = match known {
-                        Some(known) => known,
-                        None => stored_ref(&schema, &id)?,
+                    let object_ref = match written {
+                        Some(written) => written,
+                        None => row_of(place, &schema, &id)?,
                     }
                     .ok_or_else(|| OQLError::generic("document not found for deletion"))?;
                     if (multi || followed)
@@ -7784,7 +7915,7 @@ impl RustStore {
                     let delta_id = document.id.clone();
                     state.unsynced.wrote(batch_lsn, object_ref, &delta_schema, &delta_id);
                     state.collection_stamps.insert(delta_schema.clone(), batch_lsn);
-                    count_written(state, &delta_schema, &delta_id, true);
+                    count_written(state, &delta_schema, previous.is_some(), true);
                     state
                         .collection_rows
                         .entry(document.schema.to_string())
@@ -7844,7 +7975,7 @@ impl RustStore {
                     keep_vector_indexes(state, &schema, object_ref, None, batch_lsn);
                     state.unsynced.wrote(batch_lsn, object_ref, &schema, &id);
                     state.collection_stamps.insert(schema.clone(), batch_lsn);
-                    count_written(state, &schema, &id, false);
+                    count_written(state, &schema, previous.is_some(), false);
                     if let Some(rows) = state.collection_rows.get_mut(&schema) {
                         rows.remove(&id);
                         if rows.is_empty() {
@@ -10370,36 +10501,24 @@ fn logical_live_count(state: &State) -> usize {
         .sum()
 }
 
-/// The row under `id` is about to be written, or deleted when `stays` is
+/// A row that was there or not is written, or deleted when `stays` is
 /// false: move its collection's count by what that adds or takes away.
 /// Counting again instead reads every row written since the last
 /// checkpoint, which after many writes is far more than the write itself.
-///
-/// Call this before the maps the row is listed in are changed.
-fn count_written(state: &mut State, schema: &str, id: &DocumentId, stays: bool) {
-    let counted = match state.collection_counts.get_mut() {
-        Ok(counts) => counts.contains_key(schema),
+fn count_written(state: &mut State, schema: &str, was: bool, stays: bool) {
+    let counts = match state.collection_counts.get_mut() {
+        Ok(counts) => counts,
         Err(poisoned) => {
             poisoned.into_inner().clear();
-            false
+            return;
         }
     };
-    // Nobody has asked for this count: there is nothing to keep.
-    if !counted {
-        return;
-    }
-    let was = lookup_object_ref(state, schema, id).map(|found| found.is_some());
-    let Ok(counts) = state.collection_counts.get_mut() else {
-        return;
-    };
-    match (was, counts.get_mut(schema)) {
-        (Ok(false), Some(count)) if stays => *count += 1,
-        (Ok(true), Some(count)) if !stays => *count -= 1,
-        (Ok(_), _) => {}
-        // Whether the row was there cannot be told, so neither can the
-        // count.
-        (Err(_), _) => {
-            counts.remove(schema);
+    // With no entry nobody has asked for this count: there is none to keep.
+    if let Some(count) = counts.get_mut(schema) {
+        match (was, stays) {
+            (false, true) => *count += 1,
+            (true, false) => *count -= 1,
+            _ => {}
         }
     }
 }
@@ -14610,16 +14729,18 @@ impl DocumentStore for RustStore {
                 return Ok(written);
             }
             let mut decoded = Vec::new();
+            let row;
             let document = {
                 let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-                let object_ref = lookup_object_ref(&state, schema, id)?;
-                object_ref
+                row = lookup_object_ref(&state, schema, id)?;
+                row
                     .map(|object_ref| shared_document(&state, object_ref, &mut decoded))
                     .transpose()?
                     .flatten()
                     .map(|document| document.as_ref().clone())
             };
+            self.note_found(schema, std::iter::once((id, row)))?;
             self.keep_decoded(decoded)?;
             Ok(document)
         })
@@ -14635,6 +14756,8 @@ impl DocumentStore for RustStore {
             };
             let mut decoded = Vec::new();
             let mut documents = Vec::with_capacity(ids.len());
+            let noting = self.current_transaction().is_some();
+            let mut found = Vec::with_capacity(if noting { ids.len() } else { 0 });
             {
                 // One hold of the lock for them all, so that no commit comes
                 // between two of them.
@@ -14645,13 +14768,18 @@ impl DocumentStore for RustStore {
                         documents.extend(own.clone());
                         continue;
                     }
-                    let Some(object_ref) = lookup_object_ref(&state, schema, id)? else {
+                    let row = lookup_object_ref(&state, schema, id)?;
+                    if noting {
+                        found.push((id, row));
+                    }
+                    let Some(object_ref) = row else {
                         continue;
                     };
                     let document = shared_document(&state, object_ref, &mut decoded)?;
                     documents.extend(document.map(|document| document.as_ref().clone()));
                 }
             }
+            self.note_found(schema, found.into_iter())?;
             self.keep_decoded(decoded)?;
             Ok(documents)
         })
@@ -14672,8 +14800,20 @@ impl DocumentStore for RustStore {
     }
 
     fn delete_document(&self, schema: &str, id: &DocumentId) -> OQLResult<bool> {
-        let exists = self.get_document(schema, id)?.is_some();
-        if !exists {
+        // A row the transaction found is there still, or its commit will be
+        // refused. One it did not find may have come since.
+        let found = match self.current_transaction() {
+            Some(transaction) => self
+                .transactions
+                .lock()
+                .map_err(|_| OQLError::generic("transaction lock poisoned"))?
+                .get(&transaction)
+                .is_some_and(|own| {
+                    own.last_write(schema, id).is_none() && matches!(own.found(schema, id), Some(Some(_)))
+                }),
+            None => false,
+        };
+        if !found && !self.document_exists(schema, id)? {
             return Ok(false);
         }
         self.queue_or_commit(WriteOperation::DeleteDocument {
@@ -16051,21 +16191,29 @@ impl DocumentStore for RustStore {
 
     fn document_exists(&self, schema: &str, id: &DocumentId) -> OQLResult<bool> {
         self.reading(Rows::Id(schema, id), || {
+            Ok(match self.own_write_stays(schema, id)? {
+                Some(stays) => stays,
+                None => self.find_stored(schema, id)?.is_some(),
+            })
+        })
+    }
+
+    fn reference_to(&self, schema: &str, id: &DocumentId) -> OQLResult<Option<Value>> {
+        self.reading(Rows::Id(schema, id), || {
+            let stays = self.own_write_stays(schema, id)?;
+            if stays == Some(false) {
+                return Ok(None);
+            }
             let stored = {
                 let state = self.read_state()
                     .map_err(|_| OQLError::generic("storage state lock poisoned"))?;
-                lookup_object_ref(&state, schema, id)?.is_some()
+                lookup_object_ref(&state, schema, id)?
             };
-            let Some(transaction) = self.current_transaction() else {
-                return Ok(stored);
+            let row = match stored {
+                None if stays == Some(true) => self.reserve_pending_ref(schema, id)?,
+                stored => stored,
             };
-            Ok(self
-                .transactions
-                .lock()
-                .map_err(|_| OQLError::generic("transaction lock poisoned"))?
-                .get(&transaction)
-                .and_then(|own| own.last_write(schema, id))
-                .map_or(stored, |written| written.is_some()))
+            Ok(row.map(Value::Reference))
         })
     }
 
@@ -20423,7 +20571,7 @@ mod tests {
                 prepared: (at % 4 != 3).then(|| store.prepare(&operations)).flatten(),
                 operations,
                 transaction: None,
-                reserved: ReservedRefs::new(),
+                known: Known::default(),
                 done: Arc::new((Mutex::new(None), Condvar::new())),
             })
             .collect();
@@ -20432,6 +20580,94 @@ mod tests {
             store.sync_through(lsn).unwrap();
         }
         outcomes.into_iter().map(|(_, outcome)| outcome.map_err(|error| error.to_string())).collect()
+    }
+
+    /// A transaction keeps the rows it looked up for its commit. Nothing it
+    /// found may outlive another commit's write to the same row.
+    #[test]
+    fn what_a_transaction_found_is_not_used_once_another_commit_changed_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = RustStore::new(directory.path().join("notes.owl"), 0).unwrap();
+        let note = |id: &str, text: &str| {
+            let fields = [("text".to_string(), Value::String(text.into()))].into_iter().collect();
+            Document::with_id(id.to_string(), "notes".to_string(), fields)
+        };
+        let id = |id: &str| id.to_string();
+        let in_transaction = |transaction: u64, work: &dyn Fn()| {
+            let _bound = store.bind_transaction(transaction).unwrap();
+            work();
+        };
+        store.put_document(&note("old", "first")).unwrap();
+        let old = store.get_objref("notes", &id("old")).unwrap();
+        // Asked for once, the count is kept by every write from here on.
+        let count = || logical_collection_count(&store.state.read().unwrap(), "notes");
+        assert_eq!(count(), 1);
+
+        // Not there when looked for, then put there by someone else.
+        let transaction = store.begin_transaction().unwrap();
+        in_transaction(transaction, &|| {
+            assert!(!store.document_exists("notes", &id("new")).unwrap());
+        });
+        store.put_document(&note("new", "theirs")).unwrap();
+        in_transaction(transaction, &|| store.put_document(&note("new", "mine")).unwrap());
+        assert!(store.commit_transaction(transaction).unwrap_err().is_transaction_conflict());
+
+        // The same, and then deleted: the row that is there now counts.
+        let transaction = store.begin_transaction().unwrap();
+        in_transaction(transaction, &|| {
+            assert!(!store.document_exists("notes", &id("later")).unwrap());
+        });
+        store.put_document(&note("later", "theirs")).unwrap();
+        in_transaction(transaction, &|| assert!(store.delete_document("notes", &id("later")).unwrap()));
+        assert!(store.commit_transaction(transaction).unwrap_err().is_transaction_conflict());
+
+        // There when read, then deleted by someone else.
+        let transaction = store.begin_transaction().unwrap();
+        in_transaction(transaction, &|| {
+            assert_eq!(store.get_documents("notes", &[id("later")]).unwrap().len(), 1);
+        });
+        assert!(store.delete_document("notes", &id("later")).unwrap());
+        in_transaction(transaction, &|| store.put_document(&note("later", "mine")).unwrap());
+        assert!(store.commit_transaction(transaction).unwrap_err().is_transaction_conflict());
+        assert!(store.get_document("notes", &id("later")).unwrap().is_none());
+
+        // Its own writes come before what it found, however often it writes.
+        let transaction = store.begin_transaction().unwrap();
+        in_transaction(transaction, &|| {
+            assert!(store.get_document("notes", &id("old")).unwrap().is_some());
+            assert!(store.delete_document("notes", &id("old")).unwrap());
+            assert!(!store.delete_document("notes", &id("old")).unwrap());
+            assert!(store.reference_to("notes", &id("old")).unwrap().is_none());
+            assert!(!store.document_exists("notes", &id("mine")).unwrap());
+            store.put_documents(&[note("mine", "one"), note("mine", "two")]).unwrap();
+            assert!(store.document_exists("notes", &id("mine")).unwrap());
+            assert!(store.reference_to("notes", &id("mine")).unwrap().is_some());
+            store.put_document(&note("old", "again")).unwrap();
+        });
+        store.commit_transaction(transaction).unwrap();
+        assert_ne!(store.get_objref("notes", &id("old")).unwrap(), old);
+        let mut texts: Vec<_> = store
+            .scan_documents("notes")
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id.clone(), row.fields["text"].clone()))
+            .collect();
+        texts.sort_by(|a, b| a.0.cmp(&b.0));
+        let text = |text: &str| Value::String(text.into());
+        assert_eq!(
+            texts,
+            [(id("mine"), text("two")), (id("new"), text("theirs")), (id("old"), text("again"))]
+        );
+        assert_eq!(count(), 3);
+
+        // The most a transaction keeps is bounded.
+        let transaction = store.begin_transaction().unwrap();
+        in_transaction(transaction, &|| {
+            let rows = (0..MOST_IDS_NOTED + 5).map(|at| at.to_string()).collect::<Vec<_>>();
+            store.note_found("notes", rows.iter().map(|id| (id, None))).unwrap();
+            assert_eq!(store.transactions.lock().unwrap()[&transaction].found_ids, 5);
+        });
+        store.rollback_transaction(transaction).unwrap();
     }
 
     /// Every row with its reference, and what each index finds.
@@ -20590,7 +20826,7 @@ mod tests {
         let late = PendingCommit {
             operations: put("b", &["email"]),
             transaction: None,
-            reserved: ReservedRefs::new(),
+            known: Known::default(),
             prepared: Some(before),
             done: Arc::new((Mutex::new(None), Condvar::new())),
         };
